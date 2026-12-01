@@ -7,11 +7,15 @@ import {
     buildSkillCatalog,
     canonicalizeSpecialEffects,
     createEmptySkillRegistry,
+    findSkillClass,
     findSkillRegistryEntry,
+    mergeSkillRegistries,
+    normalizeSkillClass,
     normalizeSkillRegistry,
     registerSkillsFromUnits,
     rememberPassiveResolution,
     rememberSpecialResolution,
+    upsertSkillClass,
     upsertSkillRegistryEntry,
 } from '../src/features/skill-registry/skill-registry.js';
 import { resolveAgentEncounterPassives, resolvePassiveRecipeWithAgent, resolvePassiveSkillWithAgent, resolveSpecialSource, normalizeEncounterPayload, runAgentTurn } from '../src/features/tactical-combat/tactical-combat-agent.js';
@@ -815,3 +819,136 @@ describe('canonicalization', () => {
         ]));
     });
 });
+
+describe('enriched class card schema', () => {
+    it('supports both minimal legacy class skeletons and full compiled Class Cards', () => {
+        const legacy = normalizeSkillClass({ name: 'Wizard', skillIds: ['Fireball'] });
+        expect(legacy).toMatchObject({
+            id: 'wizard',
+            name: 'Wizard',
+            kind: 'base',
+            parents: [],
+            lewdCompatible: false,
+            progression: null,
+            promotionSeeds: [],
+            compiled: false,
+            skillIds: ['Fireball'],
+        });
+        expect(legacy.unlocks).toEqual({
+            novice: null,
+            apprentice: null,
+            adept: null,
+            expert: null,
+            mastered: null,
+        });
+
+        const compiled = normalizeSkillClass({
+            name: 'Warrior Maid',
+            brief: 'Frontline protector combining steel discipline with impeccable grace.',
+            kind: 'hybrid',
+            parents: ['Warrior', 'Maid'],
+            lewdCompatible: true,
+            compiled: true,
+            source: 'compiler',
+            progression: {
+                combatTier: 'high',
+                hitDie: 'd10',
+                favoredSaves: ['fortitude', 'reflex'],
+                preferredRow: 'front',
+                primaryStats: ['str', 'dex'],
+            },
+            unlocks: {
+                novice: {
+                    skill: { name: 'Poised Footwork', brief: 'Passive: flawless balance in heels or boots.', passive: true },
+                },
+                apprentice: {
+                    skill: { name: 'Sweeping Parry', kind: 'attack', damage: '1d8+2', range: 1, maxUses: 2 },
+                    bonus: { type: 'skill', target: 'Acrobatics', value: 1 },
+                },
+                mastered: {
+                    skill: { name: 'Unflappable Blade', brief: 'Passive: immune to distraction.', passive: true },
+                    capstoneTrial: 'Defend the manor single-handedly without spilling tea.',
+                },
+            },
+            promotionSeeds: [
+                { name: 'Royal Battle-Maid', condition: 'Master Warrior Maid and serve a sovereign house.', brief: 'Elite court guardian.' },
+            ],
+        });
+
+        expect(compiled).toMatchObject({
+            id: 'warrior-maid',
+            name: 'Warrior Maid',
+            kind: 'hybrid',
+            parents: ['Warrior', 'Maid'],
+            lewdCompatible: true,
+            compiled: true,
+            progression: {
+                combatTier: 'high',
+                hitDie: 'd10',
+                favoredSaves: ['fort', 'ref'],
+                preferredRow: 'front',
+                primaryStats: ['STR', 'DEX'],
+            },
+        });
+        expect(compiled.unlocks.novice.skill.mechanics.passive).toBe(true);
+        expect(compiled.unlocks.apprentice.skill.mechanics.passive).toBe(false);
+        expect(compiled.unlocks.apprentice.skill.mechanics.damage).toBe('1d8+2');
+        expect(compiled.unlocks.apprentice.bonus).toEqual({ type: 'skill', target: 'Acrobatics', value: 1 });
+        expect(compiled.unlocks.mastered.capstoneTrial).toContain('Defend the manor');
+        expect(compiled.promotionSeeds).toHaveLength(1);
+        expect(compiled.skillIds).toEqual(expect.arrayContaining(['Poised Footwork', 'Sweeping Parry', 'Unflappable Blade']));
+    });
+
+    it('upserts, finds, and merges Class Cards without downgrading compiled entries', () => {
+        const settings = makeSettings();
+        upsertSkillClass(settings, {
+            name: 'Knight',
+            brief: 'Oathbound armored vanguard.',
+            kind: 'promotion',
+            parents: ['Warrior'],
+            compiled: true,
+            source: 'compiler',
+            progression: { combatTier: 'high', hitDie: 'd10', favoredSaves: ['fort', 'will'], preferredRow: 'front', primaryStats: ['STR', 'CHA'] },
+            unlocks: {
+                novice: { skill: { name: 'Shield Oath', brief: 'Passive: +1 AC near allies.', passive: true } },
+                mastered: { skill: { name: 'Aegis of the Realm', brief: 'Passive: unbreakable bastion.', passive: true }, capstoneTrial: 'Hold the gate alone.' },
+            },
+            promotionSeeds: [{ name: 'Paladin', condition: 'Swear a sacred vow.' }],
+            owners: [{ type: 'character', name: 'Aria' }],
+        });
+
+        expect(findSkillClass(settings, 'knight')?.compiled).toBe(true);
+        expect(findSkillClass(settings, 'KNIGHT')?.name).toBe('Knight');
+
+        // Attempting to upsert an uncompiled memo skeleton must NOT downgrade the compiled card.
+        upsertSkillClass(settings, {
+            name: 'Knight',
+            skillIds: ['Shield Bash'],
+            source: 'memo',
+            compiled: false,
+            owners: [{ type: 'character', name: 'Garrick' }],
+        });
+
+        const afterUpsert = findSkillClass(settings, 'Knight');
+        expect(afterUpsert.compiled).toBe(true);
+        expect(afterUpsert.progression.hitDie).toBe('d10');
+        expect(afterUpsert.unlocks.mastered.skill.name).toBe('Aegis of the Realm');
+        expect(afterUpsert.skillIds).toContain('Shield Bash');
+        expect(afterUpsert.owners.map(o => o.name)).toEqual(expect.arrayContaining(['Aria', 'Garrick']));
+
+        // Merging a compiled primary with an uncompiled secondary preserves compiled fields.
+        const secondary = createEmptySkillRegistry();
+        upsertSkillClass(secondary, { name: 'Knight', skillIds: ['Rally'], compiled: false, source: 'memo' });
+        const merged = mergeSkillRegistries(settings.skillRegistry, secondary);
+        expect(merged.classes.knight.compiled).toBe(true);
+        expect(merged.classes.knight.progression.hitDie).toBe('d10');
+        expect(merged.classes.knight.promotionSeeds).toHaveLength(1);
+        expect(merged.classes.knight.skillIds).toContain('Rally');
+
+        // Merging an uncompiled primary with a compiled secondary upgrades cleanly.
+        const upgraded = mergeSkillRegistries(secondary, settings.skillRegistry);
+        expect(upgraded.classes.knight.compiled).toBe(true);
+        expect(upgraded.classes.knight.unlocks.mastered.skill.name).toBe('Aegis of the Realm');
+    });
+});
+

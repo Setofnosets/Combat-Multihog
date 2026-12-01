@@ -108,7 +108,7 @@ describe('Tactical Combat settings tab contract', () => {
             'tacticalCombatGridPreset: "15x15"',
             'tacticalCombatGridRows: 15',
             'tacticalCombatGridCols: 15',
-            'tacticalCombatTurnStyle: "phase"',
+            'tacticalCombatTurnStyle: "initiative"',
             'tacticalCombatTerrainTheme: "auto"',
             'tacticalCombatTerrainDensity: 35',
             'tacticalCombatMovement: 6',

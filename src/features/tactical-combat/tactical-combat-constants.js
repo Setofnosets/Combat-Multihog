@@ -138,7 +138,7 @@ export const TC_TERRAIN = {
     },
     hazard: {
         id: 'hazard',
-        label: 'Hazard (1d4)',
+        label: 'Hazard',
         glyph: '✶',
         color: '#8f3328',
         textColor: '#ffd7d0',
@@ -147,20 +147,21 @@ export const TC_TERRAIN = {
         cover: 0,
         attackBonus: 0,
         blocksLos: false,
-        description: 'Fire, acid, or spikes. 1d4 damage at the start of each round spent here.',
+        description: 'Fire, acid, or spikes. Tier-scaled hazard damage (1d4–3d6) at the start of each round spent here.',
     },
     objective: {
         id: 'objective',
-        label: 'Objective',
+        label: 'Objective (+1 atk)',
         glyph: '◆',
         color: '#5c467f',
         textColor: '#e8dcff',
         walkable: true,
         moveCost: 1,
         cover: 0,
-        attackBonus: 0,
+        attackBonus: 1,
+        moraleBonus: 2,
         blocksLos: false,
-        description: 'A tactical objective. Holding it is narrative flavour.',
+        description: 'A tactical objective. Holding it grants +1 attack and +2 morale resilience.',
     },
 };
 
@@ -232,7 +233,7 @@ export const TC_SIDE_COLORS = {
 export const TC_UNIT_COLORS = ['#5aa9ff', '#ffb347', '#6fd08c', '#c58cff', '#ff7b7b', '#53d4e0'];
 
 export const TC_DEFAULT_GRID_PRESET = '15x15';
-export const TC_DEFAULT_TURN_STYLE = 'phase';
+export const TC_DEFAULT_TURN_STYLE = 'initiative';
 export const TC_DEFAULT_TERRAIN_THEME = 'auto';
 export const TC_DEFAULT_TERRAIN_DENSITY = 35;
 export const TC_DEFAULT_MOVEMENT = 6;
@@ -241,6 +242,170 @@ export const TC_MIN_DIMENSION = 5;
 export const TC_MAX_DIMENSION = 40;
 export const TC_DYNAMIC_MIN = 8;
 export const TC_DYNAMIC_MAX = 24;
+
+/** Unified 5-tier NPC/Boss balance bands shared across Narrated, State Tracker, Tactical, and Traditional combat. */
+export const TC_ENEMY_TIERS = {
+    minion: {
+        id: 'minion',
+        label: 'Minion',
+        hp: [8, 15],
+        soloHp: [12, 20],
+        ac: [10, 12],
+        attackBonus: [0, 2],
+        apr: 1,
+        spellDc: [11, 12],
+        saves: [0, 2],
+        hazardDice: '1d4',
+        legendaryResistances: 0,
+        moraleDc: 11,
+    },
+    soldier: {
+        id: 'soldier',
+        label: 'Soldier',
+        hp: [18, 32],
+        soloHp: [24, 40],
+        ac: [13, 15],
+        attackBonus: [3, 5],
+        apr: 1,
+        spellDc: [12, 14],
+        saves: [2, 4],
+        hazardDice: '1d4',
+        legendaryResistances: 0,
+        moraleDc: 12,
+    },
+    elite: {
+        id: 'elite',
+        label: 'Elite',
+        hp: [36, 65],
+        soloHp: [55, 85],
+        ac: [15, 17],
+        attackBonus: [6, 9],
+        apr: 2,
+        spellDc: [15, 17],
+        saves: [3, 6],
+        hazardDice: '1d6',
+        legendaryResistances: 0,
+        moraleDc: 10,
+    },
+    boss: {
+        id: 'boss',
+        label: 'Boss',
+        hp: [75, 135],
+        soloHp: [110, 190],
+        ac: [16, 19],
+        attackBonus: [9, 12],
+        apr: 2,
+        spellDc: [17, 20],
+        saves: [5, 8],
+        hazardDice: '2d6',
+        legendaryResistances: 2,
+        moraleDc: 0,
+    },
+    legendary: {
+        id: 'legendary',
+        label: 'Legendary',
+        hp: [160, 350],
+        soloHp: [220, 500],
+        ac: [19, 22],
+        attackBonus: [13, 17],
+        apr: 2,
+        spellDc: [21, 24],
+        saves: [8, 12],
+        hazardDice: '3d6',
+        legendaryResistances: 3,
+        moraleDc: 0,
+    },
+};
+
+export const TC_ENGAGEMENT_RANGES = {
+    close: { id: 'close', label: 'Close (3–5 cells)', min: 3, max: 5 },
+    medium: { id: 'medium', label: 'Medium (5–8 cells)', min: 5, max: 8 },
+    far: { id: 'far', label: 'Far (7–10 cells)', min: 7, max: 10 },
+};
+
+export const TC_THEME_ENGAGEMENT_RANGE = {
+    interior: 'close',
+    dungeon: 'medium',
+    cave: 'medium',
+    city: 'medium',
+    forest: 'far',
+    plain: 'far',
+};
+
+/** Encounter Pacing / Lethality presets (never override world-realism stats for named bosses). */
+export const TC_PACING_PRESETS = {
+    standard: {
+        id: 'standard',
+        label: 'Standard',
+        deathSaveDc: 10,
+        deathSaveMaxFails: 3,
+        instantOverkillDeath: true,
+        moraleHpPct: 0.35,
+        moraleDcMod: 0,
+        genericHpMultiplier: 1.0,
+    },
+    gritty: {
+        id: 'gritty',
+        label: 'Gritty / Lethal',
+        deathSaveDc: 12,
+        deathSaveMaxFails: 2,
+        instantOverkillDeath: true,
+        moraleHpPct: 0.25,
+        moraleDcMod: -2,
+        genericHpMultiplier: 1.15,
+    },
+    forgiving: {
+        id: 'forgiving',
+        label: 'Cinematic / Forgiving',
+        deathSaveDc: 8,
+        deathSaveMaxFails: 3,
+        instantOverkillDeath: false,
+        moraleHpPct: 0.45,
+        moraleDcMod: 2,
+        genericHpMultiplier: 0.85,
+    },
+};
+
+export function normalizeCombatPacingPreset(value) {
+    const key = String(value ?? '').trim().toLowerCase();
+    return TC_PACING_PRESETS[key] ? key : 'standard';
+}
+
+export function getCombatPacingConfig(preset) {
+    return TC_PACING_PRESETS[normalizeCombatPacingPreset(preset)] || TC_PACING_PRESETS.standard;
+}
+
+export function normalizeEnemyTier(value) {
+    const key = String(value ?? '').trim().toLowerCase();
+    if (TC_ENEMY_TIERS[key]) return key;
+    if (/legendary|mythic|ancient|world[- ]?threat/i.test(key)) return 'legendary';
+    if (/boss|overlord|champion|warlord|leader|warden|alpha/i.test(key)) return 'boss';
+    if (/elite|veteran|captain|knight|lieutenant|enforcer/i.test(key)) return 'elite';
+    if (/minion|fodder|grunt|mook|rabid|weak/i.test(key)) return 'minion';
+    if (/soldier|trained|guard|bandit|scout|warrior/i.test(key)) return 'soldier';
+    return '';
+}
+
+export function inferEnemyTierFromStats(unit) {
+    const explicit = normalizeEnemyTier(unit?.tier) || normalizeEnemyTier(unit?.notes) || normalizeEnemyTier(unit?.classLabel);
+    if (explicit) return explicit;
+    if (unit?.isBoss === true) return 'boss';
+    const hp = Number(unit?.maxHp) || 0;
+    const atk = Number(unit?.attackBonus) || 0;
+    if (hp >= 160 || atk >= 13) return 'legendary';
+    if (hp >= 75 || atk >= 9) return 'boss';
+    if (hp >= 36 || atk >= 6) return 'elite';
+    if (hp >= 18 || atk >= 3) return 'soldier';
+    return 'minion';
+}
+
+export function resolveEngagementRange(theme = 'dungeon', explicit = '', surprise = false) {
+    const key = String(explicit || '').trim().toLowerCase();
+    if (TC_ENGAGEMENT_RANGES[key]) return TC_ENGAGEMENT_RANGES[key];
+    if (surprise) return TC_ENGAGEMENT_RANGES.close;
+    const themeKey = TC_THEME_ENGAGEMENT_RANGE[String(theme || '').toLowerCase()] || 'medium';
+    return TC_ENGAGEMENT_RANGES[themeKey];
+}
 
 /**
  * @param {number} value
@@ -328,8 +493,8 @@ export function describeArea(area) {
 }
 
 /**
- * Resolve configured grid dimensions. Dynamic mode scales with the roster so
- * large parties still get room to maneuver.
+ * Resolve configured grid dimensions. Dynamic mode scales tightly with the
+ * combatant count so 1v1 and 3v1 encounters don't waste turns jogging across empty space.
  *
  * @param {{ tacticalCombatGridPreset?: string, tacticalCombatGridRows?: number, tacticalCombatGridCols?: number }} settings
  * @param {number} [unitCount]
@@ -348,9 +513,9 @@ export function resolveGridDimensions(settings, unitCount = 4) {
             mode: 'custom',
         };
     }
-    // Dynamic: 8 minimum, 24 maximum. 8 cells per combatant leaves tactical room.
+    // Dynamic: 8 minimum, 24 maximum. Tightened footprint (~6 cells per combatant) keeps melee active on Turn 1.
     const units = Math.max(2, Number(unitCount) || 4);
-    const size = clampInt(Math.ceil(Math.sqrt(units * 8)), TC_DYNAMIC_MIN, TC_DYNAMIC_MAX);
+    const size = clampInt(Math.ceil(Math.sqrt(units * 6)) + 3, TC_DYNAMIC_MIN, TC_DYNAMIC_MAX);
     return { rows: size, cols: size, mode: 'dynamic' };
 }
 
@@ -367,7 +532,7 @@ export function terrainChar(id) {
  * Shape of an action catalogue entry sent to the agent and shown in the UI.
  * `type` is intentionally a fixed vocabulary: the engine interprets only these.
  */
-export const TC_ACTION_TYPES = ['move', 'attack', 'skill', 'item', 'defend', 'wait', 'flee'];
+export const TC_ACTION_TYPES = ['move', 'dash', 'attack', 'skill', 'item', 'defend', 'stabilize', 'switch_row', 'wait', 'flee'];
 
 /** Area templates currently supported by the tactical engine. */
 export const TC_AREA_SHAPES = ['burst'];
@@ -382,10 +547,16 @@ export const DEFAULT_TACTICAL_ACTION_CATALOG = [
         description: 'Move up to your remaining movement. You may move before or after your action.',
     },
     {
+        type: 'dash',
+        label: 'Dash',
+        enabled: true,
+        description: 'Spend your main action to double your movement budget this turn and close distance quickly.',
+    },
+    {
         type: 'attack',
         label: 'Attack',
         enabled: true,
-        description: 'Make one weapon or cantrip attack against a target in range.',
+        description: 'Make your weapon or cantrip attack sequence (1–3 attacks per APR) against a target in range.',
     },
     {
         type: 'skill',
@@ -403,7 +574,13 @@ export const DEFAULT_TACTICAL_ACTION_CATALOG = [
         type: 'defend',
         label: 'Defend',
         enabled: true,
-        description: '+4 AC until the start of your next turn. Consumes your main action.',
+        description: 'Impose Disadvantage on incoming attacks and gain +2 Reflex saves until your next turn. Consumes your main action.',
+    },
+    {
+        type: 'stabilize',
+        label: 'Stabilize',
+        enabled: true,
+        description: 'Stabilize an adjacent downed ally so they stop rolling death saves. Consumes your main action.',
     },
     {
         type: 'wait',

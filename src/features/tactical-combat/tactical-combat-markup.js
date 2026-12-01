@@ -7,13 +7,24 @@
 
 import {
     TC_ACTION_TYPES,
+    TC_ENEMY_TIERS,
+    TC_PACING_PRESETS,
     TC_SIDE_COLORS,
     TC_SIDE_LABELS,
     TC_TERRAIN,
     TC_TERRAIN_KEYS,
     TC_TURN_STYLES,
     describeArea,
+    getCombatPacingConfig,
+    inferEnemyTierFromStats,
+    normalizeEnemyTier,
 } from './tactical-combat-constants.js';
+import {
+    baseSlotUnitId,
+    getEncounterShapeMeta,
+    getUnitMovementBudget,
+    isBossExtraSlot,
+} from './tactical-combat-engine.js';
 import { describeResource, hasUses } from './tactical-combat-resources.js';
 import { describePassiveTrigger, isPassiveFlavourOnly, isPassiveRecipePending } from './tactical-combat-passives.js';
 import { formatStatusCondition } from './tactical-combat-status.js';
@@ -33,12 +44,151 @@ function pct(value, max) {
     return Math.max(0, Math.min(100, Math.round((n / m) * 100)));
 }
 
+export function formatRosterSourceLabel(source) {
+    const key = String(source || '').trim().toLowerCase();
+    if (key === 'existing' || key === 'combat' || key === '[combat]') return '[COMBAT]';
+    if (key === 'agent' || key === 'architect') return 'Architect';
+    if (key === 'lorebook') return 'Lorebook';
+    if (key === 'dungeon' || key === 'dungeon_reality') return 'Dungeon';
+    if (key === 'memo') return 'Memo';
+    return 'Local';
+}
+
+export function renderEncounterShapePill(state) {
+    if (!state || !Array.isArray(state.units) || !state.units.length) return '';
+    const meta = getEncounterShapeMeta(state);
+    const sourceRaw = state.meta?.rosterSource || state.rosterSource || meta.source || 'local';
+    const sourceLabel = formatRosterSourceLabel(sourceRaw);
+    const roleLabel = meta.isBossFight
+        ? (meta.highestTier === 'legendary' ? 'Legendary' : 'Boss')
+        : (meta.tierLabel || 'Standard');
+    const pacing = meta.pacingPreset && meta.pacingPreset !== 'standard'
+        ? (TC_PACING_PRESETS[meta.pacingPreset]?.label || meta.pacingPreset)
+        : '';
+    const parts = [meta.ratioLabel, roleLabel, sourceLabel];
+    if (pacing) parts.push(pacing);
+    const text = parts.join(' · ');
+    const title = `Encounter shape: ${meta.playerCount} party vs ${meta.enemyCount} enemies · Highest tier: ${meta.tierLabel} · Source: ${sourceLabel} · Pacing: ${TC_PACING_PRESETS[meta.pacingPreset]?.label || 'Standard'}`;
+    return `<span class="rt-tc-shape-pill" title="${escapeHtml(title)}">${escapeHtml(text)}</span>`;
+}
+
+export function collectActiveTelegraphs(state) {
+    const list = [];
+    const seen = new Set();
+    const pushUnique = (telegraph, fallbackCasterId = '', fallbackCasterName = '') => {
+        if (!telegraph || typeof telegraph !== 'object' || telegraph.resolved) return;
+        const casterId = String(telegraph.casterId || telegraph.unitId || fallbackCasterId || '');
+        const caster = casterId
+            ? (state?.units || []).find(unit => unit.id === casterId)
+            : null;
+        if (caster && (caster.defeated || caster.fled)) return;
+        const name = String(telegraph.name || telegraph.label || 'Telegraphed Strike');
+        const key = `${casterId}:${name.toLowerCase()}`;
+        if (seen.has(key)) return;
+        seen.add(key);
+        list.push({
+            ...telegraph,
+            casterId,
+            casterName: telegraph.casterName || fallbackCasterName || caster?.name || '',
+        });
+    };
+    if (Array.isArray(state?.telegraphs)) {
+        for (const telegraph of state.telegraphs) {
+            pushUnique(telegraph);
+        }
+    }
+    for (const unit of state?.units || []) {
+        if (!unit || unit.defeated || unit.fled || !unit.bossMeta?.activeTelegraph) continue;
+        pushUnique(unit.bossMeta.activeTelegraph, unit.id, unit.name);
+    }
+    return list;
+}
+
+export function renderTelegraphBanner(state) {
+    const telegraphs = collectActiveTelegraphs(state);
+    if (!telegraphs.length) return '';
+    const items = telegraphs.map(telegraph => {
+        const who = telegraph.casterName ? `${telegraph.casterName}: ` : '';
+        const name = telegraph.name || 'Telegraphed Strike';
+        const save = String(telegraph.save || 'ref').toUpperCase();
+        const dc = Number(telegraph.saveDC) || 0;
+        const zone = Array.isArray(telegraph.cells) && telegraph.cells.length
+            ? `${telegraph.cells.length} danger tile${telegraph.cells.length === 1 ? '' : 's'}`
+            : telegraph.row
+                ? `${telegraph.row === 'back' ? 'Back Row' : 'Front Row'}`
+                : Array.isArray(telegraph.targetIds) && telegraph.targetIds.length
+                    ? `${telegraph.targetIds.length} marked target${telegraph.targetIds.length === 1 ? '' : 's'}`
+                    : 'marked zone';
+        const dcText = dc ? ` · ${save} DC ${dc}` : '';
+        return `<span class="rt-tc-telegraph-item">⚠ <strong>${escapeHtml(`${who}${name}`)}</strong> (${escapeHtml(zone)}${escapeHtml(dcText)})</span>`;
+    }).join('');
+    return `<div class="rt-tc-telegraph-banner" role="alert">${items}</div>`;
+}
+
+export function renderUnitHudChips(unit, state = null) {
+    if (!unit) return '';
+    const chips = [];
+    const apr = Array.isArray(unit.attacks) && unit.attacks.length
+        ? unit.attacks.length
+        : (Number(unit.apr) || 1);
+    if (apr > 1) {
+        chips.push(`<span class="rt-tc-chip rt-tc-apr-chip" title="${escapeHtml(`${apr} attacks per Attack action`)}">${apr} APR</span>`);
+    }
+    if (unit.isBoss || unit.bossMeta) {
+        const maxLr = Math.max(0, Number(unit.bossMeta?.maxLegendaryResistances) || 0);
+        const curLr = Math.max(0, Number(unit.bossMeta?.legendaryResistances) || 0);
+        if (maxLr > 0) {
+            const pips = `${'●'.repeat(Math.min(curLr, maxLr))}${'○'.repeat(Math.max(0, maxLr - curLr))}`;
+            chips.push(`<span class="rt-tc-chip rt-tc-lr-pips" title="${escapeHtml(`Legendary Resistance: ${curLr}/${maxLr} remaining`)}">LR ${curLr}/${maxLr} ${pips}</span>`);
+        }
+        if (unit.bossMeta?.bloodiedTriggered) {
+            chips.push('<span class="rt-tc-chip rt-tc-bloodied-badge" title="Phase 2 — Bloodied (50% HP triggered)">BLOODIED</span>');
+        }
+    }
+    if (unit.downed && !unit.defeated && !unit.fled) {
+        if (unit.stabilized) {
+            chips.push('<span class="rt-tc-chip rt-tc-downed-pips is-stabilized" title="Downed but stabilized — no longer rolling death saves">STABILIZED</span>');
+        } else {
+            const pacing = getCombatPacingConfig(state?.rules?.pacingPreset);
+            const maxFails = Math.max(1, Number(pacing.deathSaveMaxFails) || 3);
+            const succ = Math.max(0, Math.min(3, Number(unit.deathSaves?.successes) || 0));
+            const fail = Math.max(0, Math.min(maxFails, Number(unit.deathSaves?.failures) || 0));
+            const succPips = `${'●'.repeat(succ)}${'○'.repeat(Math.max(0, 3 - succ))}`;
+            const failPips = `${'●'.repeat(fail)}${'○'.repeat(Math.max(0, maxFails - fail))}`;
+            chips.push(`<span class="rt-tc-chip rt-tc-chip-danger rt-tc-downed-pips" title="${escapeHtml(`Downed — Death Saves: ${succ}/3 successes, ${fail}/${maxFails} failures`)}">DOWNED ✓${succPips} / ✕${failPips}</span>`);
+        }
+    }
+    if (Array.isArray(unit.immunities) && unit.immunities.length) {
+        chips.push(`<span class="rt-tc-chip rt-tc-affinity-chip is-immune" title="Damage immunities (0×)">Immune: ${escapeHtml(unit.immunities.join(', '))}</span>`);
+    }
+    if (Array.isArray(unit.resistances) && unit.resistances.length) {
+        chips.push(`<span class="rt-tc-chip rt-tc-affinity-chip is-resist" title="Damage resistances (0.5×)">Resist: ${escapeHtml(unit.resistances.join(', '))}</span>`);
+    }
+    if (Array.isArray(unit.vulnerabilities) && unit.vulnerabilities.length) {
+        chips.push(`<span class="rt-tc-chip rt-tc-affinity-chip is-vulnerable" title="Damage vulnerabilities (2×)">Vuln: ${escapeHtml(unit.vulnerabilities.join(', '))}</span>`);
+    }
+    if (unit.side === 'enemy' && !unit.isBoss) {
+        const moraleState = typeof unit.morale === 'object' && unit.morale
+            ? String(unit.morale.status || unit.morale.label || '')
+            : String(unit.morale || '');
+        if (unit.routed || moraleState.toLowerCase() === 'routed' || unit.defeatCause === 'morale') {
+            chips.push('<span class="rt-tc-chip rt-tc-chip-danger rt-tc-morale-chip" title="Enemy morale broken">Routed</span>');
+        } else if (moraleState) {
+            chips.push(`<span class="rt-tc-chip rt-tc-morale-chip" title="Enemy morale state">Morale: ${escapeHtml(moraleState)}</span>`);
+        } else if (Number(unit.moraleCheckedRound) > 0 && !unit.defeated && !unit.fled) {
+            chips.push(`<span class="rt-tc-chip rt-tc-morale-chip" title="${escapeHtml(`Morale tested in Round ${unit.moraleCheckedRound}`)}">Morale: Shaken</span>`);
+        }
+    }
+    return chips.join('');
+}
+
 function phaseLabel(state) {
     if (state.status !== 'active') return state.outcome?.label || 'Combat ended';
     if (state.turnStyle === 'phase') return state.phase === 'enemy' ? 'Enemy Phase' : 'Player Phase';
-    const active = state.units.find(unit => unit.id === state.initiativeOrder?.[state.turnIndex]);
+    const slotId = state.initiativeOrder?.[state.turnIndex];
+    const active = state.units.find(unit => unit.id === baseSlotUnitId(slotId));
     if (!active) return 'Initiative';
-    return `${active.name}'s Turn`;
+    return isBossExtraSlot(slotId) ? `${active.name}'s Turn (⚡ Extra)` : `${active.name}'s Turn`;
 }
 
 function turnStyleLabel(state) {
@@ -50,11 +200,18 @@ function unitClass(unit) {
 }
 
 function statusChips(unit) {
+    let hasDefendingStatus = false;
     const chips = (unit.statuses || []).map(status => {
+        if (status?.id === 'defending') {
+            hasDefendingStatus = true;
+            return '<span class="rt-tc-chip rt-tc-chip-status" title="Incoming attacks suffer Disadvantage; +2 Reflex saves until next turn.">Defending (Disadv vs attacks, +2 Ref)</span>';
+        }
         const label = formatStatusCondition(status);
         return `<span class="rt-tc-chip rt-tc-chip-status">${escapeHtml(label)}</span>`;
     });
-    if (unit.defending) chips.push('<span class="rt-tc-chip rt-tc-chip-status">Defending (+4 AC)</span>');
+    if (unit.defending && !hasDefendingStatus) {
+        chips.push('<span class="rt-tc-chip rt-tc-chip-status" title="Incoming attacks suffer Disadvantage; +2 Reflex saves until next turn.">Defending (Disadv vs attacks, +2 Ref)</span>');
+    }
     return chips.join('');
 }
 
@@ -66,12 +223,13 @@ function renderHeader(state, view) {
     const status = state.status !== 'active'
         ? `<span class="rt-tc-outcome-pill rt-tc-outcome-${escapeHtml(state.status)}">${escapeHtml(state.outcome?.label || 'Ended')}</span>`
         : '';
+    const shapePill = renderEncounterShapePill(state);
     const busy = view.busy
         ? `<span class="rt-tc-busy-pill"><i class="rt-tc-spinner" aria-hidden="true"></i> ${escapeHtml(view.busyLabel || 'Combat agent thinking…')}</span>`
         : '';
     return `<header class="rt-tc-header">
         <div class="rt-tc-title-wrap">
-            <div class="rt-tc-kicker">Tactical Combat ${status}</div>
+            <div class="rt-tc-kicker">Tactical Combat ${shapePill} ${status}</div>
             <h2 class="rt-tc-title">${escapeHtml(state.title)}</h2>
             <div class="rt-tc-meta">
                 <span>Round ${Number(state.round) || 1}</span>
@@ -96,24 +254,46 @@ function renderInitiativeRail(state) {
     const order = Array.isArray(state.initiativeOrder) && state.initiativeOrder.length
         ? state.initiativeOrder
         : state.units.map(unit => unit.id);
-    const items = order.map(id => {
-        const unit = state.units.find(candidate => candidate.id === id);
+    const activeSlot = state.initiativeOrder?.[state.turnIndex];
+    const items = order.map(slotId => {
+        const extra = isBossExtraSlot(slotId);
+        const unitId = baseSlotUnitId(slotId);
+        const unit = state.units.find(candidate => candidate.id === unitId);
         if (!unit) return '';
-        const active = state.turnStyle === 'initiative' && state.initiativeOrder?.[state.turnIndex] === unit.id && state.status === 'active';
+        const active = state.turnStyle === 'initiative' && activeSlot === slotId && state.status === 'active';
+        const score = extra ? Math.floor((Number(unit.initiative) || 0) / 2) : (Number(unit.initiative) || 0);
         const classes = [
             'rt-tc-init-item',
             `rt-tc-side-${unit.side}`,
+            extra ? 'is-boss-extra' : '',
             active ? 'is-active' : '',
             unit.defeated ? 'is-defeated' : '',
             unit.fled ? 'is-fled' : '',
+            unit.downed ? 'is-downed' : '',
         ].filter(Boolean).join(' ');
-        return `<button type="button" class="${classes}" data-tc-select-unit="${escapeHtml(unit.id)}" title="${escapeHtml(`${unit.name} — initiative ${unit.initiative}`)}">
+        const title = extra
+            ? `${unit.name} (Boss Extra Activation) — initiative ${score}`
+            : `${unit.name} — initiative ${score}`;
+        return `<button type="button" class="${classes}" data-tc-select-unit="${escapeHtml(unit.id)}" title="${escapeHtml(title)}">
             <span class="rt-tc-init-dot" style="--tc-unit:${escapeHtml(unit.color || TC_SIDE_COLORS[unit.side])}"></span>
             <span class="rt-tc-init-name">${escapeHtml(unit.name)}</span>
-            <span class="rt-tc-init-score">${Number(unit.initiative) || 0}</span>
+            ${extra ? '<span class="rt-tc-init-extra">⚡ Extra</span>' : ''}
+            <span class="rt-tc-init-score">${score}</span>
         </button>`;
     }).join('');
     return `<div class="rt-tc-initiative" aria-label="Initiative order">${items}</div>`;
+}
+
+function buildTelegraphCellSet(state) {
+    const set = new Set();
+    for (const telegraph of collectActiveTelegraphs(state)) {
+        for (const cell of telegraph.cells || []) {
+            if (cell && Number.isFinite(Number(cell.x)) && Number.isFinite(Number(cell.y))) {
+                set.add(`${Number(cell.x)},${Number(cell.y)}`);
+            }
+        }
+    }
+    return set;
 }
 
 export function buildCellMarkup(state, unit, x, y, view = {}, corpse = null) {
@@ -126,6 +306,10 @@ export function buildCellMarkup(state, unit, x, y, view = {}, corpse = null) {
         ? view.supportTargets.has(key)
         : Array.isArray(view.supportTargets) && view.supportTargets.includes(key);
     const inRange = view.rangeCells instanceof Set ? view.rangeCells.has(key) : Array.isArray(view.rangeCells) && view.rangeCells.includes(key);
+    const telegraphSet = view.telegraphCells instanceof Set
+        ? view.telegraphCells
+        : (Array.isArray(view.telegraphCells) ? new Set(view.telegraphCells) : buildTelegraphCellSet(state));
+    const isTelegraphed = telegraphSet.has(key);
     const preview = view.aoePreview || null;
     const inArea = preview?.cells instanceof Set ? preview.cells.has(key) : false;
     const areaTarget = preview?.targetCells instanceof Set ? preview.targetCells.has(key) : false;
@@ -149,6 +333,7 @@ export function buildCellMarkup(state, unit, x, y, view = {}, corpse = null) {
         reachable ? 'is-reachable' : '',
         supportTarget ? 'is-support-target' : (target ? 'is-target' : ''),
         inRange ? 'is-in-range' : '',
+        isTelegraphed ? 'rt-tc-telegraph-cell' : '',
         inArea ? 'is-area-preview' : '',
         areaHeal ? 'is-area-heal' : (areaTarget ? 'is-area-hit' : ''),
         areaBlocked ? 'is-area-blocked' : '',
@@ -164,12 +349,14 @@ export function buildCellMarkup(state, unit, x, y, view = {}, corpse = null) {
         const tokenClasses = [
             'rt-tc-token',
             `rt-tc-side-${liveUnit.side}`,
+            liveUnit.downed ? 'is-downed' : '',
+            liveUnit.isBoss ? 'is-boss' : '',
             selected ? 'is-selected' : '',
             active ? 'is-active' : '',
         ].filter(Boolean).join(' ');
         const hpWidth = pct(liveUnit.hp, liveUnit.maxHp);
         const wpWidth = liveUnit.maxWillpower ? pct(liveUnit.willpower, liveUnit.maxWillpower) : 0;
-        const tokenTitle = `${liveUnit.name}${liveUnit.classLabel ? ` (${liveUnit.classLabel})` : ''} — ${liveUnit.hp}/${liveUnit.maxHp} HP${liveUnit.maxWillpower ? `, ${liveUnit.willpower}/${liveUnit.maxWillpower} Willpower` : ''}, AC ${liveUnit.ac}`;
+        const tokenTitle = `${liveUnit.name}${liveUnit.classLabel ? ` (${liveUnit.classLabel})` : ''}${liveUnit.downed ? ' [Downed]' : ''} — ${liveUnit.hp}/${liveUnit.maxHp} HP${liveUnit.maxWillpower ? `, ${liveUnit.willpower}/${liveUnit.maxWillpower} Willpower` : ''}, AC ${liveUnit.ac}`;
         content += `<span class="${tokenClasses}" style="--tc-unit:${escapeHtml(liveUnit.color || TC_SIDE_COLORS[liveUnit.side])}" data-tc-select-unit="${escapeHtml(liveUnit.id)}" title="${escapeHtml(tokenTitle)}">
             <span class="rt-tc-token-glyph">${escapeHtml(liveUnit.glyph || liveUnit.name.slice(0, 2).toUpperCase())}</span>
             <span class="rt-tc-token-hp" aria-hidden="true"><i style="width:${hpWidth}%"></i></span>
@@ -182,7 +369,7 @@ export function buildCellMarkup(state, unit, x, y, view = {}, corpse = null) {
         content += `<span class="${broken ? 'rt-tc-broken' : 'rt-tc-corpse'}" title="${escapeHtml(corpseTitle)}" aria-hidden="true">${broken ? 'z' : '✕'}</span>`;
     }
     const coord = view.showCoords ? `<span class="rt-tc-coords">${x},${y}</span>` : '';
-    const label = `${terrain.label} at ${x},${y}${occupied ? `; ${liveUnit.name}` : hasCorpse ? `; defeated ${corpseUnit.name}` : ''}${reachable ? '; reachable' : ''}${supportTarget ? '; support target' : target ? '; targetable' : ''}${inRange ? '; in ability range' : ''}${inArea ? '; area preview' : ''}${areaTarget ? '; area target' : ''}${areaBlocked ? '; blocked' : ''}`;
+    const label = `${terrain.label} at ${x},${y}${occupied ? `; ${liveUnit.name}` : hasCorpse ? `; defeated ${corpseUnit.name}` : ''}${reachable ? '; reachable' : ''}${supportTarget ? '; support target' : target ? '; targetable' : ''}${inRange ? '; in ability range' : ''}${isTelegraphed ? '; telegraphed strike danger' : ''}${inArea ? '; area preview' : ''}${areaTarget ? '; area target' : ''}${areaBlocked ? '; blocked' : ''}`;
     return `<button type="button" class="${classes}" data-tc-cell="${key}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}" style="--tc-terrain:${terrain.color};--tc-terrain-fg:${terrain.textColor}">${content}${coord}</button>`;
 }
 
@@ -195,15 +382,19 @@ function renderGrid(state, view) {
         if (unit.defeated) corpseByCell.set(key, unit);
         else liveByCell.set(key, unit);
     }
+    const telegraphCells = buildTelegraphCellSet(state);
+    const gridView = { ...view, telegraphCells };
     const cells = [];
     for (let y = 0; y < state.grid.rows; y += 1) {
         for (let x = 0; x < state.grid.cols; x += 1) {
             const key = `${x},${y}`;
-            cells.push(buildCellMarkup(state, liveByCell.get(key) || null, x, y, view, corpseByCell.get(key) || null));
+            cells.push(buildCellMarkup(state, liveByCell.get(key) || null, x, y, gridView, corpseByCell.get(key) || null));
         }
     }
     const hint = view.aoePreview?.hint || view.targetHint || '';
-    return `<div class="rt-tc-target-hint" id="rt-tc-target-hint" data-default-hint="${escapeHtml(hint)}" aria-live="polite">${escapeHtml(hint)}</div>
+    const telegraphBanner = renderTelegraphBanner(state);
+    return `${telegraphBanner}
+        <div class="rt-tc-target-hint" id="rt-tc-target-hint" data-default-hint="${escapeHtml(hint)}" aria-live="polite">${escapeHtml(hint)}</div>
         <div class="rt-tc-grid-wrap">
         <div class="rt-tc-grid" role="grid" aria-label="Combat grid ${state.grid.cols} by ${state.grid.rows}" style="--tc-cols:${state.grid.cols};--tc-rows:${state.grid.rows}">
             ${cells.join('')}
@@ -246,6 +437,34 @@ export function renderActionPreview(view) {
     </div>`;
 }
 
+function renderDeploymentRoster(state, view) {
+    if (state.status !== 'active' || !state.deployment?.active) return '';
+    const enemies = (state.units || []).filter(unit => unit.side === 'enemy' && !unit.defeated && !unit.fled);
+    const fallbackSource = state.meta?.rosterSource || state.rosterSource || state.encounterSource || 'local';
+    const rows = enemies.map(enemy => {
+        const tierKey = normalizeEnemyTier(enemy.tier) || inferEnemyTierFromStats(enemy);
+        const tierLabel = TC_ENEMY_TIERS[tierKey]?.label || 'Soldier';
+        const sourceLabel = formatRosterSourceLabel(enemy.source || fallbackSource);
+        const bossLabel = enemy.isBoss ? '★ Boss' : 'Boss';
+        return `<div class="rt-tc-deploy-row" data-unit-id="${escapeHtml(enemy.id)}">
+            <div class="rt-tc-deploy-info">
+                <strong class="rt-tc-deploy-name">${escapeHtml(enemy.name)}</strong>
+                <span class="rt-tc-source-badge">${escapeHtml(sourceLabel)}</span>
+                <span class="rt-tc-chip">${escapeHtml(tierLabel)}</span>
+                <span class="rt-tc-deploy-stats">HP ${Number(enemy.hp)}/${Number(enemy.maxHp)} · AC ${Number(enemy.ac)}</span>
+            </div>
+            <div class="rt-tc-deploy-controls">
+                <button type="button" class="rt-tc-mini-btn ${enemy.isBoss ? 'is-active' : ''}" data-tc-action="deploy-boss" data-unit-id="${escapeHtml(enemy.id)}" title="${enemy.isBoss ? 'Remove Boss mechanics' : 'Mark as Boss'}" ${view.busy ? 'disabled' : ''}>${bossLabel}</button>
+                <button type="button" class="rt-tc-mini-btn rt-tc-mini-danger" data-tc-action="deploy-remove" data-unit-id="${escapeHtml(enemy.id)}" title="Remove enemy from pre-battle roster" ${enemies.length <= 1 || view.busy ? 'disabled' : ''}>Remove</button>
+            </div>
+        </div>`;
+    }).join('');
+    return `<section class="rt-tc-deploy-roster" aria-label="Pre-battle enemy roster review">
+        <div class="rt-tc-subtitle">Enemy roster review <span>(${enemies.length})</span></div>
+        <div class="rt-tc-deploy-list">${rows || '<div class="rt-tc-log-empty">No enemies in roster.</div>'}</div>
+    </section>`;
+}
+
 function renderUnitCard(state, view) {
     const unit = state.units.find(candidate => candidate.id === view.selectedUnitId && !candidate.defeated && !candidate.fled)
         || state.units.find(candidate => candidate.id === view.activeUnitId && !candidate.defeated && !candidate.fled)
@@ -257,10 +476,15 @@ function renderUnitCard(state, view) {
     const isPlayer = unit.side === 'player';
     const isActiveTurn = state.turnStyle !== 'initiative' || view.activeUnitId === unit.id;
     const canAct = state.status === 'active' && !state.deployment?.active && state.phase === 'player' && isPlayer
-        && isActiveTurn && !unit.defeated && !unit.fled && !unit.doneForRound && !view.busy;
+        && isActiveTurn && !unit.defeated && !unit.fled && !unit.downed && !unit.doneForRound && !view.busy;
     const hpPct = pct(unit.hp, unit.maxHp);
     const wpPct = unit.maxWillpower ? pct(unit.willpower, unit.maxWillpower) : 0;
-    const movementLeft = Math.max(0, (Number(unit.speed) || 0) - (Number(unit.movementUsed) || 0));
+    const movementLeft = getUnitMovementBudget(unit);
+    const movementTotal = (Number(unit.speed) || 0) + Math.max(0, Number(unit.dashBonus) || 0);
+    const hasDownedAlly = (state.units || []).some(other =>
+        other && other.id !== unit.id && (other.side === 'player' || other.side === 'ally')
+        && other.downed && !other.stabilized && !other.defeated && !other.fled,
+    );
     const skills = (unit.skills || []).filter(skill => !skill.passive && !skill.noncombat && !(skill.utility === true && skill.kind === 'special'));
     const utilities = (unit.skills || []).filter(skill => !skill.passive && !skill.noncombat && skill.utility === true && skill.kind === 'special');
     const passives = (unit.skills || []).filter(skill => skill.passive && !skill.noncombat);
@@ -271,7 +495,10 @@ function renderUnitCard(state, view) {
     const actionTitle = (type, fallback) => escapeHtml(catalogEntry(type)?.description || fallback);
     const actionButtons = [];
     if (actionEnabled(state.actionCatalog, 'move')) {
-        actionButtons.push(`<button type="button" class="rt-tc-action ${view.mode === 'move' ? 'is-armed' : ''}" data-tc-action="mode-move" title="${actionTitle('move', 'Move up to your remaining movement.')}" ${!canAct || movementLeft <= 0 ? 'disabled' : ''}><span class="rt-tc-action-icon">➜</span>${actionLabel('move', 'Move')} <small>${movementLeft}/${unit.speed}</small></button>`);
+        actionButtons.push(`<button type="button" class="rt-tc-action ${view.mode === 'move' ? 'is-armed' : ''}" data-tc-action="mode-move" title="${actionTitle('move', 'Move up to your remaining movement.')}" ${!canAct || movementLeft <= 0 ? 'disabled' : ''}><span class="rt-tc-action-icon">➜</span>${actionLabel('move', 'Move')} <small>${movementLeft}/${movementTotal}</small></button>`);
+    }
+    if (actionEnabled(state.actionCatalog, 'dash')) {
+        actionButtons.push(`<button type="button" class="rt-tc-action" data-tc-action="dash" title="${actionTitle('dash', 'Spend your main action to double your movement budget this turn.')}" ${!canAct || unit.actionUsed ? 'disabled' : ''}><span class="rt-tc-action-icon">»</span>${actionLabel('dash', 'Dash')}</button>`);
     }
     if (actionEnabled(state.actionCatalog, 'attack')) {
         actionButtons.push(`<button type="button" class="rt-tc-action ${view.mode === 'attack' ? 'is-armed' : ''}" data-tc-action="mode-attack" title="${actionTitle('attack', 'Make one attack against a target in range.')}" ${!canAct || unit.actionUsed ? 'disabled' : ''}><span class="rt-tc-action-icon">⚔</span>${actionLabel('attack', 'Attack')}</button>`);
@@ -283,7 +510,10 @@ function renderUnitCard(state, view) {
         actionButtons.push(`<button type="button" class="rt-tc-action ${view.mode === 'item' ? 'is-armed' : ''}" data-tc-action="mode-item" title="${actionTitle('item', 'Use a consumable.')}" ${!canAct || unit.actionUsed ? 'disabled' : ''}><span class="rt-tc-action-icon">◉</span>${actionLabel('item', 'Item')}</button>`);
     }
     if (actionEnabled(state.actionCatalog, 'defend')) {
-        actionButtons.push(`<button type="button" class="rt-tc-action" data-tc-action="defend" title="${actionTitle('defend', 'Take a defensive stance.')}" ${!canAct || unit.actionUsed ? 'disabled' : ''}><span class="rt-tc-action-icon">◈</span>${actionLabel('defend', 'Defend')}</button>`);
+        actionButtons.push(`<button type="button" class="rt-tc-action" data-tc-action="defend" title="${actionTitle('defend', 'Impose Disadvantage on incoming attacks and gain +2 Reflex saves until your next turn.')}" ${!canAct || unit.actionUsed ? 'disabled' : ''}><span class="rt-tc-action-icon">◈</span>${actionLabel('defend', 'Defend')}</button>`);
+    }
+    if (actionEnabled(state.actionCatalog, 'stabilize') || hasDownedAlly) {
+        actionButtons.push(`<button type="button" class="rt-tc-action ${view.mode === 'stabilize' ? 'is-armed' : ''}" data-tc-action="mode-stabilize" title="${actionTitle('stabilize', 'Stabilize an adjacent downed ally so they stop rolling death saves.')}" ${!canAct || unit.actionUsed || !hasDownedAlly ? 'disabled' : ''}><span class="rt-tc-action-icon">✚</span>${actionLabel('stabilize', 'Stabilize')}</button>`);
     }
     if (actionEnabled(state.actionCatalog, 'wait')) {
         actionButtons.push(`<button type="button" class="rt-tc-action" data-tc-action="wait" title="${actionTitle('wait', 'End this unit\'s turn.')}" ${!canAct ? 'disabled' : ''}><span class="rt-tc-action-icon">⏳</span>${actionLabel('wait', 'Wait')}</button>`);
@@ -400,9 +630,10 @@ function renderUnitCard(state, view) {
         <div class="rt-tc-chip-row">
             <span class="rt-tc-chip">AC ${getEffectiveAcDisplay(state, unit)}</span>
             <span class="rt-tc-chip">ATK ${formatMod(getEffectiveAttackDisplay(state, unit))}</span>
-            <span class="rt-tc-chip">MOV ${movementLeft}/${unit.speed}</span>
+            <span class="rt-tc-chip">MOV ${movementLeft}/${movementTotal}</span>
             <span class="rt-tc-chip">INIT ${Number(unit.initiative) || 0}</span>
             ${unit.maxWillpower ? `<span class="rt-tc-chip rt-tc-chip-wp">WP ${Number(unit.willpower)}/${Number(unit.maxWillpower)}</span>` : '<span class="rt-tc-chip">WP —</span>'}
+            ${renderUnitHudChips(unit, state)}
             ${dead}
             ${sideChangeChip}
             ${transformChip}
@@ -418,6 +649,7 @@ function renderUnitCard(state, view) {
         ${!state.deployment?.active && view.mode === 'skill' ? '<div class="rt-tc-hint">Choose a skill, then a highlighted target.</div>' : ''}
         ${!state.deployment?.active && view.mode === 'item' ? '<div class="rt-tc-hint">Choose an item, then a highlighted ally.</div>' : ''}
         ${!state.deployment?.active && view.mode === 'attack' ? '<div class="rt-tc-hint">Choose a highlighted enemy to attack.</div>' : ''}
+        ${!state.deployment?.active && view.mode === 'stabilize' ? '<div class="rt-tc-hint">Choose an adjacent downed ally to stabilize.</div>' : ''}
         ${!state.deployment?.active && view.mode === 'move' ? '<div class="rt-tc-hint">Choose a highlighted cell to move.</div>' : ''}
         ${renderActionPreview(view)}
         ${skillList}
@@ -477,8 +709,10 @@ function renderTurnControls(state, view) {
         </div>`;
     }
     const active = state.units.find(unit => unit.id === view.activeUnitId);
+    const activeSlot = state.initiativeOrder?.[state.turnIndex];
+    const extraSuffix = isBossExtraSlot(activeSlot) ? ' (⚡ Extra)' : '';
     return `<div class="rt-tc-turnbar">
-        <div class="rt-tc-turn-info"><span class="rt-tc-side-dot rt-tc-side-${active?.side || 'player'}"></span>${escapeHtml(active ? `${active.name}'s turn` : 'Initiative')} <small>Round ${state.round}</small></div>
+        <div class="rt-tc-turn-info"><span class="rt-tc-side-dot rt-tc-side-${active?.side || 'player'}"></span>${escapeHtml(active ? `${active.name}'s turn${extraSuffix}` : 'Initiative')} <small>Round ${state.round}</small></div>
         <button type="button" class="rt-tc-primary" data-tc-action="end-turn" ${busy}>End turn</button>
         <button type="button" class="rt-tc-ghost" data-tc-action="retreat" ${busy}>Retreat</button>
     </div>`;
@@ -585,8 +819,9 @@ export function buildTacticalCombatMarkup(state, view = {}) {
             </div>
         </div>`;
     }
+    const activeSlot = state.initiativeOrder?.[state.turnIndex];
     const activeUnitId = state.turnStyle === 'initiative'
-        ? (state.units.find(unit => unit.id === state.initiativeOrder?.[state.turnIndex])?.id || '')
+        ? (state.units.find(unit => unit.id === baseSlotUnitId(activeSlot))?.id || '')
         : '';
     const mergedView = { ...safeView, activeUnitId, actionCatalog: state.actionCatalog || [] };
     const showResult = state.status !== 'active' && !safeView.dismissResult;
@@ -602,6 +837,7 @@ export function buildTacticalCombatMarkup(state, view = {}) {
                 ${renderLegend(state, mergedView)}
             </div>
             <aside class="rt-tc-sidebar">
+                ${renderDeploymentRoster(state, mergedView)}
                 ${renderUnitCard(state, mergedView)}
                 ${renderTurnControls(state, mergedView)}
                 <details class="rt-tc-log" open>

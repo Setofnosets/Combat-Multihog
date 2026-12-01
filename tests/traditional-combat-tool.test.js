@@ -43,7 +43,7 @@ describe('Traditional Combat narrator function tool', () => {
         expect(tool.parameters.$schema).toBe('http://json-schema.org/draft-04/schema#');
         expect(tool.parameters.required).toEqual([]);
         expect(Object.keys(tool.parameters.properties).sort()).toEqual([
-            'description', 'enemyNames', 'location', 'openingAction', 'openingSkill', 'openingTarget', 'reason', 'surprise', 'title',
+            'description', 'enemyNames', 'location', 'openingAction', 'openingSkill', 'openingTarget', 'reason', 'rosterLocked', 'surprise', 'title',
         ]);
         expect(tool.shouldRegister()).toBe(true);
 

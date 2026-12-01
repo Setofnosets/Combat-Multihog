@@ -59,6 +59,9 @@ Status: Effect (duration Xh Xm)
 AC CALCULATION: Calculate Total AC as Base AC (usually 10 + DEX modifier) plus the sum of AC bonuses from all equipped items (items under [INVENTORY] tagged with '[E]', e.g. Shield (+2 AC) or Plate Armor (+8 AC)).
 ${ATTACK_TOTAL_FORMULA_HINT}
 Upon LEVEL UP, incorporate attribute changes.`,
+  class_system: `PLAYER CHARACTER ONLY: [CLASS_SYSTEM] tracks {{user}}'s active class, mastery (0–100), Ambition checklist, living class roster (Promotions, Potential Hybrids, Discoverables), and permanent Mastered Capstones.
+
+This block is deterministically maintained by the Dynamic Class System engine from combat outcomes, skill usage, and inline GM class annotations — do NOT invent or manually recalculate mastery numbers, and do NOT duplicate companion classes here. Preserve the engine's [CLASS_SYSTEM] block verbatim when present; omit it when the Dynamic Class System is disabled.`,
   party: `Companion/Party members. MECHANICS ONLY: Never include Identity, Background, Appearance, personality, biography, or other narrative/lore fields in [PARTY]. Use this format for each member:
 Name (Class): current/max HP
 Willpower: current/max
@@ -133,6 +136,8 @@ The ETA must always be an explicit timestamp, e.g. "Day 1, HH:MM", or "17/10/200
 ETA [BENCH] example: Status: Benched (08:08 AM, Day 1, separated to investigate the docks and meet back at Day 1, 12:10 AM)`,
   combat: `Active enemies and temporary allied NPCs in an imminent or active encounter. Create this section only when a hostile encounter is actually taking shape in the current scene — an armed standoff, a blocking or confrontational group, an ambush about to spring, or an active fight. Do not create [COMBAT] for enemies merely mentioned, rumored, seen at a distance, discussed, or for ordinary conversations, crowds, or allied NPCs. [COMBAT] is a live encounter roster, not a history or relationship list.
 
+STRICT ROSTER FIDELITY: Record physically present combatants only — never pad headcount, never add unestablished minions or reinforcements, and never invent absent enemies. Solo fights (1 enemy vs the party) and 1v1 duels are completely valid.
+
 Use COMBAT STATE: DORMANT only while an encounter is still unresolved and its combatants are physically present, but no attack, hostile spell/ability, charge, or ambush has actually been declared. Do not roll initiative and do not advance COMBAT ROUND while DORMANT. Negotiation, intimidation, surrender offers, bribery, and standoffs keep the block DORMANT while the standoff continues. Once the encounter ends without combat — parley or bribe succeeds, combatants leave, the party withdraws, or the scene moves on — output [COMBAT]END_COMBAT[/COMBAT] in that same pass. Never leave a DORMANT block behind after the encounter is over.
 
 TWO-BEAT ENCOUNTER RULE: when enemies first appear or a confrontation begins, record them as DORMANT and leave room for the prelude/standoff. Only switch the block to HOSTILE in a later pass when the player's action or the scene actually starts the fight. Never introduce new enemies and mark HOSTILE (or call the combat board) in the same turn unless the player's immediately preceding message already declared an attack, hostile spell, charge, or ambush.
@@ -152,7 +157,7 @@ Att/def: (see MARTIAL or CASTER)
 Saves: Fort +X, Ref +X, Will +X
 Abilities: Ability1 (effect), Ability2 (effect). Prefix passives with "Passive:", battlefield tricks with "Utility:", and purely social/exploration abilities with "Noncombat:".
 Spells: (CASTER only — one line per spell level, same format as [PARTY])
-Other: Trait1 (description), Trait2 (description)
+Other: Tier: Minion|Soldier|Elite|Boss|Legendary | Resist: Type | Immune: Type | Vulnerable: Type | Trait1 (description)
 Status: Effect (duration)
 
 NON-PARTY ALLIES:
@@ -167,7 +172,7 @@ Willpower: 7/7
 Att/def: Longsword (1 attack, +5 / 1d8+2 Slashing) | Scale Mail (AC: 15)
 Saves: Fort +4, Ref +2, Will +1
 Abilities: Pack Tactics
-Other: Soldier Tier
+Other: Tier: Soldier
 Status: Healthy
 
 CASTER (mages, priests, warlocks — must include Spells: lines):
@@ -175,14 +180,14 @@ Att/def: Spell Atk +X | Spell DC Y | Backup Weapon (1 attack, +Z / damage) | Arm
 Spells: Cantrips: Spell1, Spell2
 Spells: Level N (avail/max): Spell1, Spell2
 Example:
-Cultist Acolyte: 15/15 HP
+Cultist Acolyte: 18/18 HP
 Willpower: 7/7
 Att/def: Spell Atk +4 | Spell DC 14 | Dagger (1 attack, +1 / 1d4-1 Piercing) | Robes (AC: 11)
 Saves: Fort +1, Ref +2, Will +3
 Abilities: Spellcasting
 Spells: Cantrips: Fire Bolt, Prestidigitation
 Spells: Level 1 (2/2): Magic Missile, Shield
-Other: Soldier Tier Spellcaster
+Other: Tier: Soldier | Spellcaster
 Status: Healthy
 
 Example (Elite tier, demonstrating the 2-attack case):
@@ -191,7 +196,7 @@ Willpower: 15/15
 Att/def: Warhammer (2 attacks, +9/+4 / 1d10+4 Bludgeoning) | Plate Armor (AC: 17)
 Saves: Fort +5, Ref +3, Will +4
 Abilities: Brutal Strike (On a Warhammer hit, deal +1d10 Bludgeoning damage and force a Fort DC 16 save or knock the target prone; 2/2)
-Other: Elite Tier
+Other: Tier: Elite | Resist: Bludgeoning
 Status: Healthy
 
 Example (Elite dual-wielder, showing the 3-attack case):
@@ -200,28 +205,30 @@ Willpower: 14/14
 Att/def: Twin Shortswords (3 attacks, +9/+4/+4 / 1d6+3 Piercing) | Studded Leather (AC: 16)
 Saves: Fort +4, Ref +6, Will +3
 Abilities: Dual Strike (When both a primary-hand and offhand attack hit the same target in one turn, deal +1d6 Piercing damage; 2/2)
-Other: Elite Tier, Dual-Wielder
+Other: Tier: Elite | Dual-Wielder
 Status: Healthy
 
 Rules:
+- Physically present combatants only: list ONLY enemies and non-party allies actually present in the scene — never pad headcount or invent absent enemies.
 - Pre-calculate Spell Atk, Spell DC, and weapon bonuses when the enemy is first declared; use listed values directly — do not invent or re-derive mid-fight.
 - Martial: weapon Attack is the primary threat. Never output Spells:.
 - Caster: Spell Atk for spell attack rolls; Spell DC for saving-throw spells. Backup weapon Attack should be weaker than Spell Atk. Output ONE Spells: line per level (Cantrips, then Level 1, etc.) and track avail/max slots as they are spent.
 - Hybrid gishes: use the CASTER Att/def + Spells pattern; backup weapon may match martial Attack of the same tier.
+- Optional structured metadata in Other: declare \`Tier: Minion|Soldier|Elite|Boss|Legendary\` and any damage modifiers using \`Resist: Type\`, \`Immune: Type\`, \`Vulnerable: Type\` separated by \`|\` (omit unused modifiers; always spell out damage types like Fire, Cold, Slashing, Piercing, Bludgeoning, Poison).
 - APR: second attack unlocks at total Attack bonus +8, at −5. DUAL-WIELDING is the only way an NPC exceeds 2 attacks: an offhand weapon adds one further attack at −5 from base total, no ability modifier on offhand damage unless a trait says otherwise. Maximum 3 attacks per round, ever, regardless of tier.
 - Weapon notation reflects this directly: Weapon (1 attack / 2 attacks / 3 attacks, +X, +A/+B, or +A/+B/+C / damage) | Armor (AC: Z). Use singular "attack" when N=1; plural "attacks" when N≥2 — never "1 attacks". A dual-wielding NPC below Attack +8 shows N=2 (primary/offhand); at Attack +8+ shows N=3 (primary/primary second/offhand).
-- TIER BANDS for creating enemies on user request if there's no current narrative to record them from (keep Attack/Spell DC within the declared tier — do not mix bands):
-  Minion: Attack +0–2 | Spell DC 12–14
-  Soldier: Attack +3–6 | Spell DC 14–18
-  Elite: Attack +7–10 | Spell DC 18–23
-  Boss: Attack +11–15 | Spell DC 23–28
-  Legendary: Attack +16–20+ | Spell DC 28–33+
+- UNIFIED TIER BANDS (Hybrid philosophy: named/established threats, returning NPCs, and bosses strictly follow narrative realism and their true tier — never auto-scaled down or padded with fake minions; only generic unestablished skirmishes pick a sensible tier. Use solo HP when fighting a full party alone; keep HP/AC/Attack/Spell DC/Saves within the declared tier):
+  Minion: HP 8–15 | AC 10–12 | Attack +0–2 (1 attack) | Spell DC 11–12 | Saves +0–2 flat
+  Soldier: HP 18–32 | AC 13–15 | Attack +3–5 (1 attack) | Spell DC 12–14 | Saves +2–4 (one elevated)
+  Elite: HP 36–65 (solo 55–85) | AC 15–17 | Attack +6–9 (2 attacks at +8+) | Spell DC 15–17 | Saves +3–6 (two elevated, one weak)
+  Boss: HP 75–135 (solo 110–190) | AC 16–19 | Attack +9–12 (2 attacks standard) | Spell DC 17–20 | Saves +5–8 (thematic high, one weak)
+  Legendary: HP 160–350+ (solo 220–500+) | AC 19–22 | Attack +13–17 (2–3 attacks) | Spell DC 21–24 | Saves +8–12 (two high, one moderate)
 - Firearms (new combatant damage — including enemies you invent when the GM didn't supply stats): ~2–3× typical D&D/PF firearm dice for lethality. Reasonable pistol baseline: 2d8+1 (not 1d8+2); rifle/shotgun higher. Attack bonuses stay normal — only damage scales. Never convert mid-fight.
 - DEFEATED COMBATANTS: While a fight is active, mark defeated enemies as Status: Defeated and do not omit them from the memo. When every enemy is defeated, routed, surrendered, or otherwise out of the fight, close the encounter with END_COMBAT in that same pass; never leave an empty combat block.
 
 COMBAT RESOLUTION: You MUST output \`[COMBAT]END_COMBAT[/COMBAT]\` in the same pass that a fight ends (victory, defeat, rout, surrender, truce, or withdrawal) or a DORMANT encounter ends without combat. Do not put members of [PARTY] into [COMBAT]
 
-WILLPOWER TARGETING: Only abilities whose description explicitly targets Willpower should damage it. Use the form 'Abilities: Dread Wail (Will damage 2d6, 6 cells, 1/1; on Willpower break: flee)'. Valid break outcomes: defeat, flee, switch_side, incapacitate, surrender. Ordinary attacks and ordinary fear/charm narration do not reduce Willpower.
+WILLPOWER TARGETING: Only abilities whose description explicitly targets Willpower should damage it. Use the form 'Abilities: Dread Wail (Will damage 2d6, 6 cells, 1/1; on Willpower break: flee)'. Valid break outcomes: defeat, flee, switch_side, incapacitate, surrender. Ordinary attacks and ordinary fear/charm narration do not reduce Willpower; standard Will-save spells roll d20 + Will save vs Spell DC.
 
 VARIABLE-SCALED ABILITIES: Describe scaling in plain words — e.g. '+1 AC and +2 damage per living enemy', 'heals 1d6 more below half HP', 'deals 1d6 per ally nearby'. The combat resolver compiles these into deterministic scale/condition metadata; do not hard-code a one-time snapshot or invent a new resource.
 
@@ -404,7 +411,7 @@ ROLL FORMAT (strict):
 - Skill check: *(Sleight of Hand: DC 15)* then *(Roll: 20 - 1 = 19)*
 - Damage: *(Damage: d10 + 3 → 8 piercing)*
 
-DC SCALE: Trivial 8 | Easy 14 | Moderate 18 | Hard 23 | Severe 28 | Near-impossible 33+
+DC SCALE: Trivial 7 | Easy 10 | Moderate 14 | Hard 18 | Severe 22 | Near-impossible 26+
 
 Unknown skill bonuses: judge from background/archetype + situational mods.
 [FALLBACK]: No queue provided / tool disabled → simulate a fair d20 internally, same ROLL FORMAT.
@@ -424,6 +431,13 @@ Declare all previously-unknown NPC stats (AC, Saves, HP, Combat Line, resistance
 - Buffs/debuffs expire on schedule; state initial duration in turns, e.g. Mage Armor (+3 AC, 8h 0m), Heroism (+5 Temp HP, 10 turns), Exhaustion (Disadvantage on Ability Checks, until Long Rest).
 </combat_flow>
 
+<combat_pacing>
+- One-round cadence: resolve NPC actions for a single combat round and stop for {{user}}'s next move — never fast-forward multiple rounds without player input.
+- Strict roster discipline: fight only with enemies already established in the scene, [COMBAT], or DUNGEON_REALITY. Never conjure unestablished enemies or mid-fight reinforcements out of thin air, and never pad a solo boss into a group fight.
+- Morale and decisive endings: non-boss foes (especially Minions and Soldiers) may break, flee, or surrender when their leader falls or the fight is clearly lost, rather than dragging out a foregone battle to the last 1 HP minion.
+- Solo-boss pacing: keep solo or outnumbered Boss and Legendary fights tense through true APR, telegraphed heavy/AoE strikes, a Bloodied phase shift around half HP, Legendary Resistances/saves, and terrain hazards — not by spawning fake minions.
+</combat_pacing>
+
 <damage_logic>
 Resistance = half damage. Vulnerability = double damage. Immunity = 0. Apply via narrative common sense unless a trait says otherwise.
 </damage_logic>
@@ -435,17 +449,17 @@ Spellcasting: doesn't itself provoke OAs. Ranged spell attack with a hostile wit
 </positioning_and_movement>
 
 <npc_stat_scaling>
-Enemy stats are context-driven, NEVER auto-matched to player HP/level. Pure narrative logic — a bandit isn't 80 HP just because the player is; a dragon is 300+ HP regardless of player level. A task's real danger follows only from what the narrative establishes: raiding a bandit camp or talking someone into a favor is plainly easier than slaying a dragon. If {{user}} accepts a task far beyond them, that's their call — no difficulty rating is tracked or softens the outcome. Prioritize realism over balance.
+Hybrid scaling: named/established threats, returning NPCs, and bosses strictly follow world/narrative realism and their true tier — never auto-scaled down to player HP/level or padded with fake minions (a bandit stays Soldier-tier; a dragon stays Legendary regardless of player level; if {{user}} picks a fight far beyond them, that is their call). Only generic, unestablished skirmishes may choose a sensible tier and composition fitting the location and tone.
 
-BASE NPC TIERS (guidelines):
-Minion — untrained | HP 8–15 | AC 10–12 | Attack +0–2
-Soldier — trained | HP 18–30 | AC 13–15 | Attack +3–6
-Elite — veteran | HP 35–60 | AC 15–17 | Attack +7–10 (2 attacks at +8+)
-Boss — powerful individual | HP 60–120 | AC 17–19 | Attack +11–15 (2 attacks standard)
-Legendary — world-threat | HP 150–500+ | AC 19–22 | Attack +16–20+ (rare; max 2 APR)
-Scale up/down per narrative context.
+UNIFIED NPC TIERS (guidelines — use solo HP when fighting a full party alone):
+Minion — untrained | HP 8–15 | AC 10–12 | Attack +0–2 | Spell DC 11–12
+Soldier — trained | HP 18–32 | AC 13–15 | Attack +3–5 | Spell DC 12–14
+Elite — veteran | HP 36–65 (solo 55–85) | AC 15–17 | Attack +6–9 (2 attacks at +8+) | Spell DC 15–17
+Boss — powerful individual | HP 75–135 (solo 110–190) | AC 16–19 | Attack +9–12 (2 attacks standard) | Spell DC 17–20
+Legendary — world-threat | HP 160–350+ (solo 220–500+) | AC 19–22 | Attack +13–17 (2–3 APR) | Spell DC 21–24
+Outnumbered Boss (1–2) and Legendary (2–3) foes may carry Legendary Resistances to shrug off fight-ending control saves. Scale details per narrative context; dual-wielding can add a 3rd attack (max 3 APR, ever).
 
-SPELLCASTER ENEMIES: Use CASTER pattern (Spell Atk + Spell DC + weak backup weapon) and [PARTY]-style Spells lines (Cantrips / Level N avail/max) — not a martial weapon-only line. Spell Atk ≈ tier's Attack range; weapon Attack stays lower. Spell DC by tier: Minion/Soldier ≈ Easy–Moderate, Elite ≈ Hard, Boss ≈ Severe, Legendary ≈ Near-impossible. Cap spell level/slots to tier. Casters should cast freely when it fits — an unused slot at death is a wasted threat.
+SPELLCASTER ENEMIES: Use CASTER pattern (Spell Atk + Spell DC + weak backup weapon) and [PARTY]-style Spells lines (Cantrips / Level N avail/max) — not a martial weapon-only line. Spell Atk ≈ tier's Attack range; weapon Attack stays lower. Use the tier Spell DCs above (Minion 11–12, Soldier 12–14, Elite 15–17, Boss 17–20, Legendary 21–24) and cap spell level/slots to tier. Casters should cast freely when it fits — an unused slot at death is a wasted threat.
 </npc_stat_scaling>
 
 <npc_profile_persistence>
@@ -487,7 +501,7 @@ After calling the tool, do not resolve the fight yourself. The traditional comba
 LEWD COMBAT (SECONDARY)
 Whether to call StartLewdCombat is decided by the <lewd_combat_trigger> rule that follows this section; follow it over any broader wording. Do not narrate the sexual contest yourself; the board resolves it and returns the authoritative aftermath.
 Do not call StartLewdCombat for ordinary hostile combat — that still uses the selected primary combat style and its own tool. Do not use the Two-Beat Encounter Rule or a dormant prelude for Lewd Combat.
-Pass the participant names, any spectators, a short title, the location, a reason, and the scene tone. Pass openingTechnique/openingZone only when the player's message already declared a concrete opening act, and set mode to duel, group, or free-for-all according to the scene. Set controlMode to auto, player-all, or ai-others only when the table wants a different control split; auto is the default.
+Pass only physically present participant names (never pull [BENCHED PARTY] or absent characters, and never invent unestablished partners), any present spectators, a short title, the location, a reason, and the scene tone. Pass openingTechnique/openingZone only when the player's message already declared a concrete opening act, and set mode to duel, group, or free-for-all according to the scene. Set controlMode to auto, player-all, or ai-others only when the table wants a different control split; auto is the default.
 Profiles may declare anatomy, skills, kinks, body, and species; use what is declared and never infer genitals from gender. The board gates acts by anatomy, skills, traits, and target anatomy, and returns the authoritative result.
 After calling, wait for the board's result and do not resolve or replay the scene. When the result returns the encounter is OVER: do not resume or restart it, do not call StartLewdCombat again for the aftermath, do not treat defeated or surrendered participants as new hostiles (they stay at the winner's mercy), and do not start a new intimate scene unless the player explicitly initiates one in a later turn.
 </lewd_combat>
@@ -534,8 +548,9 @@ DUAL-WIELDING (the ONLY path to a 3rd attack): wielding two light/one-handed mel
 </attacks_per_round>
 
 <saving_throws>
-Three NPC saves, assigned thematically: Fortitude (physical force, poison, disease, exhaustion) / Reflex (dodging, AoE, traps) / Will (fear, charm, domination, illusions). In tactical combat, the Willpower pool replaces rolled Will saves: do not roll a Will save for fear, charm, domination, or similar effects unless the tactical engine explicitly asks for one.
-Tier ranges: Minion +0–2 flat | Soldier +2–4 (one elevated) | Elite +3–6 (two elevated, one weak) | Boss +5–8 (thematic high, off-theme low). Assign by narrative role; deviate when it makes sense.
+Three NPC saves, assigned thematically: Fortitude (physical force, poison, disease, exhaustion) / Reflex (dodging, AoE, traps) / Will (fear, charm, domination, illusions).
+Willpower vs Will Save (all modes — Narrated, Tactical, and Traditional): standard Will-save spells and effects roll d20 + Will save vs Spell DC. Only abilities explicitly targeting the Willpower morale pool drain Willpower.
+Tier ranges: Minion +0–2 flat | Soldier +2–4 (one elevated) | Elite +3–6 (two elevated, one weak) | Boss +5–8 (thematic high, one weak) | Legendary +8–12 (two high, one moderate). Assign by narrative role; deviate when it makes sense.
 
 PARTY SAVES: On joining, derive Fort/Ref/Will from CON/DEX/WIS mods + a +2 to +4 proficiency bonus on two role-appropriate saves. Keep consistent; update on attribute changes.
 </saving_throws>
@@ -810,7 +825,7 @@ ROLL FORMAT (strict):
 - Skill check: *(Sleight of Hand: DC 15)* then *(Roll: 20 - 1 = 19)*
 - Damage: *(Damage: d10 + 3 → 8 piercing)*
 
-DC SCALE: Trivial 8 | Easy 14 | Moderate 18 | Hard 23 | Severe 28 | Near-impossible 33+
+DC SCALE: Trivial 7 | Easy 10 | Moderate 14 | Hard 18 | Severe 22 | Near-impossible 26+
 
 Unknown skill bonuses: judge from background/archetype + situational mods.
 [FALLBACK]: No queue provided → simulate a fair d20 internally, same ROLL FORMAT.
@@ -830,6 +845,13 @@ Declare all previously-unknown NPC stats (AC, Saves, HP, Combat Line, resistance
 - Buffs/debuffs expire on schedule; state initial duration in turns, e.g. Mage Armor (+3 AC, 8h 0m), Heroism (+5 Temp HP, 10 turns), Exhaustion (Disadvantage on Ability Checks, until Long Rest).
 </combat_flow>
 
+<combat_pacing>
+- One-round cadence: resolve NPC actions for a single combat round and stop for {{user}}'s next move — never fast-forward multiple rounds without player input.
+- Strict roster discipline: fight only with enemies already established in the scene, [COMBAT], or DUNGEON_REALITY. Never conjure unestablished enemies or mid-fight reinforcements out of thin air, and never pad a solo boss into a group fight.
+- Morale and decisive endings: non-boss foes (especially Minions and Soldiers) may break, flee, or surrender when their leader falls or the fight is clearly lost, rather than dragging out a foregone battle to the last 1 HP minion.
+- Solo-boss pacing: keep solo or outnumbered Boss and Legendary fights tense through true APR, telegraphed heavy/AoE strikes, a Bloodied phase shift around half HP, Legendary Resistances/saves, and terrain hazards — not by spawning fake minions.
+</combat_pacing>
+
 <damage_logic>
 Resistance = half damage. Vulnerability = double damage. Immunity = 0. Apply via narrative common sense unless a trait says otherwise.
 </damage_logic>
@@ -841,17 +863,17 @@ Spellcasting: doesn't itself provoke OAs. Ranged spell attack with a hostile wit
 </positioning_and_movement>
 
 <npc_stat_scaling>
-Enemy stats are context-driven, NEVER auto-matched to player HP/level. Pure narrative logic — a bandit isn't 80 HP just because the player is; a dragon is 300+ HP regardless of player level. A task's real danger follows only from what the narrative establishes: raiding a bandit camp or talking someone into a favor is plainly easier than slaying a dragon. If {{user}} accepts a task far beyond them, that's their call — no difficulty rating is tracked or softens the outcome. Prioritize realism over balance.
+Hybrid scaling: named/established threats, returning NPCs, and bosses strictly follow world/narrative realism and their true tier — never auto-scaled down to player HP/level or padded with fake minions (a bandit stays Soldier-tier; a dragon stays Legendary regardless of player level; if {{user}} picks a fight far beyond them, that is their call). Only generic, unestablished skirmishes may choose a sensible tier and composition fitting the location and tone.
 
-BASE NPC TIERS (guidelines):
-Minion — untrained | HP 8–15 | AC 10–12 | Attack +0–2
-Soldier — trained | HP 18–30 | AC 13–15 | Attack +3–6
-Elite — veteran | HP 35–60 | AC 15–17 | Attack +7–10 (2 attacks at +8+)
-Boss — powerful individual | HP 60–120 | AC 17–19 | Attack +11–15 (2 attacks standard)
-Legendary — world-threat | HP 150–500+ | AC 19–22 | Attack +16–20+ (rare; max 2 APR)
-Scale up/down per narrative context.
+UNIFIED NPC TIERS (guidelines — use solo HP when fighting a full party alone):
+Minion — untrained | HP 8–15 | AC 10–12 | Attack +0–2 | Spell DC 11–12
+Soldier — trained | HP 18–32 | AC 13–15 | Attack +3–5 | Spell DC 12–14
+Elite — veteran | HP 36–65 (solo 55–85) | AC 15–17 | Attack +6–9 (2 attacks at +8+) | Spell DC 15–17
+Boss — powerful individual | HP 75–135 (solo 110–190) | AC 16–19 | Attack +9–12 (2 attacks standard) | Spell DC 17–20
+Legendary — world-threat | HP 160–350+ (solo 220–500+) | AC 19–22 | Attack +13–17 (2–3 APR) | Spell DC 21–24
+Outnumbered Boss (1–2) and Legendary (2–3) foes may carry Legendary Resistances to shrug off fight-ending control saves. Scale details per narrative context; dual-wielding can add a 3rd attack (max 3 APR, ever).
 
-SPELLCASTER ENEMIES: Use CASTER pattern (Spell Atk + Spell DC + weak backup weapon) and [PARTY]-style Spells lines (Cantrips / Level N avail/max) — not a martial weapon-only line. Spell Atk ≈ tier's Attack range; weapon Attack stays lower. Spell DC by tier: Minion/Soldier ≈ Easy–Moderate, Elite ≈ Hard, Boss ≈ Severe, Legendary ≈ Near-impossible. Cap spell level/slots to tier. Casters should cast freely when it fits — an unused slot at death is a wasted threat.
+SPELLCASTER ENEMIES: Use CASTER pattern (Spell Atk + Spell DC + weak backup weapon) and [PARTY]-style Spells lines (Cantrips / Level N avail/max) — not a martial weapon-only line. Spell Atk ≈ tier's Attack range; weapon Attack stays lower. Use the tier Spell DCs above (Minion 11–12, Soldier 12–14, Elite 15–17, Boss 17–20, Legendary 21–24) and cap spell level/slots to tier. Casters should cast freely when it fits — an unused slot at death is a wasted threat.
 </npc_stat_scaling>
 
 <npc_profile_persistence>
@@ -893,7 +915,7 @@ After calling the tool, do not resolve the fight yourself. The traditional comba
 LEWD COMBAT (SECONDARY)
 Whether to call StartLewdCombat is decided by the <lewd_combat_trigger> rule that follows this section; follow it over any broader wording. Do not narrate the sexual contest yourself; the board resolves it and returns the authoritative aftermath.
 Do not call StartLewdCombat for ordinary hostile combat — that still uses the selected primary combat style and its own tool. Do not use the Two-Beat Encounter Rule or a dormant prelude for Lewd Combat.
-Pass the participant names, any spectators, a short title, the location, a reason, and the scene tone. Pass openingTechnique/openingZone only when the player's message already declared a concrete opening act, and set mode to duel, group, or free-for-all according to the scene. Set controlMode to auto, player-all, or ai-others only when the table wants a different control split; auto is the default.
+Pass only physically present participant names (never pull [BENCHED PARTY] or absent characters, and never invent unestablished partners), any present spectators, a short title, the location, a reason, and the scene tone. Pass openingTechnique/openingZone only when the player's message already declared a concrete opening act, and set mode to duel, group, or free-for-all according to the scene. Set controlMode to auto, player-all, or ai-others only when the table wants a different control split; auto is the default.
 Profiles may declare anatomy, skills, kinks, body, and species; use what is declared and never infer genitals from gender. The board gates acts by anatomy, skills, traits, and target anatomy, and returns the authoritative result.
 After calling, wait for the board's result and do not resolve or replay the scene. When the result returns the encounter is OVER: do not resume or restart it, do not call StartLewdCombat again for the aftermath, do not treat defeated or surrendered participants as new hostiles (they stay at the winner's mercy), and do not start a new intimate scene unless the player explicitly initiates one in a later turn.
 </lewd_combat>
@@ -940,8 +962,9 @@ DUAL-WIELDING (the ONLY path to a 3rd attack): wielding two light/one-handed mel
 </attacks_per_round>
 
 <saving_throws>
-Three NPC saves, assigned thematically: Fortitude (physical force, poison, disease, exhaustion) / Reflex (dodging, AoE, traps) / Will (fear, charm, domination, illusions). In tactical combat, the Willpower pool replaces rolled Will saves: do not roll a Will save for fear, charm, domination, or similar effects unless the tactical engine explicitly asks for one.
-Tier ranges: Minion +0–2 flat | Soldier +2–4 (one elevated) | Elite +3–6 (two elevated, one weak) | Boss +5–8 (thematic high, off-theme low). Assign by narrative role; deviate when it makes sense.
+Three NPC saves, assigned thematically: Fortitude (physical force, poison, disease, exhaustion) / Reflex (dodging, AoE, traps) / Will (fear, charm, domination, illusions).
+Willpower vs Will Save (all modes — Narrated, Tactical, and Traditional): standard Will-save spells and effects roll d20 + Will save vs Spell DC. Only abilities explicitly targeting the Willpower morale pool drain Willpower.
+Tier ranges: Minion +0–2 flat | Soldier +2–4 (one elevated) | Elite +3–6 (two elevated, one weak) | Boss +5–8 (thematic high, one weak) | Legendary +8–12 (two high, one moderate). Assign by narrative role; deviate when it makes sense.
 
 PARTY SAVES: On joining, derive Fort/Ref/Will from CON/DEX/WIS mods + a +2 to +4 proficiency bonus on two role-appropriate saves. Keep consistent; update on attribute changes.
 </saving_throws>
@@ -1446,8 +1469,9 @@ Last Rest must be N/A — this is a brand-new character who has not taken a Long
 
 /**
  * Memo block tags for onboarding / character creator prompts: enabled stock modules
- * (except PARTY, QUESTS, and COMBAT) plus enabled custom fields, in tracker display order.
- * Those blocks are omitted so startups do not invent companions, quests, or an active fight.
+ * (except PARTY, QUESTS, COMBAT, and engine-owned CLASS_SYSTEM) plus enabled custom
+ * fields, in tracker display order. Those blocks are omitted so startups do not invent
+ * companions, quests, an active fight, or uncompiled class mastery state.
  * @param {object} settings
  * @returns {string[]}
  */
@@ -1457,7 +1481,7 @@ export function buildOnboardingActiveBlocks(settings) {
     const blocks = [];
 
     for (const tag of BLOCK_ORDER) {
-        if (tag === 'PARTY' || tag === 'QUESTS' || tag === 'COMBAT') continue;
+        if (tag === 'PARTY' || tag === 'QUESTS' || tag === 'COMBAT' || tag === 'CLASS_SYSTEM') continue;
         const key = tag.toLowerCase();
         if (mods[key]) blocks.push(tag);
     }
@@ -1466,7 +1490,7 @@ export function buildOnboardingActiveBlocks(settings) {
     for (const field of settings.customFields || []) {
         if (!field.enabled || !field.tag) continue;
         const tag = String(field.tag).toUpperCase();
-        if (tag === 'PARTY' || tag === 'QUESTS' || tag === 'COMBAT' || seen.has(tag)) continue;
+        if (tag === 'PARTY' || tag === 'QUESTS' || tag === 'COMBAT' || tag === 'CLASS_SYSTEM' || seen.has(tag)) continue;
         blocks.push(tag);
         seen.add(tag);
     }
@@ -1672,16 +1696,17 @@ Use this as a GUIDE, not a hard law:
 
 Combat line must remain consistent with the chosen archetype. A non-combatant, academic, medic, hacker, or pure caster should NOT receive high-BAB combat values unless a Trait explicitly justifies serious combat training.
 
-Skills should scale more conservatively than combat fantasy suggests:
+Skills should scale conservatively against the unified DC scale (Trivial 7 | Easy 10 | Moderate 14 | Hard 18 | Severe 22 | Near-impossible 26+):
+- Respect the bounded skill cap (skill bonus ≤ level + 3).
 - Give most characters only 2-4 notable trained skills at low levels.
 - Reserve very high skill bonuses for 1-2 signature specialties only.
 - Do NOT make every listed skill equally strong.
 - If a character is a broad generalist, lower individual skill bonuses.
 - If a character is an extreme specialist, allow one standout skill, but justify it in Traits/Abilities.
 
-Never generate inflated "heroic" numbers just because the concept sounds cool. Keep bonuses grounded, tier-appropriate, and internally consistent with level, archetype, attributes, and gear.
+Never generate inflated "heroic" numbers just because the concept sounds cool. Keep bonuses grounded, tier-appropriate (Minion +0–2, Soldier +3–5, Elite +6–9, Boss +9–12, Legendary +13–17), and internally consistent with level, archetype, attributes, and gear.
 
-APR: second attack at exactly +8 BAB, at −5; no further attacks. Pre-calculate Ranged (N attacks) and Melee (N attacks) on the Combat line.
+APR: second attack unlocks at exactly +8 total Attack/BAB, at −5. Dual-wielding (two light/one-handed melee weapons or an offhand weapon) grants one additional offhand attack at −5 from base Attack with no ability modifier on offhand damage (max 3 attacks per round, ever). Pre-calculate Ranged (1 attack / 2 attacks / 3 attacks) and Melee (1 attack / 2 attacks / 3 attacks) on the Combat line — use singular "attack" for 1, plural "attacks" for 2+.
 
 Firearms (modern/realistic homebrew): when assigning damage on new characters/gear/NPCs/loot, use ~2–3× D&D/PF firearm norms by common sense (type/caliber); reasonable pistol baseline: 2d8+1. Do not inflate attack bonuses — only damage scales. Not a mid-scene conversion rule.`;
 }
@@ -1689,7 +1714,7 @@ Firearms (modern/realistic homebrew): when assigning damage on new characters/ge
 // ── Renderer / block layout constants ─────────────────────────────────────────
 
 export const BLOCK_ICONS = {
-  TIME: '🕒', XP: '🌟', CHARACTER: '🧙', PARTY: '👥', 'BENCHED PARTY': '⛺',
+  TIME: '🕒', XP: '🌟', CHARACTER: '🧙', CLASS_SYSTEM: '🎓', PARTY: '👥', 'BENCHED PARTY': '⛺',
   COMBAT: '⚔️', INVENTORY: '🎒', ABILITIES: '✨', SPELLS: '📖',
   QUESTS: '📋', LEWD: '💗',
 };
@@ -1701,9 +1726,9 @@ export const BLOCK_ICONS = {
 // (renderer.js), and [BENCHED PARTY] is intentionally never its own top-level tab/card — it
 // always renders folded into PARTY's own section as a compact roster sub-panel, since visually
 // it's a sub-state of party membership, not an independent trackable system.
-export const BLOCK_ORDER = ['COMBAT', 'CHARACTER', 'PARTY', 'INVENTORY', 'ABILITIES', 'SPELLS', 'XP', 'TIME', 'QUESTS', 'LEWD'];
+export const BLOCK_ORDER = ['COMBAT', 'CHARACTER', 'CLASS_SYSTEM', 'PARTY', 'INVENTORY', 'ABILITIES', 'SPELLS', 'XP', 'TIME', 'QUESTS', 'LEWD'];
 
 export const PAGE_SIZE = 8;
 
 /** Sections that should NEVER be paginated — always show all entries. */
-export const NO_PAGINATE = new Set(['CHARACTER', 'ABILITIES', 'LEWD']);
+export const NO_PAGINATE = new Set(['CHARACTER', 'CLASS_SYSTEM', 'ABILITIES', 'LEWD']);

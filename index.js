@@ -5,7 +5,7 @@ import { createEmptySkillRegistry } from './src/features/skill-registry/skill-re
 import { buildDirectPromptSystemPrompt, DIRECT_PROMPT_SYSTEM_MODES } from './src/state/direct-prompt-system.js';
 import { diffTextLines, diffHasChanges } from './prompt-diff.js';
 import { sendStateRequest, fetchOllamaModels, fetchOpenAIModels, testOpenAIConnection, getConnectionProfiles, getCurrentCompletionPreset, setCompletionPreset, syncCombatProfile, resetCombatProfileOverride, isCombatEngaged } from './llm-client.js';
-import { getDiceToolName, getDiceCommandName, getDiceCommandAliases, doDiceRoll, registerDiceFunctionTool, syncLocationMappingRuntime, syncDiceFunctionToolForRngContext, registerDiceSlashCommand, installInterceptor, getNarrativeBlocks, onGenerationStarted, onGenerationEnded, onMapArchitectAssistantMessage, handleRelationshipSwipeChange, applyStateTrackerRelationshipCommands, resetRouterTick, getRouterTick, getMapUpdaterTick, resetRouterAutoTick, getRouterSchedulerInternals, makeRngQueue, buildRngBlock, RNG_QUEUE_LEN, syncTacticalCombatToolRegistration, syncTraditionalCombatToolRegistration, syncLewdCombatToolRegistration } from './narrative-hooks.js';
+import { getDiceToolName, getDiceCommandName, getDiceCommandAliases, doDiceRoll, registerDiceFunctionTool, syncLocationMappingRuntime, syncDiceFunctionToolForRngContext, registerDiceSlashCommand, installInterceptor, getNarrativeBlocks, onGenerationStarted, onGenerationEnded, onMapArchitectAssistantMessage, handleRelationshipSwipeChange, applyStateTrackerRelationshipCommands, resetRouterTick, getRouterTick, getMapUpdaterTick, resetRouterAutoTick, getRouterSchedulerInternals, makeRngQueue, buildRngBlock, RNG_QUEUE_LEN, syncTacticalCombatToolRegistration, syncTraditionalCombatToolRegistration, syncLewdCombatToolRegistration, ensureChatClassSystemState, extractPcClassAndLevelFromMemo, syncClassSystemIntoMemoAndPersist } from './narrative-hooks.js';
 import { deduplicateMemo, mergeMemo, computeDelta, escapeHtml, escapeRegex, highlightParens, cleanToolCallMessage, cleanMessageContent, getLastUserAction, buildLorebookContext, buildModulesInstructionText, buildModuleFormatInstruction, parseQuestsFromMemo, syncQuestsFromMemo, syncQuestsToMemo, writeQuestsToMemo, getQuestMood, extractCurrentTimeStr, stripArchivedQuestsFromMemo, stripCompletedQuestsFromMemo, applyQuestSyncAndStripMemo, isArchivedQuestStatus, removeArchivedQuest, parseInWorldTime, formatInWorldTime, sanitizeLorebookRecordContent, memoForTrackerContext, memoForGmContext } from './memo-processor.js';
 import { renderSubFieldByRule, tryRenderMarker, renderCustomBlockLine, stripMemoHtml, escapeHtmlWithColor, parseMemoBlocks, getPageSize, loadCollapsed, saveCollapsed, loadDetached, saveDetached, loadPartyCompact, savePartyCompact, blockToItems, renderMemoAsCards, renderTabModeView, renderBottomXpBar, renderQuestLog, renderLorebookTerminal, loadActiveTab, saveActiveTab, getTimeOfDayInfo, renderDayNightBadge, MARKER_TYPE_MAP, getMarkerLibraryKeys, loadBenchedExpanded, saveBenchedExpanded } from './renderer.js';
 import { unregisterLogQuestTool, checkQuestDeadlines, renderQuestsAsPlainText } from './quests.js';
@@ -104,6 +104,17 @@ import {
 } from './src/features/traditional-combat/traditional-combat-settings.js';
 import { bindCombatModeSettings, syncCombatModeSettingsUi } from './src/features/combat/combat-mode-settings.js';
 import { syncLewdCombatSettingsUi } from './src/features/lewd-combat/lewd-combat-settings.js';
+import {
+    bindClassSystemSettings,
+    openClassCodexModal,
+    syncClassSystemSettingsUi,
+} from './src/features/class-system/class-system-ui.js';
+import {
+    applyCombatMasteryTick,
+    applyLevelUpMasteryTick,
+} from './src/features/class-system/class-system-engine.js';
+import { ensureSkillRegistry } from './src/features/skill-registry/skill-registry.js';
+import { mirrorSkillRegistryToLorebook } from './src/features/skill-registry/skill-lorebook.js';
 import { applyLewdCombatTrigger } from './src/features/lewd-combat/lewd-combat-trigger.js';
 import { isTacticalCombatMode, isTraditionalCombatMode, resolveCombatStyle } from './src/features/combat/combat-mode.js';
 import { installCombatUiRouter, syncCombatHeaderButton } from './src/features/combat/combat-ui-router.js';
@@ -2773,6 +2784,7 @@ async function onChatChanged(newChatId) {
         try { syncTraditionalCombatSettingsUi({ settings: s }); } catch (error) { console.warn('[RPG Tracker] Traditional Combat settings refresh skipped:', error); }
         try { syncCombatModeSettingsUi({ settings: s }); } catch (error) { console.warn('[RPG Tracker] Combat mode settings refresh skipped:', error); }
         try { syncLewdCombatSettingsUi(s); } catch (error) { console.warn('[RPG Tracker] Lewd Combat settings refresh skipped:', error); }
+        try { syncClassSystemSettingsUi(getClassSystemUiDeps()); } catch (error) { console.warn('[RPG Tracker] Class System settings refresh skipped:', error); }
         try { syncCombatHeaderButton(); } catch (_) { /* boot */ }
         try { void onScriptChatChanged(); } catch (error) { console.warn('[RPG Tracker] Game Scripts chat refresh skipped:', error); }
         try { refreshScriptsUi(); } catch (_) { /* boot */ }
@@ -3059,6 +3071,7 @@ async function onChatChanged(newChatId) {
     if (s.chatSetupLinkEnabled) syncAllNarratorTogglesForUnlockState();
     try { void onScriptChatChanged(); } catch (error) { console.warn('[RPG Tracker] Game Scripts post-load sync skipped:', error); }
     try { refreshScriptsUi(); } catch (_) { /* boot */ }
+    try { syncClassSystemSettingsUi(getClassSystemUiDeps()); } catch (_) { /* boot */ }
     if (migratedPortraitScope) void saveSettings(true);
 
     // Persist only after the arriving partition has been projected. Saving the
@@ -3422,10 +3435,40 @@ async function runStateModelPass(narrativeOutput, isFullContext = false, overrid
             // Commit to settings
             settings.prevMemo2 = settings.prevMemo1;
             settings.prevMemo1 = previousMemoSnapshot;
+            const narratedCombatEnded = /\[COMBAT\]/i.test(previousMemoSnapshot)
+                && /\[COMBAT\]\s*END_COMBAT\s*\[\/COMBAT\]/i.test(merged)
+                && !(settings.tacticalCombatByChat?.[passChatId]?.status === 'finished'
+                    && Date.now() - Number(settings.tacticalCombatByChat?.[passChatId]?.updatedAt || 0) < 15000)
+                && !(settings.traditionalCombatByChat?.[passChatId]?.status === 'finished'
+                    && Date.now() - Number(settings.traditionalCombatByChat?.[passChatId]?.updatedAt || 0) < 15000);
             settings.currentMemo = stripEndedCombatFromMemo(
                 applyQuestSyncAndStripMemo(merged),
             );
             if (!/\[COMBAT\]/i.test(settings.currentMemo)) settings.combatDefeatedUi = [];
+
+            if (settings.classSystemEnabled === true && passChatId) {
+                try {
+                    const csState = ensureChatClassSystemState(settings, passChatId);
+                    if (csState) {
+                        const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+                        if (narratedCombatEnded) {
+                            applyCombatMasteryTick(
+                                csState,
+                                { outcome: 'victory', enemyTier: 'soldier', title: 'Narrated Combat' },
+                                {
+                                    requireCapstone: settings.classSystemRequireCapstone === true,
+                                    registry: ensureSkillRegistry(settings),
+                                    level,
+                                },
+                            );
+                        }
+                        syncClassSystemIntoMemoAndPersist(settings, passChatId, csState, { save: false, updateUi: false });
+                    }
+                } catch (csErr) {
+                    console.warn('[RPG Tracker] Class System memo sync failed:', csErr);
+                }
+            }
+
             updateUIMemo(settings.currentMemo);
             syncMemoView();
             refreshRenderedView();
@@ -3523,6 +3566,15 @@ async function runStateModelPass(narrativeOutput, isFullContext = false, overrid
                 if (activeBoard) {
                     cleanedOutput = cleanedOutput
                         .replace(/\[COMBAT\][\s\S]*?\[\/COMBAT\]/gi, '')
+                        .replace(/\n{3,}/g, '\n\n')
+                        .trim();
+                }
+
+                // When Dynamic Class System is enabled, [CLASS_SYSTEM] is deterministically
+                // owned by code; strip any LLM-emitted block before merging.
+                if (settings.classSystemEnabled === true) {
+                    cleanedOutput = cleanedOutput
+                        .replace(/\[CLASS_SYSTEM\][\s\S]*?\[\/CLASS_SYSTEM\]/gi, '')
                         .replace(/\n{3,}/g, '\n\n')
                         .trim();
                 }
@@ -3680,9 +3732,48 @@ globalThis._rpgUpdateUIMemo = (text) => {
     if (typeof refreshRenderedView === 'function') refreshRenderedView();
 };
 
+function getClassSystemUiDeps() {
+    return {
+        getSettings,
+        saveSettings,
+        getChatId: () => getActiveChatId(),
+        getCurrentMemo: () => getSettings().currentMemo || '',
+        setCurrentMemo: (memo) => {
+            const s = getSettings();
+            s.currentMemo = String(memo || '');
+            if (typeof updateUIMemo === 'function') updateUIMemo(s.currentMemo);
+            if (typeof syncMemoView === 'function') syncMemoView();
+            if (typeof refreshRenderedView === 'function') refreshRenderedView();
+        },
+        renderTracker: () => {
+            if (typeof syncMemoView === 'function') syncMemoView();
+            if (typeof refreshRenderedView === 'function') refreshRenderedView();
+        },
+        mirrorSkillRegistryToLorebook,
+    };
+}
+
 function handleLevelUp() {
     const { sendSystemMessage } = SillyTavern.getContext();
     toastr['success']("Level Up Detected! System prompt injected.", "RPG Tracker");
+
+    const settings = getSettings();
+    const chatId = getActiveChatId();
+    if (settings.classSystemEnabled === true && chatId) {
+        try {
+            const csState = ensureChatClassSystemState(settings, chatId);
+            if (csState) {
+                const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+                applyLevelUpMasteryTick(csState, level, {
+                    requireCapstone: settings.classSystemRequireCapstone === true,
+                    registry: ensureSkillRegistry(settings),
+                });
+                syncClassSystemIntoMemoAndPersist(settings, chatId, csState);
+            }
+        } catch (err) {
+            console.warn('[RPG Tracker] Level-up class mastery tick failed:', err);
+        }
+    }
 
     if (sendSystemMessage) {
         sendSystemMessage('generic', "SYSTEM: Level Up Detected! The character has gained a level. Acknowledge this immediately and prompt the user to make their level-up choices or grant them their logical boons.");
@@ -6700,9 +6791,40 @@ function organizeConnectionSettingsUI() {
         bindCombatModeSettings({ settings, saveSettings });
         bindTacticalCombatSettings({ settings, saveSettings, presetManager: pm });
         bindTraditionalCombatSettings({ settings, saveSettings, presetManager: pm });
+        bindClassSystemSettings(getClassSystemUiDeps());
         syncCombatModeSettingsUi({ settings, saveSettings });
         syncTacticalCombatSettingsUi({ settings, saveSettings, presetManager: pm });
         syncTraditionalCombatSettingsUi({ settings, saveSettings, presetManager: pm });
+        syncClassSystemSettingsUi(getClassSystemUiDeps());
+        if (!window._rpgClassSystemGlobalListenersBound) {
+            window._rpgClassSystemGlobalListenersBound = true;
+            document.addEventListener('click', (event) => {
+                const trigger = event.target?.closest?.('[data-open-class-codex]');
+                if (!trigger) return;
+                event.preventDefault();
+                event.stopPropagation();
+                openClassCodexModal(getClassSystemUiDeps());
+            });
+            window.addEventListener('rt_combat_encounter_finished', (event) => {
+                const detail = event?.detail || {};
+                const s = getSettings();
+                const chatId = String(detail.chatId || getActiveChatId() || '');
+                if (s.classSystemEnabled !== true || !chatId) return;
+                try {
+                    const csState = ensureChatClassSystemState(s, chatId);
+                    if (!csState) return;
+                    const { level } = extractPcClassAndLevelFromMemo(s.currentMemo);
+                    applyCombatMasteryTick(csState, detail, {
+                        requireCapstone: s.classSystemRequireCapstone === true,
+                        registry: ensureSkillRegistry(s),
+                        level,
+                    });
+                    syncClassSystemIntoMemoAndPersist(s, chatId, csState);
+                } catch (err) {
+                    console.warn('[RPG Tracker] Combat-end class mastery tick failed:', err);
+                }
+            });
+        }
         syncCombatHeaderButton();
         applyMapArchitectOpenerToUi(settings.mapArchitectOpener);
         syncMapArchitectOpenerNestedVisibility(settings.syspromptModules?.[LOCATION_MAPPING_SECTION_TAG] ?? true);

@@ -14,6 +14,7 @@ import {
     applyOpeningAction,
     applySpecialEffects,
     applySurprise,
+    baseSlotUnitId,
     beginDeployment,
     buildOutcomeSummary,
     completeAgentTurn,
@@ -27,10 +28,13 @@ import {
     getAreaTargets,
     getDeploymentCells,
     getPendingAgentUnitIds,
+    getUnitMovementBudget,
     prepareSpecialAction,
+    removeUnitDuringDeployment,
     restoreCombatScopedState,
     retreatEncounter,
     serializeAgentGameState,
+    toggleUnitBossDuringDeployment,
 } from './tactical-combat-engine.js';
 import { describeArea, normalizeArea } from './tactical-combat-constants.js';
 import { describeResource, hasUses } from './tactical-combat-resources.js';
@@ -41,6 +45,7 @@ import {
     buildEncounterFromContext,
     collectEncounterContext,
     inferTerrainTheme,
+    loadActiveNpcLorebookEntries,
     mergeAgentEncounterPassives,
 } from './tactical-combat-context.js';
 import {
@@ -138,7 +143,7 @@ function notifySettings() {
 
 function activeUnitId(state) {
     if (!state || state.turnStyle !== 'initiative') return '';
-    return state.initiativeOrder?.[state.turnIndex] || '';
+    return baseSlotUnitId(state.initiativeOrder?.[state.turnIndex] || '');
 }
 
 function playerUnitById(state, unitId) {
@@ -336,9 +341,17 @@ export function buildTacticalView(state, viewOverrides = null) {
     let areaSource = null;
     if (canAct) {
         if (view.mode === 'move') {
-            const budget = (Number(selected.speed) || 0) - (Number(selected.movementUsed) || 0);
+            const budget = getUnitMovementBudget(selected) - (Number(selected.movementUsed) || 0);
             if (budget > 0) {
                 for (const key of computeReachableCells(state, selected).keys()) reachable.add(key);
+            }
+        } else if (view.mode === 'stabilize') {
+            if (!selected.actionUsed) {
+                const options = describeUnitOptions(state, selected);
+                for (const id of options.stabilizeTargets || []) {
+                    const target = state.units.find(unit => unit.id === id);
+                    if (target) targets.add(`${target.x},${target.y}`);
+                }
             }
         } else if (view.mode === 'attack') {
             if (!selected.actionUsed) {
@@ -398,7 +411,7 @@ export function buildTacticalView(state, viewOverrides = null) {
     }
     view.reachableCells = reachable;
     view.targetCells = targets;
-    view.supportTargets = new Set(isSupportSource(areaSource) ? targets : []);
+    view.supportTargets = new Set(isSupportSource(areaSource) || view.mode === 'stabilize' ? targets : []);
     view.area = area;
     view.rangeCells = range;
     view.anchorCells = area ? new Set(range) : new Set(targets);
@@ -764,6 +777,9 @@ function applyPlayerAction(action, { autoEndUnit = false } = {}) {
         render();
         return false;
     }
+    if (action?.type === 'skill') {
+        state.classSkillUses = (Number(state.classSkillUses) || 0) + 1;
+    }
     persist(state);
     if (result.ended) {
         finalizeIfEnded(state, settings);
@@ -820,6 +836,17 @@ function handleAttack(targetId) {
     const view = buildTacticalView(getState());
     if (!view.selectedUnitId) return;
     const ok = applyPlayerAction({ type: 'attack', unitId: view.selectedUnitId, targetId });
+    if (ok && getState()?.status === 'active') {
+        ui.view.mode = 'move';
+        render();
+    }
+    return ok;
+}
+
+function handleStabilize(targetId) {
+    const view = buildTacticalView(getState());
+    if (!view.selectedUnitId || !targetId) return false;
+    const ok = applyPlayerAction({ type: 'stabilize', unitId: view.selectedUnitId, targetId });
     if (ok && getState()?.status === 'active') {
         ui.view.mode = 'move';
         render();
@@ -1000,6 +1027,14 @@ function handleCellClick(x, y) {
         return;
     }
 
+    if (view.mode === 'stabilize') {
+        if (unit && view.targetCells.has(key)) {
+            handleStabilize(unit.id);
+            return;
+        }
+        toast('info', 'Select an adjacent downed ally to stabilize.');
+        return;
+    }
     if (view.mode === 'attack' && unit && view.targetCells.has(key)) {
         handleAttack(unit.id);
         return;
@@ -1292,13 +1327,32 @@ async function runCombatFinalization(state, settings, options = {}) {
     // partial [COMBAT] block, but it must never leave dead enemies active.
     syncCombatResultToMemo(latest, settings);
     queueCombatOutcome(latest, settings, { persist: false, refresh: true });
+    const shouldDispatchFinished = !latest.finalization?.classMasteryDispatched
+        && latest.status !== 'active'
+        && latest.status !== 'cancelled';
     latest.finalization = {
         ...(latest.finalization || {}),
         finalizing: false,
         stage: 'queued',
         finalizedAt: Date.now(),
+        classMasteryDispatched: latest.finalization?.classMasteryDispatched || shouldDispatchFinished,
     };
     setEncounterForChat(chatId, latest, settings);
+    if (shouldDispatchFinished && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        try {
+            window.dispatchEvent(new CustomEvent('rt_combat_encounter_finished', {
+                detail: {
+                    mode: 'tactical',
+                    chatId,
+                    state: latest,
+                    outcome: latest.status,
+                    enemies: (latest.units || []).filter(u => u.side === 'enemy'),
+                    classSkillUses: Number(latest.classSkillUses || 0),
+                    title: latest.title || '',
+                },
+            }));
+        } catch (_) { /* no-op */ }
+    }
     notifySettings();
     render();
 
@@ -1536,6 +1590,11 @@ function collectStartContext(settings, options = {}) {
         try { return SillyTavern.getContext(); } catch (_) { return {}; }
     })(), {
         enemyNames: options.enemyNames,
+        rosterLocked: options.rosterLocked,
+        engagementRange: options.engagementRange,
+        pacingPreset: options.pacingPreset || settings?.combatPacingPreset,
+        dungeonReality: options.dungeonReality,
+        lorebookEntries: options.lorebookEntries,
         playerDeclaration: options.playerDeclaration,
         freshStart: options.freshStart === true,
     });
@@ -1887,7 +1946,12 @@ async function runDeferredEncounterArchitect(provisional, settings, options = {}
     persist(provisional);
     render();
     try {
-        const context = collectStartContext(settings, options);
+        const lorebookEntries = Array.isArray(options.lorebookEntries)
+            ? options.lorebookEntries
+            : await loadActiveNpcLorebookEntries(settings, (() => {
+                try { return SillyTavern.getContext(); } catch (_) { return null; }
+            })(), { chatId });
+        const context = collectStartContext(settings, { ...options, lorebookEntries });
         let passiveWarnings = [];
         if (hasPendingSkillIntents(context)) {
             setBusy(true, 'Classifying abilities…', true);
@@ -2106,7 +2170,12 @@ async function startEncounterFlow(options = {}) {
     const source = String(options.source || settings.tacticalCombatEncounterSource || 'auto');
     let context;
     try {
-        context = collectStartContext(settings, { ...options, source, freshStart });
+        const lorebookEntries = Array.isArray(options.lorebookEntries)
+            ? options.lorebookEntries
+            : await loadActiveNpcLorebookEntries(settings, (() => {
+                try { return SillyTavern.getContext(); } catch (_) { return null; }
+            })(), { chatId: activeChatId });
+        context = collectStartContext(settings, { ...options, lorebookEntries, source, freshStart });
     } catch (error) {
         if (ui.abortController === controller) ui.abortController = null;
         ui.starting = false;
@@ -2344,6 +2413,32 @@ function handleOverlayAction(action, element) {
         case 'start-battle':
             handleStartBattle();
             break;
+        case 'deploy-remove': {
+            const state = getState();
+            const unitId = element?.dataset?.unitId || '';
+            if (state?.deployment?.active && unitId) {
+                const res = removeUnitDuringDeployment(state, unitId);
+                if (!res.ok) toast('warning', res.error || 'Could not remove that enemy.');
+                else {
+                    persist(state);
+                    render();
+                }
+            }
+            break;
+        }
+        case 'deploy-boss': {
+            const state = getState();
+            const unitId = element?.dataset?.unitId || '';
+            if (state?.deployment?.active && unitId) {
+                const res = toggleUnitBossDuringDeployment(state, unitId);
+                if (!res.ok) toast('warning', res.error || 'Could not toggle Boss status.');
+                else {
+                    persist(state);
+                    render();
+                }
+            }
+            break;
+        }
         case 'use-fallback': {
             const state = getState();
             if (state?.preparing?.active) {
@@ -2392,6 +2487,17 @@ function handleOverlayAction(action, element) {
             break;
         case 'mode-move':
             handleMode('move');
+            break;
+        case 'dash': {
+            const ok = applyPlayerAction({ type: 'dash', unitId: buildTacticalView(getState()).selectedUnitId });
+            if (ok && getState()?.status === 'active') {
+                ui.view.mode = 'move';
+                render();
+            }
+            break;
+        }
+        case 'mode-stabilize':
+            handleMode('stabilize');
             break;
         case 'mode-attack':
             handleMode('attack');
@@ -2614,6 +2720,8 @@ export async function startTacticalCombatFromNarrator(args = {}, options = {}) {
         openingSkill: args.openingSkill,
         surprise: args.surprise,
         enemyNames: args.enemyNames,
+        rosterLocked: args.rosterLocked,
+        engagementRange: args.engagementRange,
         silentNew: true,
         source: options.source || settings.tacticalCombatEncounterSource || 'auto',
         fromNarrator: true,

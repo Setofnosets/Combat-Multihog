@@ -19,6 +19,8 @@ import {
     resolveGridDimensions,
     clampInt,
     normalizeArea,
+    normalizeCombatPacingPreset,
+    normalizeEnemyTier,
     terrainChar,
 } from './tactical-combat-constants.js';
 import {
@@ -68,10 +70,13 @@ import {
     chebyshev,
     cellKey,
     computeReachableCells,
+    declareBossTelegraph,
     getAreaTargets,
     getTerrain,
+    hasFrontlineScreen,
     hasLineOfSight,
     interpretActions,
+    isBossOutnumbered,
     livingUnits,
     normalizeSkillList,
     prepareSpecialAction,
@@ -174,15 +179,25 @@ function compactUnitForContext(unit) {
         name: unit.name,
         classLabel: unit.classLabel || '',
         side: unit.side,
+        tier: unit.tier || '',
+        isBoss: !!unit.isBoss,
+        row: unit.row || 'front',
         hp: unit.hp,
         maxHp: unit.maxHp,
         willpower: unit.willpower,
         maxWillpower: unit.maxWillpower,
         willpowerSave: unit.willpowerSave ?? 0,
         ac: unit.ac,
+        saves: unit.saves || undefined,
+        resistances: Array.isArray(unit.resistances) && unit.resistances.length ? unit.resistances : undefined,
+        vulnerabilities: Array.isArray(unit.vulnerabilities) && unit.vulnerabilities.length ? unit.vulnerabilities : undefined,
+        immunities: Array.isArray(unit.immunities) && unit.immunities.length ? unit.immunities : undefined,
         attackBonus: unit.attackBonus,
+        apr: unit.apr || undefined,
+        weaponName: unit.weaponName || undefined,
         attackRange: unit.attackRange,
         damage: unit.damage,
+        damageType: unit.damageType || undefined,
         attackResource: unit.attackResource || 'hp',
         willpowerDamage: unit.willpowerDamage || '',
         attackWillpowerOutcome: unit.attackWillpowerOutcome || 'defeat',
@@ -196,6 +211,8 @@ function compactUnitForContext(unit) {
             range: skill.range,
             area: normalizeArea(skill.area ?? skill.aoe),
             damage: skill.damage,
+            damageType: skill.damageType || '',
+            save: skill.save || '',
             willpowerDamage: skill.willpowerDamage || '',
             willpowerOutcome: skill.willpowerOutcome || 'defeat',
             heal: skill.heal,
@@ -270,7 +287,10 @@ function compactRegistryClass(cls) {
  */
 export function buildEncounterRequestPayload(context, settings, options = {}) {
     const mode = options.mode === 'traditional' ? 'traditional' : 'tactical';
-    const unitCount = (context?.playerUnits?.length || 1) + (context?.allies?.length || 0) + 4;
+    const knownEnemyCount = (context?.enemies?.length && !context?.freshStart)
+        ? context.enemies.length
+        : (context?.enemyNames?.length || context?.sceneCreatures?.length || 3);
+    const unitCount = (context?.playerUnits?.length || 1) + (context?.allies?.length || 0) + knownEnemyCount;
     const registry = context?.skillRegistry || getSkillRegistry(settings);
     const knownSkills = Object.values(registry.skills || {})
         .filter(entry => (entry.status === 'resolved' || entry.status === 'confirmed')
@@ -283,14 +303,29 @@ export function buildEncounterRequestPayload(context, settings, options = {}) {
     const knownClasses = Object.values(registry.classes || {})
         .slice(0, 10)
         .map(compactRegistryClass);
+    const partyLevels = (context?.playerUnits || []).map(u => Math.max(1, Number(u?.level) || 1));
+    const avgPartyLevel = partyLevels.length
+        ? Math.max(1, Math.round(partyLevels.reduce((s, n) => s + n, 0) / partyLevels.length))
+        : 1;
+    const knownProfiles = Array.isArray(context?.knownProfiles) ? context.knownProfiles.slice(0, 8) : [];
+    const sceneCreatures = Array.isArray(context?.sceneCreatures) ? context.sceneCreatures.slice(0, 8) : [];
+    const pacingPreset = normalizeCombatPacingPreset(context?.pacingPreset ?? settings?.combatPacingPreset);
+    const rosterLocked = Boolean(
+        context?.rosterLocked === true
+        || (context?.existingCombat && Array.isArray(context?.enemies) && context.enemies.length > 0 && !context?.freshStart),
+    );
     const payload = {
         mode,
         request: mode === 'traditional'
             ? 'Design one turn-based encounter that fits the current scene and the player declaration below.'
             : 'Design one tactical encounter that fits the current scene and the player declaration below.',
         playerDeclaration: String(context?.playerDeclaration || '').slice(0, 1200),
-        enemyNames: Array.isArray(context?.enemyNames) ? context.enemyNames.slice(0, 6) : [],
+        enemyNames: Array.isArray(context?.enemyNames) ? context.enemyNames.slice(0, 8) : [],
+        rosterLocked,
+        engagementRange: String(context?.engagementRange || '').toLowerCase(),
         freshStart: context?.freshStart === true,
+        avgPartyLevel,
+        pacingPreset,
         party: (context?.playerUnits || []).map(compactUnitForContext),
         nonPartyAllies: (context?.allies || []).map(compactUnitForContext),
         existingCombat: (context?.enemies || []).map(compactUnitForContext),
@@ -298,12 +333,15 @@ export function buildEncounterRequestPayload(context, settings, options = {}) {
         location: context?.location || '',
         sceneExcerpt: String(context?.sceneExcerpt || '').slice(0, 3500),
         partySummary: context?.summary?.party || [],
+        ...(knownProfiles.length ? { knownProfiles } : {}),
+        ...(sceneCreatures.length ? { sceneCreatures } : {}),
         ...(knownSkills.length ? { knownSkills } : {}),
         ...(knownClasses.length ? { knownClasses } : {}),
         rules: {
-            enemyCount: '2-6',
-            fairFight: 'Routine encounter should be winnable; a boss fight may be deadly.',
-            willpower: 'Willpower is a morale pool, normally the configured % of max HP. Only mental/morale abilities should target it. maxWillpower 0 means immune. At 0 Willpower the target breaks; use willpowerOutcome to say how (defeat, flee, switch_side, incapacitate, surrender).',
+            enemyCount: '1-8 (exact present count only — solo 3v1 bosses and 1v1 duels are valid; NEVER pad established fights with extra enemies)',
+            rosterFidelity: 'If rosterLocked is true, or existingCombat / enemyNames / sceneCreatures establishes exact combatants, match that exact count and those exact identities.',
+            balancePhilosophy: 'Hybrid: use world-consistent 5-tier stats (Minion -> Legendary) for named/established threats and bosses; apply light party-level tuning only for generic unestablished skirmishes.',
+            willpower: 'Willpower is a morale pool, normally the configured % of max HP (cap 200). Use resource "willpower"/"both" only for fear, morale, seduction, psychic-break, sleep, or domination. Standard Fort/Ref/Will spells use "save" with resource "hp". maxWillpower 0 means immune.',
             willpowerMaxPercent: Number(settings?.tacticalCombatWillpowerMaxPercent) || 30,
         },
     };
@@ -311,7 +349,9 @@ export function buildEncounterRequestPayload(context, settings, options = {}) {
         payload.rules.grid = 'none';
         payload.rules.terrain = 'none';
         payload.rules.movement = 'none';
-        payload.rules.targeting = 'All living units on the opposing side are legal attack targets. Range and line of sight are ignored.';
+        payload.rules.rows = 'Assign melee enemies row:"front" and ranged/casters row:"back". Living Front Row screens Back Row from melee.';
+        payload.rules.area = 'Optional area template supported in theater mode (radius 1 = cleave/up to 3 in row, radius 2 = full row, radius 3+/self = full side).';
+        payload.rules.targeting = 'Front Row screens Back Row from melee attacks. Ranged attacks, spells, and AoE bypass row screening.';
         return payload;
     }
     payload.rules.area = 'Optional skill area template: {"shape":"burst","radius":1-6,"origin":"target"|"self","friendlyFire":false}. Radius uses grid cells (radius 1 = 3x3). Use origin "self" for auras centered on the caster. Hostile areas exclude allies unless friendlyFire is true.';
@@ -438,6 +478,11 @@ function applyRegistryDefinitionToSkill(skill, registry) {
     return skill;
 }
 
+function normalizeStringList(raw) {
+    if (!Array.isArray(raw)) return [];
+    return [...new Set(raw.map(item => String(item || '').trim().toLowerCase()).filter(Boolean))].slice(0, 12);
+}
+
 /**
  * Validate and normalize an agent-authored encounter.
  * @param {any} value
@@ -462,6 +507,8 @@ export function normalizeEncounterPayload(value, options = {}) {
     const terrainTheme = ['dungeon', 'forest', 'cave', 'city', 'interior', 'plain'].includes(themeRaw)
         ? themeRaw
         : '';
+    const rangeRaw = String(payload.engagementRange || '').toLowerCase();
+    const engagementRange = ['close', 'medium', 'far'].includes(rangeRaw) ? rangeRaw : '';
 
     let grid = null;
     if (payload.grid && typeof payload.grid === 'object') {
@@ -495,7 +542,7 @@ export function normalizeEncounterPayload(value, options = {}) {
             errors.push(`enemies[${index}].name is required.`);
             continue;
         }
-        const maxHp = numberOr(raw.maxHp ?? raw.hp, 12, 1, 500);
+        const maxHp = numberOr(raw.maxHp ?? raw.hp, 12, 1, 999);
         const attackRange = numberOr(raw.attackRange, 1, 1, 24);
         const skills = Array.isArray(raw.skills)
             ? raw.skills.filter(skill => skill && typeof skill === 'object').slice(0, 6).map((skill, skillIndex) => {
@@ -529,6 +576,7 @@ export function normalizeEncounterPayload(value, options = {}) {
                     range: numberOr(skill.range, normalizedArea && normalizedArea.origin === 'target' ? 6 : 1, 0, 24),
                     area: normalizedArea,
                     damage: blockedDamage ? '' : String(skill.damage || '').slice(0, 40),
+                    damageType: String(skill.damageType || '').trim().toLowerCase().slice(0, 24),
                     willpowerDamage: blockedDamage ? '' : String(skill.willpowerDamage ?? skill.willDamage ?? '').slice(0, 40),
                     willpowerOutcome: normalizeWillpowerOutcome(skill.willpowerOutcome ?? skill.willOutcome, 'defeat'),
                     heal: blockedDamage ? '' : String(skill.heal || '').slice(0, 40),
@@ -542,7 +590,10 @@ export function normalizeEncounterPayload(value, options = {}) {
                     noncombat,
                     passive,
                     trigger: passive ? normalizePassiveTrigger(skill.trigger) : null,
-                    save: String(skill.save || '').toLowerCase().slice(0, 8),
+                    save: String(skill.save || '').toLowerCase().slice(0, 12),
+                    saveDC: skill.saveDC == null ? null : numberOr(skill.saveDC, 13, 1, 40),
+                    saveEffect: String(skill.saveEffect || '').toLowerCase().slice(0, 16),
+                    telegraphed: skill.telegraphed === true,
                     spell: skill.spell === true,
                     effectTemplate: Array.isArray(skill.effectTemplate)
                         ? skill.effectTemplate.filter(entry => entry && typeof entry === 'object').slice(0, 16)
@@ -556,21 +607,57 @@ export function normalizeEncounterPayload(value, options = {}) {
                 errors.push(`enemies[${index}].skills "${skill.name}" uses resource "both" but is missing willpowerDamage.`);
             }
         }
+        const rawSaves = raw.saves && typeof raw.saves === 'object' ? raw.saves : null;
+        const saves = rawSaves ? {
+            fort: numberOr(rawSaves.fort, 0, -10, 30),
+            ref: numberOr(rawSaves.ref, 0, -10, 30),
+            will: numberOr(rawSaves.will ?? raw.willpowerSave ?? raw.willSave, 0, -10, 30),
+        } : undefined;
+        const tier = normalizeEnemyTier(raw.tier) || undefined;
+        const isBoss = raw.isBoss === true || tier === 'boss' || tier === 'legendary';
+        const rowRaw = String(raw.row || '').toLowerCase();
+        const row = rowRaw === 'front' || rowRaw === 'back' ? rowRaw : undefined;
+        const apr = raw.apr == null ? undefined : numberOr(raw.apr, 1, 1, 3);
+        const attacks = Array.isArray(raw.attacks)
+            ? raw.attacks
+                .filter(entry => entry && typeof entry === 'object')
+                .slice(0, 3)
+                .map((entry, idx) => ({
+                    bonus: numberOr(entry.bonus, numberOr(raw.attackBonus, 3, -5, 30), -10, 30),
+                    damage: String(entry.damage || raw.damage || '1d6').slice(0, 40),
+                    damageType: String(entry.damageType || raw.damageType || '').trim().toLowerCase().slice(0, 24),
+                    label: String(entry.label || (idx === 0 ? (raw.weaponName || 'Primary') : `Attack ${idx + 1}`)).slice(0, 40),
+                    offhand: entry.offhand === true,
+                }))
+            : undefined;
         enemies.push({
             name: name.slice(0, 80),
             classLabel: String(raw.classLabel || raw.className || '').slice(0, 80),
             side: 'enemy',
+            tier,
+            isBoss,
+            row,
             maxHp,
             hp: maxHp,
-            maxWillpower: raw.maxWillpower == null ? undefined : numberOr(raw.maxWillpower, 0, 0, 99),
-            willpower: raw.willpower == null ? undefined : numberOr(raw.willpower, 0, 0, 99),
-            willpowerSave: raw.willpowerSave == null ? (raw.willSave == null ? undefined : numberOr(raw.willSave, 0, -10, 30)) : numberOr(raw.willpowerSave, 0, -10, 30),
+            maxWillpower: raw.maxWillpower == null ? undefined : numberOr(raw.maxWillpower, 0, 0, 250),
+            willpower: raw.willpower == null ? undefined : numberOr(raw.willpower, 0, 0, 250),
+            willpowerSave: raw.willpowerSave == null
+                ? (raw.willSave == null ? (saves ? saves.will : undefined) : numberOr(raw.willSave, 0, -10, 30))
+                : numberOr(raw.willpowerSave, 0, -10, 30),
+            saves,
+            resistances: normalizeStringList(raw.resistances),
+            vulnerabilities: normalizeStringList(raw.vulnerabilities),
+            immunities: normalizeStringList(raw.immunities),
             ac: numberOr(raw.ac, 13, 1, 40),
             attackBonus: numberOr(raw.attackBonus, 3, -5, 30),
+            apr,
+            attacks,
+            weaponName: String(raw.weaponName || '').trim().slice(0, 60),
             spellAttackBonus: raw.spellAttackBonus == null ? undefined : numberOr(raw.spellAttackBonus, raw.attackBonus ?? 3, -5, 30),
             spellSaveDC: raw.spellSaveDC == null ? undefined : numberOr(raw.spellSaveDC, 13, 1, 40),
             attackRange,
             damage: String(raw.damage || '1d6').slice(0, 40),
+            damageType: String(raw.damageType || '').trim().toLowerCase().slice(0, 24),
             attackResource: normalizeWillpowerResource(raw.attackResource, 'hp'),
             willpowerDamage: String(raw.willpowerDamage ?? raw.willDamage ?? '').slice(0, 40),
             attackWillpowerOutcome: normalizeWillpowerOutcome(raw.attackWillpowerOutcome ?? raw.willpowerOutcome, 'defeat'),
@@ -588,6 +675,7 @@ export function normalizeEncounterPayload(value, options = {}) {
             title,
             description,
             terrainTheme: terrainTheme || 'dungeon',
+            engagementRange,
             grid,
             terrain,
             enemies,
@@ -615,6 +703,62 @@ export function namedEnemyMismatch(encounter, context) {
     return bad ? `The encounter must use the named enemy type(s): ${context.enemyNames.join(', ')}. "${bad.name}" does not match.` : '';
 }
 
+function getLockedRosterNames(context) {
+    if (!context || typeof context !== 'object') return [];
+    if (context.rosterLocked === true && Array.isArray(context.enemyNames) && context.enemyNames.length) {
+        return context.enemyNames.map(n => String(n || '').trim()).filter(Boolean);
+    }
+    if (context.existingCombat && !context.freshStart && Array.isArray(context.enemies) && context.enemies.length) {
+        return context.enemies.map(u => String(u?.name || '').trim()).filter(Boolean);
+    }
+    if (context.rosterLocked === true && Array.isArray(context.sceneCreatures) && context.sceneCreatures.length) {
+        return context.sceneCreatures.map(c => String(typeof c === 'string' ? c : c?.name || '').trim()).filter(Boolean);
+    }
+    return [];
+}
+
+/**
+ * Enforce strict roster fidelity ("No Phantom Spawns"):
+ * - Always checks `namedEnemyMismatch` for type/identity alignment.
+ * - Whenever the roster is locked (explicit `rosterLocked`, active `[COMBAT]`,
+ *   or locked scene creatures), enforces exact enemy headcount so the Architect
+ *   cannot pad a 3v1 solo boss or 1v1 duel with invented extra enemies.
+ * @param {object} encounter
+ * @param {object} context
+ * @returns {string} error message, or '' when valid
+ */
+export function validateEncounterRoster(encounter, context) {
+    const nameError = namedEnemyMismatch(encounter, context);
+    if (nameError) return nameError;
+    const lockedNames = getLockedRosterNames(context);
+    if (!lockedNames.length) return '';
+    const enemies = Array.isArray(encounter?.enemies) ? encounter.enemies : [];
+    if (enemies.length !== lockedNames.length) {
+        return `Roster is locked to exactly ${lockedNames.length} enemy combatant${lockedNames.length === 1 ? '' : 's'} (${lockedNames.join(', ')}), but the response returned ${enemies.length}. Do NOT invent extra enemies or drop established combatants.`;
+    }
+    return '';
+}
+
+function trimEncounterToLockedRoster(encounter, context) {
+    const lockedNames = getLockedRosterNames(context);
+    if (!lockedNames.length || !Array.isArray(encounter?.enemies)) return null;
+    if (encounter.enemies.length <= lockedNames.length) return null;
+    const matched = [];
+    const used = new Set();
+    for (const wanted of lockedNames) {
+        const lower = wanted.toLowerCase();
+        const firstToken = lower.split(/\s+/)[0];
+        let idx = encounter.enemies.findIndex((e, i) => !used.has(i) && String(e?.name || '').toLowerCase().includes(lower));
+        if (idx < 0 && firstToken) {
+            idx = encounter.enemies.findIndex((e, i) => !used.has(i) && String(e?.name || '').toLowerCase().includes(firstToken));
+        }
+        if (idx < 0) return null;
+        used.add(idx);
+        matched.push(encounter.enemies[idx]);
+    }
+    return matched.length === lockedNames.length ? { ...encounter, enemies: matched } : null;
+}
+
 const ENCOUNTER_JSON_SCHEMA = {
     name: 'tactical_encounter',
     description: 'A tactical encounter with terrain and enemies.',
@@ -625,6 +769,7 @@ const ENCOUNTER_JSON_SCHEMA = {
             title: { type: 'string' },
             description: { type: 'string' },
             terrainTheme: { type: 'string', enum: ['dungeon', 'forest', 'cave', 'city', 'interior', 'plain'] },
+            engagementRange: { type: 'string', enum: ['close', 'medium', 'far'] },
             grid: {
                 type: 'object',
                 properties: { rows: { type: 'integer' }, cols: { type: 'integer' } },
@@ -637,15 +782,32 @@ const ENCOUNTER_JSON_SCHEMA = {
                     properties: {
                         name: { type: 'string' },
                         classLabel: { type: 'string' },
+                        tier: { type: 'string', enum: ['minion', 'soldier', 'elite', 'boss', 'legendary'] },
+                        isBoss: { type: 'boolean' },
+                        row: { type: 'string', enum: ['front', 'back'] },
                         maxHp: { type: 'integer' },
                         maxWillpower: { type: 'integer' },
                         willpowerSave: { type: 'integer' },
                         ac: { type: 'integer' },
+                        saves: {
+                            type: 'object',
+                            properties: {
+                                fort: { type: 'integer' },
+                                ref: { type: 'integer' },
+                                will: { type: 'integer' },
+                            },
+                        },
+                        resistances: { type: 'array', items: { type: 'string' } },
+                        vulnerabilities: { type: 'array', items: { type: 'string' } },
+                        immunities: { type: 'array', items: { type: 'string' } },
                         attackBonus: { type: 'integer' },
+                        apr: { type: 'integer' },
+                        weaponName: { type: 'string' },
                         spellAttackBonus: { type: 'integer' },
                         spellSaveDC: { type: 'integer' },
                         attackRange: { type: 'integer' },
                         damage: { type: 'string' },
+                        damageType: { type: 'string' },
                         attackResource: { type: 'string', enum: ['hp', 'willpower', 'both'] },
                         willpowerDamage: { type: 'string' },
                         initiativeBonus: { type: 'integer' },
@@ -674,12 +836,16 @@ const ENCOUNTER_JSON_SCHEMA = {
                                         },
                                     },
                                     damage: { type: 'string' },
+                                    damageType: { type: 'string' },
                                     willpowerDamage: { type: 'string' },
                                     willpowerOutcome: { type: 'string', enum: ['defeat', 'flee', 'switch_side', 'incapacitate', 'surrender'] },
                                     heal: { type: 'string' },
                                     maxUses: { type: 'integer' },
                                     spell: { type: 'boolean' },
                                     save: { type: 'string' },
+                                    saveDC: { type: 'integer' },
+                                    saveEffect: { type: 'string', enum: ['half', 'negate'] },
+                                    telegraphed: { type: 'boolean' },
                                     bonusAction: { type: 'boolean' },
                                     effectTemplate: { type: 'array', items: { type: 'object' } },
                                 },
@@ -707,7 +873,7 @@ const ACTIONS_JSON_SCHEMA = {
                 items: {
                     type: 'object',
                     properties: {
-                        type: { type: 'string', enum: ['move', 'attack', 'skill', 'item', 'defend', 'wait', 'flee'] },
+                        type: { type: 'string', enum: ['move', 'dash', 'attack', 'skill', 'item', 'defend', 'stabilize', 'switch_row', 'wait', 'flee'] },
                         unitId: { type: 'string' },
                         to: {
                             type: 'object',
@@ -720,6 +886,7 @@ const ACTIONS_JSON_SCHEMA = {
                         },
                         skillId: { type: 'string' },
                         itemId: { type: 'string' },
+                        row: { type: 'string', enum: ['front', 'back'] },
                     },
                     required: ['type', 'unitId'],
                 },
@@ -747,6 +914,8 @@ export async function generateEncounterWithAgent(context, settings, options = {}
     const request = requestSettingsFor(settings, mode);
     let userPrompt = buildEncounterUserPrompt(context, settings, { mode });
     let lastError = '';
+    let lastNormalized = null;
+    let lastRaw = '';
     let attempts = 0;
 
     for (let attempt = 0; attempt < MAX_CORRECTION_ATTEMPTS; attempt += 1) {
@@ -761,6 +930,7 @@ export async function generateEncounterWithAgent(context, settings, options = {}
                 options.signal || null,
                 { stream: false, debugSource: mode === 'traditional' ? 'Traditional Combat Encounter' : 'Tactical Combat Encounter', jsonSchema: ENCOUNTER_JSON_SCHEMA },
             );
+            lastRaw = raw;
             if (!ownsChat()) return { ok: false, error: 'The active chat changed before the encounter was ready.', attempts };
             const parsed = parseTacticalResponse(raw, 'enemies');
             if (!parsed.value) {
@@ -774,9 +944,10 @@ export async function generateEncounterWithAgent(context, settings, options = {}
                 lastError = normalized.errors.join(' ');
                 continue;
             }
-            const mismatch = namedEnemyMismatch(normalized.encounter, context);
-            if (mismatch) {
-                lastError = mismatch;
+            lastNormalized = normalized.encounter;
+            const rosterError = validateEncounterRoster(normalized.encounter, context);
+            if (rosterError) {
+                lastError = rosterError;
                 continue;
             }
             return { ok: true, encounter: normalized.encounter, attempts, raw };
@@ -784,6 +955,13 @@ export async function generateEncounterWithAgent(context, settings, options = {}
             if (error?.name === 'AbortError') return { ok: false, error: 'Encounter generation was cancelled.', attempts, raw: '' };
             if (!ownsChat()) return { ok: false, error: 'The active chat changed before the encounter was ready.', attempts };
             lastError = String(error?.message || error);
+        }
+    }
+    // Safe fallback if the Architect padded a locked roster on every attempt: trim to exact locked combatants.
+    if (lastNormalized) {
+        const trimmed = trimEncounterToLockedRoster(lastNormalized, context);
+        if (trimmed && !validateEncounterRoster(trimmed, context)) {
+            return { ok: true, encounter: trimmed, attempts, raw: lastRaw };
         }
     }
     return { ok: false, error: lastError || 'The combat agent could not design an encounter.', attempts };
@@ -2205,6 +2383,7 @@ export async function resolveSpecialSource(state, prepared, source, settings, op
 }
 
 function isAdjacentEnough(state, unit, target) {
+    if (state?.theater) return true;
     if (chebyshev(unit, target) > (Number(unit.attackRange) || 1)) return false;
     return (Number(unit.attackRange) || 1) <= 1 || hasLineOfSight(state, unit, target);
 }
@@ -2266,24 +2445,56 @@ export function buildLocalAiActions(state, unitIds, options = {}) {
     const canUse = (type) => !catalog || catalog.some(entry => entry.type === type && entry.enabled !== false);
     for (const unitId of ids) {
         const unit = state.units.find(candidate => candidate.id === unitId);
-        if (!unit || unit.defeated || unit.fled || unit.doneForRound) continue;
-        const targets = livingUnits(state).filter(target => target.id !== unit.id && hostileTo(unit, target));
-        if (!targets.length) {
+        if (!unit || unit.defeated || unit.fled || unit.downed || unit.doneForRound) continue;
+        const allTargets = livingUnits(state).filter(target => target.id !== unit.id && hostileTo(unit, target));
+        if (!allTargets.length) {
             if (canUse('wait')) actions.push({ type: 'wait', unitId: unit.id });
             continue;
         }
-        targets.sort((a, b) => {
-            const da = chebyshev(unit, a);
-            const db = chebyshev(unit, b);
+        const isMeleeBasic = (Number(unit.attackRange) || 1) <= 1;
+        const targets = theater && isMeleeBasic
+            ? allTargets.filter(t => (t.row || 'front') !== 'back' || !hasFrontlineScreen(state, t.side))
+            : allTargets;
+        const activeTargets = targets.length ? targets : allTargets;
+        activeTargets.sort((a, b) => {
+            const da = theater ? 0 : chebyshev(unit, a);
+            const db = theater ? 0 : chebyshev(unit, b);
             const durabilityA = Number(a.hp || 0) + Number(a.willpower || 0) * 0.5;
             const durabilityB = Number(b.hp || 0) + Number(b.willpower || 0) * 0.5;
             return da - db || durabilityA - durabilityB;
         });
-        const target = targets[0];
+        const target = activeTargets[0];
 
         let actionUsed = !!unit.actionUsed;
         let bonusUsed = !!unit.bonusUsed;
         let performed = false;
+
+        // In Traditional mode, fragile ranged/caster units shift to Back Row if a frontline ally exists.
+        if (theater && canUse('switch_row') && !bonusUsed && (Number(unit.attackRange) || 1) >= 3 && (unit.row || 'front') === 'front') {
+            const hasFrontAlly = livingUnits(state).some(u => u.id !== unit.id && !hostileTo(unit, u) && (u.row || 'front') === 'front');
+            if (hasFrontAlly) {
+                actions.push({ type: 'switch_row', unitId: unit.id, row: 'back' });
+                bonusUsed = true;
+                performed = true;
+            }
+        }
+
+        // Stabilize an adjacent/theater downed ally if safe.
+        if (canUse('stabilize') && !actionUsed) {
+            const downedAlly = (state.units || []).find(other =>
+                other.id !== unit.id
+                && other.downed
+                && !other.defeated
+                && !other.fled
+                && !other.stabilized
+                && !hostileTo(unit, other)
+                && (theater || chebyshev(unit, other) <= 1));
+            if (downedAlly) {
+                actions.push({ type: 'stabilize', unitId: unit.id, targetId: downedAlly.id });
+                actionUsed = true;
+                performed = true;
+            }
+        }
 
         // Low-health / low-Willpower self-heal before engaging.
         if (canUse('skill') && !actionUsed && unit.hp <= unit.maxHp * 0.35) {
@@ -2313,7 +2524,7 @@ export function buildLocalAiActions(state, unitIds, options = {}) {
 
         let moved = false;
         const projected = { ...unit };
-        if (allowMove && canUse('move') && !isAdjacentEnough(state, projected, target) && unit.movementUsed < unit.speed) {
+        if (!theater && allowMove && canUse('move') && !isAdjacentEnough(state, projected, target) && unit.movementUsed < unit.speed) {
             const best = chooseStrategicCell(state, unit, target);
             if (best && (best.x !== unit.x || best.y !== unit.y)) {
                 actions.push({ type: 'move', unitId: unit.id, to: { x: best.x, y: best.y } });
@@ -2329,7 +2540,7 @@ export function buildLocalAiActions(state, unitIds, options = {}) {
                 state,
                 projected,
                 { ...unit, actionUsed, bonusUsed },
-                targets,
+                activeTargets,
             );
             if (areaAttack) {
                 actions.push({
@@ -2350,8 +2561,8 @@ export function buildLocalAiActions(state, unitIds, options = {}) {
                 && skill.resource === 'willpower'
                 && hasUses(skill, unit)
                 && (skill.bonusAction ? !bonusUsed : !actionUsed)
-                && chebyshev(projected, target) <= (Number(skill.range) || 1)
-                && ((Number(skill.range) || 1) <= 1 || hasLineOfSight(state, projected, target))) : null;
+                && (theater || (chebyshev(projected, target) <= (Number(skill.range) || 1)
+                    && ((Number(skill.range) || 1) <= 1 || hasLineOfSight(state, projected, target))))) : null;
             if (willpowerSkill && Number(target.maxWillpower) > 0) {
                 actions.push({ type: 'skill', unitId: unit.id, skillId: willpowerSkill.id, targetId: target.id });
                 if (willpowerSkill.bonusAction) bonusUsed = true;
@@ -2369,6 +2580,11 @@ export function buildLocalAiActions(state, unitIds, options = {}) {
                     performed = true;
                 }
             }
+        } else if (!actionUsed && !theater && moved && allowMove && canUse('dash')) {
+            // Still out of attack range after moving — Dash to close the gap.
+            actions.push({ type: 'dash', unitId: unit.id });
+            actionUsed = true;
+            performed = true;
         } else if (!actionUsed && !moved && canUse('defend')) {
             actions.push({ type: 'defend', unitId: unit.id });
             actionUsed = true;
@@ -2458,6 +2674,51 @@ async function executeAgentAction(state, action, settings, options = {}) {
     };
 }
 
+function maybeDeclareBossTelegraph(state, boss) {
+    if (!state || state.status !== 'active' || !boss || boss.defeated || boss.fled || boss.downed) return;
+    if (!boss.isBoss || !boss.bossMeta || boss.bossMeta.activeTelegraph) return;
+    if (!isBossOutnumbered(state, boss)) return;
+    const round = Number(state.round) || 1;
+    if (round < 2 || (!boss.bossMeta.bloodiedTriggered && round % 2 !== 0)) return;
+    const hostiles = livingUnits(state).filter(u => hostileTo(boss, u));
+    if (!hostiles.length) return;
+    const primary = hostiles[0];
+    const teleSkill = (boss.skills || []).find(s => s.telegraphed)
+        || (boss.skills || []).find(s => s.kind === 'attack' && s.area)
+        || null;
+    if (state.theater) {
+        const frontCount = hostiles.filter(u => (u.row || 'front') === 'front').length;
+        const targetRow = frontCount > 0 ? 'front' : 'back';
+        declareBossTelegraph(state, boss, {
+            name: teleSkill?.name || 'Crushing Sweep',
+            row: targetRow,
+            damage: teleSkill?.damage || boss.damage || '2d8+4',
+            damageType: teleSkill?.damageType || boss.damageType || 'bludgeoning',
+            save: teleSkill?.save || 'ref',
+        });
+        return;
+    }
+    const cells = [];
+    for (let dy = -1; dy <= 1; dy += 1) {
+        for (let dx = -1; dx <= 1; dx += 1) {
+            const x = Number(primary.x) + dx;
+            const y = Number(primary.y) + dy;
+            if (x >= 0 && y >= 0 && state.grid && x < state.grid.cols && y < state.grid.rows) {
+                cells.push({ x, y });
+            }
+        }
+    }
+    if (cells.length) {
+        declareBossTelegraph(state, boss, {
+            name: teleSkill?.name || 'Telegraphed Slam',
+            cells,
+            damage: teleSkill?.damage || boss.damage || '2d8+4',
+            damageType: teleSkill?.damageType || boss.damageType || 'bludgeoning',
+            save: teleSkill?.save || 'ref',
+        });
+    }
+}
+
 /**
  * Run one enemy/ally activation batch: ask the agent, interpret its actions,
  * and fill any unhandled units with the local tactics fallback.
@@ -2472,7 +2733,7 @@ export async function runAgentTurn(state, unitIds, settings, options = {}) {
     const mode = options.mode === 'traditional' ? 'traditional' : 'tactical';
     const ids = (Array.isArray(unitIds) ? unitIds : []).filter(id => {
         const unit = state.units.find(candidate => candidate.id === id);
-        return unit && !unit.defeated && !unit.fled;
+        return unit && !unit.defeated && !unit.fled && !unit.downed;
     });
     if (!ids.length) return { source: 'none', applied: [], rejected: [], ended: state.status !== 'active', error: '', attempts: 0 };
 
@@ -2580,6 +2841,13 @@ export async function runAgentTurn(state, unitIds, settings, options = {}) {
         source = source === 'local' ? 'local' : 'mixed';
         applied.push(...secondPass.applied);
         rejected.push(...secondPass.rejected);
+    }
+
+    if (state.status === 'active') {
+        for (const id of ids) {
+            const unit = state.units.find(candidate => candidate.id === id);
+            maybeDeclareBossTelegraph(state, unit);
+        }
     }
 
     return {

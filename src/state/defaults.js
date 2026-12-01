@@ -207,11 +207,12 @@ export function buildDefaultSettings() {
         // Empty combatStyle is a migration sentinel: old settings resolve to
         // tactical when tacticalCombatEnabled is true, otherwise narrative.
         combatStyle: "",
+        combatPacingPreset: "standard",
         tacticalCombatEnabled: false,
         tacticalCombatGridPreset: "15x15",
         tacticalCombatGridRows: 15,
         tacticalCombatGridCols: 15,
-        tacticalCombatTurnStyle: "phase",
+        tacticalCombatTurnStyle: "initiative",
         tacticalCombatTerrainTheme: "auto",
         tacticalCombatTerrainDensity: 35,
         tacticalCombatMovement: 6,
@@ -312,6 +313,16 @@ export function buildDefaultSettings() {
         lewdCombatOpenaiKey: "",
         lewdCombatOpenaiModel: "",
         lewdCombatByChat: {},
+
+        // ── Dynamic Class System (opt-in module) ──────────────────────────
+        // Off by default. Adult/seduction/transformation archetypes are gated
+        // strictly by `classSystemAllowLewdClasses`, completely independent of
+        // `lewdCombatEnabled`.
+        classSystemEnabled: false,
+        classSystemRequireCapstone: false,
+        classSystemAllowLewdClasses: false,
+        classSystemGmPrompt: "",
+        classSystemByChat: {},
 
         renderedViewActive: true,
 
@@ -717,7 +728,7 @@ You may be asked to use Markers: ((PLS)), ((B)), ((XB)), ((BDG)), ((HGT)). These
 
         fullViewSections: [],
 
-        blockOrder: ['COMBAT', 'CHARACTER', 'PARTY', 'INVENTORY', 'ABILITIES', 'SPELLS', 'XP', 'TIME', 'LEWD'],
+        blockOrder: ['COMBAT', 'CHARACTER', 'CLASS_SYSTEM', 'PARTY', 'INVENTORY', 'ABILITIES', 'SPELLS', 'XP', 'TIME', 'LEWD'],
 
         legacyDiceNaming: false,
 

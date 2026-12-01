@@ -1,7 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { normalizeGmContent, unwrapManagedSectionContent } from '../src/state/sysprompt-content.js';
-import { RT_PROMPTS } from '../constants.js';
+import {
+    BLOCK_ICONS,
+    BLOCK_ORDER,
+    buildCombatAndSkillScalingHint,
+    DEFAULT_STOCK_PROMPTS,
+    NO_PAGINATE,
+    RT_PROMPTS,
+} from '../constants.js';
 
 describe('system-prompt section content normalization', () => {
     const tag = 'homebrew_and_custom_classes';
@@ -167,5 +174,73 @@ If the party is traveling through a dangerous area, you can narrate enemy encoun
             expect(source.replaceAll('\r\n', '\n')).toContain('pop a d20 from [RNG_QUEUE v7.0] to resolve task success/failure');
             expect(source).not.toContain('call RollTheDice to resolve task success/failure');
         }
+    });
+
+    it('ships unified DC scale, 5-tier Hybrid NPC scaling, <combat_pacing>, and Willpower vs Will Save rules across all four prompt sources', () => {
+        const sources = [
+            RT_PROMPTS['sysprompt.txt'],
+            RT_PROMPTS['sysprompt_legacy.txt'],
+            readFileSync(new URL('../sysprompt.txt', import.meta.url), 'utf8'),
+            readFileSync(new URL('../sysprompt_legacy.txt', import.meta.url), 'utf8'),
+        ];
+
+        for (const raw of sources) {
+            const source = raw.replaceAll('\r\n', '\n');
+            expect(source).toContain('DC SCALE: Trivial 7 | Easy 10 | Moderate 14 | Hard 18 | Severe 22 | Near-impossible 26+');
+            expect(source).not.toContain('DC SCALE: Trivial 8 | Easy 14');
+
+            // Unified 5-tier Hybrid table
+            expect(source).toContain('Minion — untrained | HP 8–15 | AC 10–12 | Attack +0–2 | Spell DC 11–12');
+            expect(source).toContain('Soldier — trained | HP 18–32 | AC 13–15 | Attack +3–5 | Spell DC 12–14');
+            expect(source).toContain('Elite — veteran | HP 36–65 (solo 55–85) | AC 15–17 | Attack +6–9 (2 attacks at +8+) | Spell DC 15–17');
+            expect(source).toContain('Boss — powerful individual | HP 75–135 (solo 110–190) | AC 16–19 | Attack +9–12 (2 attacks standard) | Spell DC 17–20');
+            expect(source).toContain('Legendary — world-threat | HP 160–350+ (solo 220–500+) | AC 19–22 | Attack +13–17 (2–3 APR) | Spell DC 21–24');
+            expect(source).not.toContain('Boss ≈ Severe');
+
+            // <combat_pacing> inside <combat>
+            const combatBlock = source.match(/<combat>[\s\S]*?<\/combat>/)?.[0] || '';
+            expect(combatBlock).toContain('<combat_pacing>');
+            expect(combatBlock).toContain('</combat_pacing>');
+            expect(combatBlock).toContain('single combat round');
+            expect(combatBlock).toContain('Strict roster discipline');
+            expect(combatBlock).toContain('Morale and decisive endings');
+            expect(combatBlock).toContain('Solo-boss pacing');
+
+            // Unified <saving_throws> across Narrated, Tactical, and Traditional + Legendary tier
+            expect(source).toContain('Willpower vs Will Save (all modes — Narrated, Tactical, and Traditional)');
+            expect(source).toContain('d20 + Will save vs Spell DC');
+            expect(source).toContain('Minion +0–2 flat | Soldier +2–4 (one elevated) | Elite +3–6 (two elevated, one weak) | Boss +5–8 (thematic high, one weak) | Legendary +8–12 (two high, one moderate)');
+            expect(source).not.toContain('Willpower pool replaces rolled Will saves');
+
+            // Lewd Combat presence hygiene
+            expect(source).toContain('physically present participant names');
+        }
+    });
+
+    it('keeps DEFAULT_STOCK_PROMPTS.combat, scaling hint, and CLASS_SYSTEM metadata synchronized', () => {
+        const combatPrompt = DEFAULT_STOCK_PROMPTS.combat;
+        expect(combatPrompt).toContain('physically present combatants only');
+        expect(combatPrompt).toContain('never pad headcount');
+        expect(combatPrompt).toContain('Tier:');
+        expect(combatPrompt).toContain('Resist:');
+        expect(combatPrompt).toContain('Immune:');
+        expect(combatPrompt).toContain('Vulnerable:');
+        expect(combatPrompt).toContain('Minion: HP 8–15 | AC 10–12 | Attack +0–2 (1 attack) | Spell DC 11–12 | Saves +0–2 flat');
+        expect(combatPrompt).toContain('Soldier: HP 18–32 | AC 13–15 | Attack +3–5 (1 attack) | Spell DC 12–14 | Saves +2–4 (one elevated)');
+        expect(combatPrompt).toContain('Elite: HP 36–65 (solo 55–85) | AC 15–17 | Attack +6–9 (2 attacks at +8+) | Spell DC 15–17 | Saves +3–6 (two elevated, one weak)');
+        expect(combatPrompt).toContain('Boss: HP 75–135 (solo 110–190) | AC 16–19 | Attack +9–12 (2 attacks standard) | Spell DC 17–20 | Saves +5–8 (thematic high, one weak)');
+        expect(combatPrompt).toContain('Legendary: HP 160–350+ (solo 220–500+) | AC 19–22 | Attack +13–17 (2–3 attacks) | Spell DC 21–24 | Saves +8–12 (two high, one moderate)');
+        expect(combatPrompt).toContain('standard Will-save spells roll d20 + Will save vs Spell DC');
+
+        const scalingHint = buildCombatAndSkillScalingHint();
+        expect(scalingHint).toContain('Trivial 7 | Easy 10 | Moderate 14 | Hard 18 | Severe 22 | Near-impossible 26+');
+        expect(scalingHint).toContain('Dual-wielding');
+        expect(scalingHint).toContain('max 3 attacks per round');
+
+        expect(BLOCK_ICONS.CLASS_SYSTEM).toBe('🎓');
+        expect(BLOCK_ORDER.indexOf('CLASS_SYSTEM')).toBe(BLOCK_ORDER.indexOf('CHARACTER') + 1);
+        expect(BLOCK_ORDER[BLOCK_ORDER.length - 1]).toBe('LEWD');
+        expect(NO_PAGINATE.has('CLASS_SYSTEM')).toBe(true);
+        expect(DEFAULT_STOCK_PROMPTS.class_system).toContain('[CLASS_SYSTEM]');
     });
 });

@@ -48,7 +48,7 @@ describe('Tactical Combat narrator function tool', () => {
         expect(tool.parameters.type).toBe('object');
         expect(tool.parameters.required).toEqual([]);
         expect(Object.keys(tool.parameters.properties).sort()).toEqual([
-            'description', 'enemyNames', 'location', 'openingAction', 'openingSkill', 'openingTarget', 'reason', 'surprise', 'title',
+            'description', 'enemyNames', 'engagementRange', 'location', 'openingAction', 'openingSkill', 'openingTarget', 'reason', 'rosterLocked', 'surprise', 'title',
         ]);
         expect(typeof tool.action).toBe('function');
         expect(tool.formatMessage()).toMatch(/board is open/i);

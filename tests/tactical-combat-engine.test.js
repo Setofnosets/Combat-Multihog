@@ -495,16 +495,18 @@ describe('tactical combat movement & actions', () => {
         expect(unit.items[0].uses).toBe(1);
     });
 
-    it('applies defend AC and status expiry', () => {
+    it('applies defend incoming attack Disadvantage, +2 Reflex save, and status expiry', () => {
         const state = makeState();
         const unit = getUnitById(state, 'pc-1');
         const before = getEffectiveAc(state, unit);
         expect(applyAction(state, { type: 'defend', unitId: 'pc-1' }, { actorSide: 'player' }).ok).toBe(true);
-        expect(getEffectiveAc(state, unit)).toBe(before + 4);
+        expect(getEffectiveAc(state, unit)).toBe(before);
+        expect(unit.defending).toBe(true);
+        expect(unit.statuses.some(s => s.id === 'defending' && s.incomingAttackDisadvantage === true && s.refSaveBonus === 2)).toBe(true);
         expect(unit.actionUsed).toBe(true);
         // Beginning a new round expires the 1-round status.
         beginRound(state, midRoll);
-        expect(getEffectiveAc(state, unit)).toBe(before);
+        expect(unit.statuses.some(s => s.id === 'defending')).toBe(false);
     });
 
     it('rejects disabled catalog actions and unowned units', () => {
