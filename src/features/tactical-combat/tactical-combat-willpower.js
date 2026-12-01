@@ -106,7 +106,7 @@ export function deriveMaxWillpower(maxHp, wisMod = 0, willSave = 0, maxPercent =
         + Math.max(0, Math.round(Number(wisMod) || 0))
         + Math.max(0, Math.round(Number(willSave) || 0));
     const cap = Math.max(1, hp - 1);
-    return clampInt(Math.min(raw, cap), 1, 60);
+    return clampInt(Math.min(raw, cap), 1, 200);
 }
 
 /**

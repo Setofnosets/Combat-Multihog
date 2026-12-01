@@ -16,6 +16,7 @@ import {
     normalizeSkillRegistryEntry,
     rememberSkillForm,
     slugifySkill,
+    upsertSkillClass,
 } from './skill-registry.js';
 import { describePassiveTrigger } from '../tactical-combat/tactical-combat-passives.js';
 
@@ -141,9 +142,74 @@ function skillContent(entry, forms = {}) {
     return lines.join('\n');
 }
 
+const CLASS_TIER_LABELS = [
+    ['novice', 'Novice'],
+    ['apprentice', 'Apprentice'],
+    ['adept', 'Adept'],
+    ['expert', 'Expert'],
+    ['mastered', 'Mastered'],
+];
+
+function formatClassProgression(progression) {
+    if (!progression || typeof progression !== 'object') return '';
+    const bits = [];
+    if (progression.combatTier) bits.push(`${progression.combatTier} combat`);
+    if (progression.hitDie) bits.push(`Hit Die ${progression.hitDie}`);
+    if (Array.isArray(progression.favoredSaves) && progression.favoredSaves.length) {
+        bits.push(`Saves ${progression.favoredSaves.map(save => String(save).toUpperCase()).join('/')}`);
+    }
+    if (progression.preferredRow) bits.push(`Row ${progression.preferredRow}`);
+    if (Array.isArray(progression.primaryStats) && progression.primaryStats.length) {
+        bits.push(`Primary ${progression.primaryStats.join('/')}`);
+    }
+    return bits.join(' · ');
+}
+
+function formatClassTierUnlock(tierData) {
+    if (!tierData || typeof tierData !== 'object') return '';
+    const parts = [];
+    if (tierData.skill?.name) {
+        const brief = tierData.skill.brief ? ` (${tierData.skill.brief})` : '';
+        parts.push(`${tierData.skill.name}${brief}`);
+    }
+    if (tierData.bonus?.target) {
+        const val = Number(tierData.bonus.value) || 1;
+        const target = tierData.bonus.type === 'save'
+            ? `${String(tierData.bonus.target).toUpperCase()} save`
+            : tierData.bonus.target;
+        parts.push(`+${val} ${target}`);
+    }
+    if (tierData.capstoneTrial) {
+        parts.push(`Trial: ${tierData.capstoneTrial}`);
+    }
+    return parts.join(' | ');
+}
+
 function classContent(cls) {
     const lines = ['[CORE]', 'Type: class'];
+    if (cls.kind && (cls.compiled || cls.kind !== 'base')) lines.push(`Kind: ${cls.kind}`);
+    if (cls.parents?.length) lines.push(`Parents: ${cls.parents.join(', ')}`);
+    if (cls.lewdCompatible === true) lines.push('Lewd-Compatible: yes');
     if (cls.brief) lines.push(`Brief: ${cls.brief}`);
+    const prog = formatClassProgression(cls.progression);
+    if (prog) lines.push(`Progression: ${prog}`);
+    if (cls.promotionSeeds?.length) {
+        const seeds = cls.promotionSeeds
+            .map(seed => `${seed.name}${seed.condition ? ` (${seed.condition})` : ''}`)
+            .join('; ');
+        lines.push(`Promotion Paths: ${seeds}`);
+    }
+    const unlockLines = [];
+    if (cls.unlocks && typeof cls.unlocks === 'object') {
+        for (const [tierKey, label] of CLASS_TIER_LABELS) {
+            const text = formatClassTierUnlock(cls.unlocks[tierKey]);
+            if (text) unlockLines.push(`- ${label}: ${text}`);
+        }
+    }
+    if (unlockLines.length) {
+        lines.push('Mastery Unlocks:');
+        lines.push(...unlockLines);
+    }
     if (cls.skillIds?.length) lines.push(`Skills: ${cls.skillIds.join(', ')}`);
     lines.push('[/CORE]');
     return lines.join('\n');
@@ -279,7 +345,8 @@ export async function mirrorSkillRegistryToLorebook(settings, options = {}) {
         };
         changed += 1;
     }
-    for (const cls of Object.values(registry.classes || {})) {
+    for (const rawCls of Object.values(registry.classes || {})) {
+        const cls = normalizeSkillClass(rawCls);
         if (!cls?.name) continue;
         const comment = `Class: ${cls.name}`;
         const found = findEntryByComment(book, comment);
@@ -419,9 +486,13 @@ export async function hydrateSkillRegistryFromLorebook(settings, options = {}) {
         const normalized = normalizeSkillClass(payload);
         if (!normalized) continue;
         const key = slugifySkill(normalized.id || normalized.name, 'class');
-        if (!registry.classes[key]) {
+        const existing = registry.classes[key];
+        if (!existing) {
             registry.classes[key] = normalized;
             changed += 1;
+        } else if (!existing.compiled && normalized.compiled) {
+            const merged = upsertSkillClass(registry, normalized, { force: false });
+            if (merged.changed) changed += 1;
         }
     }
     if (changed) {

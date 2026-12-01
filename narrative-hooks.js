@@ -45,6 +45,36 @@ import { stripEndedCombatFromMemo } from './src/state/combat-persistence.js';
 import { isTacticalCombatMode, isTraditionalCombatMode } from './src/features/combat/combat-mode.js';
 import { isCyoaEnabled, isEffectiveSectionEnabled, isLorebookAgentRuntimeActive, isLocationMappingEnabled } from './src/state/section-enabled.js';
 import { buildNarrativeModeTags, hasInjectableNarrativePacing } from './src/state/narrative-pacing.js';
+import { buildClassSystemGmSection } from './src/features/class-system/class-system-prompts.js';
+import {
+    createEmptyClassSystemState,
+    getClassSystemState,
+    rollbackClassSystemToMessage,
+    saveClassSystemSnapshot,
+    setClassSystemState,
+} from './src/features/class-system/class-system-store.js';
+import {
+    applyClassSystemAnnotations,
+    computeActiveClassLoadout,
+    evaluateAmbitionStatus,
+    syncClassLoadoutToRegistry,
+} from './src/features/class-system/class-system-engine.js';
+import {
+    buildClassSystemMemoBlock,
+    replaceClassSystemBlock,
+    syncClassSkillsIntoMemo,
+} from './src/features/class-system/class-system-memo.js';
+import {
+    compileAmbitionChecklistWithAgent,
+    compileClassCardWithAgent,
+    compilePartyCompanionClasses,
+} from './src/features/class-system/class-system-compiler.js';
+import {
+    ensureSkillRegistry,
+    findSkillClass,
+    upsertSkillClass,
+} from './src/features/skill-registry/skill-registry.js';
+import { mirrorSkillRegistryToLorebook } from './src/features/skill-registry/skill-lorebook.js';
 import {
     buildDungeonRealityInjection,
     buildMappedSitesInjection,
@@ -808,7 +838,16 @@ export function registerTacticalCombatTool() {
                     enemyNames: {
                         type: 'array',
                         items: { type: 'string' },
-                        description: 'Optional exact enemy types named or clearly established in the current scene, e.g. ["Goblin", "Goblin Archer"]. Use these instead of inventing a generic terrain roster.',
+                        description: 'Exact present enemy instances established in the current scene (e.g. ["Iron Golem"] for a solo 3v1 boss, ["Goblin", "Goblin"] for two Goblins, or ["Captain Vane", "City Guard"]). List ONLY enemies already present; never pad or invent extra foes.',
+                    },
+                    rosterLocked: {
+                        type: 'boolean',
+                        description: 'Set true whenever the exact enemy roster and headcount are already established in the scene or [COMBAT] so the encounter architect must not add extra enemies.',
+                    },
+                    engagementRange: {
+                        type: 'string',
+                        enum: ['close', 'medium', 'far'],
+                        description: 'Optional starting separation matching the fiction: "close" (ambush/indoors/melee standoff), "medium" (standard room/street), or "far" (open field/snipers).',
                     },
                 },
                 required: [],
@@ -933,7 +972,11 @@ export function registerTraditionalCombatTool() {
                     enemyNames: {
                         type: 'array',
                         items: { type: 'string' },
-                        description: 'Optional exact enemy types named or clearly established in the current scene, e.g. ["Goblin", "Goblin Archer"].',
+                        description: 'Exact present enemy instances established in the current scene (e.g. ["Iron Golem"] for a solo 3v1 boss, ["Goblin", "Goblin"] for two Goblins). List ONLY enemies already present; never pad or invent extra foes.',
+                    },
+                    rosterLocked: {
+                        type: 'boolean',
+                        description: 'Set true whenever the exact enemy roster and headcount are already established in the scene or [COMBAT] so the encounter architect must not add extra enemies.',
                     },
                 },
                 required: [],
@@ -1889,7 +1932,8 @@ export function installInterceptor() {
 
         const routerActive = isLorebookAgentRuntimeActive(settings);
         const cyoaActive = isCyoaEnabled(settings);
-        const pacingInject = !!settings.enabled && hasInjectableNarrativePacing(settings.narrativePacing);
+        const inCombatNow = isCombatEngaged(settings.currentMemo);
+        const pacingInject = !!settings.enabled && hasInjectableNarrativePacing(settings.narrativePacing, { inCombat: inCombatNow });
         if (!settings.enabled && !routerActive && !cyoaActive && !pacingInject && !dungeonEnabled) {
             if (settings.debugMode) console.groupEnd();
             return;
@@ -2039,7 +2083,7 @@ export function installInterceptor() {
 
             // Every-turn bundle just above RNG: narrative length/pacing → CYOA → (RNG below).
             const bundleParts = [];
-            const modeTags = buildNarrativeModeTags(settings.narrativePacing);
+            const modeTags = buildNarrativeModeTags(settings.narrativePacing, { inCombat: inCombatNow });
             if (modeTags) bundleParts.push(modeTags);
             if (cyoaActive) {
                 let cyoaBlock = buildCyoaModeBlock(settings.cyoaConfig || {});
@@ -2092,6 +2136,19 @@ export function installInterceptor() {
                 if (settings.currentMemo) {
                     const memoText = stripMemoHtml(memoForGmContext(settings.currentMemo)).trim();
                     injections += `${STATE_MEMO_INJECT_PREAMBLE}\n\n## TRACKER STATE 0 (Current)\n${memoText}\n\n`;
+                }
+
+                // Dynamic Class System (strictly opt-in via settings.classSystemEnabled).
+                if (settings.classSystemEnabled === true) {
+                    const csChatId = getActiveChatId();
+                    const classState = ensureChatClassSystemState(settings, csChatId);
+                    const classSection = buildClassSystemGmSection(settings, classState, settings.skillRegistry);
+                    if (classSection) {
+                        injections += `${classSection}\n\n`;
+                    }
+                    if (isClassesOocCommand(content)) {
+                        injections += `[CLASS_SYSTEM_OOC_COMMAND]\nThe user invoked the OOC CLASSES command. Reply with a clear, concise user-visible OOC overview of their [CLASS_SYSTEM] state (Active Class, Mastery tier & score, Ambition progress & remaining checklist steps, Permanent Mastered Capstones, and Living Roster of Promotion Paths, Hybrids, and Discoverables). Do NOT treat CLASSES as in-world spoken dialogue or advance in-world time.\n[/CLASS_SYSTEM_OOC_COMMAND]\n\n`;
+                    }
                 }
 
                 // Quest deadline check — fires before state model pass, deterministically
@@ -2728,6 +2785,332 @@ function clearRouterSwipeMarkers(msg) {
 }
 
 /**
+ * Detect explicit OOC `CLASSES` / `/classes` invocation from user input.
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function isClassesOocCommand(text) {
+    return /^\s*(?:\/?classes)\b/i.test(String(text || ''));
+}
+
+/**
+ * Extract the PC's Class name and Level from the `[CHARACTER]` block of a memo.
+ * @param {string} memo
+ * @returns {{ className: string, level: number, pcName: string }}
+ */
+export function extractPcClassAndLevelFromMemo(memo) {
+    const src = String(memo || '');
+    const charMatch = src.match(/\[CHARACTER\]([\s\S]*?)\[\/CHARACTER\]/i);
+    const body = charMatch ? charMatch[1] : src;
+    const classMatch = body.match(/^\s*Class\s*:\s*([^\n|]+)/im);
+    const levelMatch = body.match(/\b(?:Level|Lvl|Lv\.?)\s*[:.]?\s*(\d+)/i);
+    const nameMatch = body.match(/^\s*Name\s*:\s*([^\n|]+)/im);
+    let className = classMatch ? classMatch[1].replace(/\(\([^)]*\)\)/g, '').trim() : '';
+    // Strip trailing "(Level N)" or "Lv. 3" decorations from the Class field
+    className = className.replace(/\s*\((?:level|lvl|lv\.?)\s*\d+[^)]*\)\s*$/i, '').replace(/\s+(?:level|lvl|lv\.?)\s*\d+\s*$/i, '').trim();
+    const level = levelMatch ? Math.max(1, parseInt(levelMatch[1], 10) || 1) : 1;
+    const pcName = nameMatch ? nameMatch[1].replace(/\(\([^)]*\)\)/g, '').trim() : 'Player';
+    return { className, level, pcName };
+}
+
+/**
+ * Retrieve the active chat's Dynamic Class System state, lazily seeding from
+ * `[CHARACTER]`'s Class line if no state exists yet.
+ * @param {object} settings
+ * @param {string} chatId
+ * @returns {object|null}
+ */
+export function ensureChatClassSystemState(settings, chatId) {
+    if (!settings || settings.classSystemEnabled !== true || !chatId) return null;
+    let state = getClassSystemState(settings, chatId);
+    if (!state) {
+        const { className } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+        if (!className) return null;
+        state = createEmptyClassSystemState(chatId, className);
+        setClassSystemState(settings, chatId, state);
+    }
+    return state;
+}
+
+/**
+ * Synchronize the Dynamic Class System state into `[CLASS_SYSTEM]` and
+ * `[ABILITIES]` of `settings.currentMemo`, update `skillRegistry`, and persist.
+ * @param {object} settings
+ * @param {string} chatId
+ * @param {object} state
+ * @param {{ save?: boolean, updateUi?: boolean }} [options]
+ */
+export function syncClassSystemIntoMemoAndPersist(settings, chatId, state, options = {}) {
+    if (!settings || !chatId || !state) return;
+    const registry = ensureSkillRegistry(settings);
+    const { pcName } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+    setClassSystemState(settings, chatId, state);
+    syncClassLoadoutToRegistry(settings, state, pcName || 'Player');
+    const loadout = computeActiveClassLoadout(state, registry);
+    const block = buildClassSystemMemoBlock(state, registry);
+    if (block) {
+        let nextMemo = replaceClassSystemBlock(settings.currentMemo || '', block);
+        nextMemo = syncClassSkillsIntoMemo(nextMemo, loadout);
+        settings.currentMemo = nextMemo;
+    }
+    if (options.updateUi !== false) {
+        globalThis._rpgUpdateUIMemo?.(settings.currentMemo);
+    }
+    if (options.save !== false) {
+        void saveSettings();
+        if (settings.chatLinkEnabled) saveChatState(chatId);
+    }
+}
+
+function extractPartyCompanionsFromMemo(memo) {
+    const src = String(memo || '');
+    const partyMatch = src.match(/\[PARTY\]([\s\S]*?)\[\/PARTY\]/i);
+    if (!partyMatch) return [];
+    const companions = [];
+    const seen = new Set();
+    for (const rawLine of String(partyMatch[1] || '').split(/\r?\n/)) {
+        const line = rawLine.replace(/<[^>]+>/g, '').replace(/\(\([^)]*\)\)/g, '').trim();
+        if (!line) continue;
+        // Match lines like "Lyra (Cleric, Lv 3): 24/24 HP" or "- Lyra (Battle Cleric): ..."
+        const m = line.match(/^(?:[-*+•]\s*)?([A-Za-z][^(\n:]{1,50}?)\s*\(\s*([^)\n]{2,80}?)\s*\)\s*:/);
+        if (!m) continue;
+        const name = m[1].trim();
+        const rawClass = m[2]
+            .replace(/^(?:level|lvl|lv\.?)\s*\d+\s+/i, '')
+            .replace(/\s*(?:,|·|-)?\s*(?:level|lvl|lv\.?)\s*\d+$/i, '')
+            .split(',')[0]
+            .trim();
+        if (!name || !rawClass || /^(unknown|none|n\/a|hp|ac)$/i.test(rawClass)) continue;
+        const key = `${name.toLowerCase()}:${rawClass.toLowerCase()}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        companions.push({ name, classLabel: rawClass });
+    }
+    return companions;
+}
+
+/**
+ * Trigger non-blocking compile-once Class Card & Ambition Checklist synthesis
+ * whenever an active class, pinned ambition, or `[PARTY]` companion class lacks
+ * compiled data.
+ * @param {object} settings
+ * @param {string} chatId
+ * @param {object} state
+ * @param {string} recentNarrative
+ */
+function scheduleMissingClassCompilations(settings, chatId, state, recentNarrative = '') {
+    if (!settings || settings.classSystemEnabled !== true || !chatId || !state) return;
+    const registry = ensureSkillRegistry(settings);
+    const activeExisting = state.activeClassName
+        ? findSkillClass(registry, state.activeClassId || state.activeClassName)
+        : null;
+    const needsClassCard = !!state.activeClassName && activeExisting?.compiled !== true;
+    const needsAmbitionSteps = state.ambition?.targetName
+        && (!Array.isArray(state.ambition.steps) || state.ambition.steps.length === 0);
+    const partyCompanions = extractPartyCompanionsFromMemo(settings.currentMemo);
+    const uncompiledCompanions = partyCompanions.filter(unit => findSkillClass(registry, unit.classLabel)?.compiled !== true);
+    if (!needsClassCard && !needsAmbitionSteps && !uncompiledCompanions.length) return;
+
+    void (async () => {
+        try {
+            const liveSettings = getSettings();
+            if (liveSettings.classSystemEnabled !== true) return;
+            if (getActiveChatId() !== chatId) return;
+            const liveState = getClassSystemState(liveSettings, chatId);
+            if (!liveState) return;
+            const liveRegistry = ensureSkillRegistry(liveSettings);
+            const { level, pcName } = extractPcClassAndLevelFromMemo(liveSettings.currentMemo);
+            let changed = false;
+            let registryChanged = false;
+
+            if (needsClassCard && liveState.activeClassName && findSkillClass(liveRegistry, liveState.activeClassId || liveState.activeClassName)?.compiled !== true) {
+                const res = await compileClassCardWithAgent(
+                    liveState.activeClassName,
+                    {
+                        recentNarrative: String(recentNarrative || '').slice(-1500),
+                        owners: pcName ? [{ type: 'character', name: pcName }] : [],
+                    },
+                    liveSettings,
+                    { force: false },
+                );
+                const card = res?.ok ? res.classCard : null;
+                if (card) {
+                    upsertSkillClass(liveSettings, card, { force: false });
+                    if (Array.isArray(card.promotionSeeds) && card.promotionSeeds.length) {
+                        if (!liveState.roster) liveState.roster = { promotions: [], hybrids: [], discoverables: [] };
+                        for (const seed of card.promotionSeeds) {
+                            if (!seed?.name) continue;
+                            const exists = liveState.roster.promotions.some(p => p.name.toLowerCase() === seed.name.toLowerCase());
+                            if (!exists) {
+                                liveState.roster.promotions.push({
+                                    id: seed.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+                                    classId: seed.name.toLowerCase().replace(/[^a-z0-9]+/g, '-'),
+                                    name: seed.name,
+                                    condition: seed.condition || `Master ${card.name}`,
+                                    parents: [card.name],
+                                    status: 'available',
+                                    fromClassId: liveState.activeClassId,
+                                    addedAt: Date.now(),
+                                });
+                            }
+                        }
+                    }
+                    changed = true;
+                    registryChanged = true;
+                }
+            }
+
+            if (needsAmbitionSteps && liveState.ambition?.targetName && (!liveState.ambition.steps || !liveState.ambition.steps.length)) {
+                const ambRes = await compileAmbitionChecklistWithAgent(
+                    {
+                        name: liveState.ambition.targetName,
+                        kind: liveState.ambition.kind || 'promotion',
+                    },
+                    {
+                        currentClass: liveState.activeClassName,
+                        history: liveState.history,
+                        level,
+                        kind: liveState.ambition.kind || 'promotion',
+                        recentNarrative: String(recentNarrative || '').slice(-1200),
+                    },
+                    liveSettings,
+                );
+                if (ambRes?.ok && Array.isArray(ambRes.steps) && ambRes.steps.length) {
+                    liveState.ambition.steps = ambRes.steps;
+                    evaluateAmbitionStatus(liveState, { level, registry: ensureSkillRegistry(liveSettings) });
+                    changed = true;
+                }
+            }
+
+            if (uncompiledCompanions.length && getActiveChatId() === chatId) {
+                const compRes = await compilePartyCompanionClasses(
+                    uncompiledCompanions,
+                    { recentNarrative: String(recentNarrative || '').slice(-1200) },
+                    liveSettings,
+                );
+                if (compRes?.compiled?.length) {
+                    registryChanged = true;
+                }
+            }
+
+            if ((changed || registryChanged) && getActiveChatId() === chatId) {
+                if (changed) {
+                    syncClassSystemIntoMemoAndPersist(liveSettings, chatId, liveState);
+                } else {
+                    void saveSettings();
+                }
+                if (liveSettings.skillRegistryLorebookMirror) {
+                    void mirrorSkillRegistryToLorebook(liveSettings, { chatId }).catch(() => {});
+                }
+            }
+        } catch (err) {
+            if (settings.debugMode) {
+                console.warn('[RPG Tracker] Background class compilation skipped:', err);
+            }
+        }
+    })();
+}
+
+/**
+ * Scan the latest assistant message for Dynamic Class System inline annotations,
+ * persist a pre-apply snapshot for swipe rollback, apply transitions/ticks,
+ * and refresh `[CLASS_SYSTEM]` in the State Memo.
+ * @param {object[]} chat
+ * @param {object} settings
+ * @param {string} chatId
+ */
+export function processClassSystemForAssistantMessage(chat, settings, chatId) {
+    if (!settings || settings.classSystemEnabled !== true || !chatId || !Array.isArray(chat)) {
+        return { applied: 0, changed: false };
+    }
+    let lastAiIdx = -1;
+    for (let i = chat.length - 1; i >= 0; i -= 1) {
+        if (chat[i] && !chat[i].is_user && !chat[i].is_system) {
+            lastAiIdx = i;
+            break;
+        }
+    }
+    if (lastAiIdx < 0) return { applied: 0, changed: false };
+
+    const msg = chat[lastAiIdx];
+    const swipeId = msg.swipe_id ?? 0;
+    const text = String(msg.mes || '');
+    const messageKey = `${lastAiIdx}:${swipeId}`;
+    const state = ensureChatClassSystemState(settings, chatId);
+    if (!state) return { applied: 0, changed: false };
+
+    const registry = ensureSkillRegistry(settings);
+    const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+
+    // Save pre-message snapshot once at lastAiIdx - 1 so swiping this message
+    // restores the exact state from before this turn's annotations.
+    const hasPreSnap = Array.isArray(state.snapshots)
+        && state.snapshots.some(s => Number(s?.messageIndex) === lastAiIdx - 1);
+    if (!hasPreSnap) {
+        saveClassSystemSnapshot(state, lastAiIdx - 1);
+    }
+
+    const result = applyClassSystemAnnotations(state, text, registry, {
+        messageKey,
+        requireCapstone: settings.classSystemRequireCapstone === true,
+        level,
+    });
+
+    if (result.applied > 0) {
+        saveClassSystemSnapshot(state, lastAiIdx);
+        syncClassSystemIntoMemoAndPersist(settings, chatId, state);
+        scheduleMissingClassCompilations(settings, chatId, state, text);
+        return { applied: result.applied, changed: true, result };
+    }
+
+    // Even with zero annotations, ensure an active state still mirrors [CLASS_SYSTEM]
+    // if the memo does not contain it yet, and compile missing cards lazily.
+    if (state.activeClassName && !/\[CLASS_SYSTEM\]/i.test(String(settings.currentMemo || ''))) {
+        syncClassSystemIntoMemoAndPersist(settings, chatId, state);
+    }
+    scheduleMissingClassCompilations(settings, chatId, state, text);
+    return { applied: 0, changed: false, result };
+}
+
+/**
+ * Roll back Dynamic Class System state on assistant message swipe/edit and
+ * re-apply any annotations present on the newly selected swipe.
+ * @param {object[]} chat
+ * @param {object} settings
+ * @param {string} chatId
+ */
+export function handleClassSystemSwipeRollback(chat, settings, chatId) {
+    if (!settings || settings.classSystemEnabled !== true || !chatId || !Array.isArray(chat)) return false;
+    let lastAiIdx = -1;
+    for (let i = chat.length - 1; i >= 0; i -= 1) {
+        if (chat[i] && !chat[i].is_user && !chat[i].is_system) {
+            lastAiIdx = i;
+            break;
+        }
+    }
+    if (lastAiIdx < 0) return false;
+    const state = getClassSystemState(settings, chatId);
+    if (!state) return false;
+
+    const rolled = rollbackClassSystemToMessage(state, lastAiIdx - 1);
+    if (rolled.ok) {
+        const msg = chat[lastAiIdx];
+        const swipeId = msg.swipe_id ?? 0;
+        const registry = ensureSkillRegistry(settings);
+        const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+        applyClassSystemAnnotations(state, String(msg.mes || ''), registry, {
+            messageKey: `${lastAiIdx}:${swipeId}`,
+            requireCapstone: settings.classSystemRequireCapstone === true,
+            level,
+        });
+        saveClassSystemSnapshot(state, lastAiIdx);
+        syncClassSystemIntoMemoAndPersist(settings, chatId, state);
+        return true;
+    }
+    return false;
+}
+
+/**
  * Handles memo, relationship, and Lorebook Agent rollback when a message is edited or swiped.
  */
 export async function handleRelationshipSwipeChange() {
@@ -2748,6 +3131,15 @@ export async function handleRelationshipSwipeChange() {
 
     // Pin before any await — swipe agent rollback and regex NPC resolve can outlive a chat switch.
     const passChatId = runtimeState.currentChatId;
+
+    // Dynamic Class System swipe/edit rollback (runs deterministically when opted in).
+    if (settings.classSystemEnabled === true && passChatId) {
+        try {
+            handleClassSystemSwipeRollback(chat, settings, passChatId);
+        } catch (csErr) {
+            console.warn('[RPG Tracker] Class System swipe rollback failed:', csErr);
+        }
+    }
 
     // Find the last AI message
     let lastAiMsg = null;
@@ -3870,6 +4262,13 @@ export async function onGenerationEnded() {
             } catch (scriptErr) {
                 if (!ownsChat()) return;
                 console.warn('[RPG Tracker] Game Scripts post-generate hook failed:', scriptErr);
+            }
+            if (settings.classSystemEnabled === true && ownsChat()) {
+                try {
+                    processClassSystemForAssistantMessage(chat, settings, getActiveChatId());
+                } catch (csErr) {
+                    console.warn('[RPG Tracker] Dynamic Class System post-generate hook failed:', csErr);
+                }
             }
         }
 

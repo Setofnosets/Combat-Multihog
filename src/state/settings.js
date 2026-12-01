@@ -71,6 +71,18 @@ function getSettingsInternal(extensionSettings) {
         extensionSettings[MODULE_NAME] = {};
     }
 
+    // Preserve legacy "phase" turn style for pre-existing installs that had saved
+    // settings before `tacticalCombatTurnStyle` defaulted to "initiative".
+    // Brand-new or empty installs receive the new "initiative" default.
+    const rawSaved = extensionSettings[MODULE_NAME];
+    const isPreExistingInstall = !!(rawSaved
+        && typeof rawSaved === 'object'
+        && Object.keys(rawSaved).length > 0
+        && (rawSaved.settingsVersion !== undefined || rawSaved.tacticalCombatEnabled !== undefined || rawSaved.currentMemo !== undefined));
+    if (isPreExistingInstall && rawSaved.tacticalCombatTurnStyle === undefined) {
+        rawSaved.tacticalCombatTurnStyle = 'phase';
+    }
+
     // Deep merge — fills in missing keys without overwriting existing ones
     for (const [key, value] of Object.entries(defaults)) {
         if (extensionSettings[MODULE_NAME][key] === undefined) {
@@ -1365,6 +1377,66 @@ function getSettingsInternal(extensionSettings) {
     }
     if (!Array.isArray(s.gameScriptOrder)) s.gameScriptOrder = [];
 
+    // ── Combat Balance, Pacing & Dynamic Class System (non-breaking) ─────────
+    const pacingRaw = String(s.combatPacingPreset || '').trim().toLowerCase();
+    s.combatPacingPreset = ['standard', 'gritty', 'forgiving'].includes(pacingRaw) ? pacingRaw : 'standard';
+
+    if (typeof s.classSystemEnabled !== 'boolean') s.classSystemEnabled = false;
+    if (typeof s.classSystemRequireCapstone !== 'boolean') s.classSystemRequireCapstone = false;
+    if (typeof s.classSystemAllowLewdClasses !== 'boolean') s.classSystemAllowLewdClasses = false;
+    if (typeof s.classSystemGmPrompt !== 'string') s.classSystemGmPrompt = '';
+    if (!s.classSystemByChat || typeof s.classSystemByChat !== 'object' || Array.isArray(s.classSystemByChat)) {
+        s.classSystemByChat = {};
+    }
+
+    // One-shot refresh of ONLY unmodified legacy shipped combat prompts and
+    // action catalogs. User-edited prompts are never overwritten; engine-level
+    // roster validation and new actions still operate regardless of prompt edits.
+    if (!s.combatBalancePacingMigratedV1) {
+        const tacEnc = String(s.tacticalCombatEncounterPrompt || '');
+        if (tacEnc.includes('Enemy count: 2-6') && tacEnc.includes('HP 8-60, AC 11-19')) {
+            s.tacticalCombatEncounterPrompt = defaults.tacticalCombatEncounterPrompt;
+        }
+        const tradEnc = String(s.traditionalCombatEncounterPrompt || '');
+        if (tradEnc.includes('Enemy count: 2-6') && tradEnc.includes('HP 8-60, AC 11-19')) {
+            s.traditionalCombatEncounterPrompt = defaults.traditionalCombatEncounterPrompt;
+        }
+        const tacAgent = String(s.tacticalCombatAgentPrompt || '');
+        if (tacAgent.includes('You are the Tactical Combat Agent for a tabletop RPG framework.')
+            && tacAgent.includes('Every action must include a "type". Valid types and fields:')
+            && !tacAgent.includes('"type":"dash"')) {
+            s.tacticalCombatAgentPrompt = defaults.tacticalCombatAgentPrompt;
+        }
+        const tradAgent = String(s.traditionalCombatAgentPrompt || '');
+        if (tradAgent.includes('You are the Traditional Combat Agent for a tabletop RPG framework.')
+            && tradAgent.includes('There is NO move action, no grid, no range, no cover, and no line of sight in this mode.')
+            && !tradAgent.includes('"type":"switch_row"')) {
+            s.traditionalCombatAgentPrompt = defaults.traditionalCombatAgentPrompt;
+        }
+        const tacCatalog = String(s.tacticalCombatActionCatalogJson || '');
+        if (tacCatalog.includes('Make one weapon or cantrip attack against a target in range.')
+            && !tacCatalog.includes('"dash"')) {
+            s.tacticalCombatActionCatalogJson = defaults.tacticalCombatActionCatalogJson;
+        }
+        const tradCatalog = String(s.traditionalCombatActionCatalogJson || '');
+        if (tradCatalog.includes('Make one weapon or cantrip attack against a living enemy.')
+            && !tradCatalog.includes('"switch_row"')) {
+            s.traditionalCombatActionCatalogJson = defaults.traditionalCombatActionCatalogJson;
+        }
+        s.combatBalancePacingMigratedV1 = true;
+    }
+
+    // One-shot insertion of CLASS_SYSTEM into blockOrder right after CHARACTER
+    // so enabling the Dynamic Class System renders its card in the natural slot.
+    if (!s.classSystemBlockOrderMigrated) {
+        if (Array.isArray(s.blockOrder) && !s.blockOrder.includes('CLASS_SYSTEM')) {
+            const charIdx = s.blockOrder.indexOf('CHARACTER');
+            if (charIdx >= 0) s.blockOrder.splice(charIdx + 1, 0, 'CLASS_SYSTEM');
+            else s.blockOrder.push('CLASS_SYSTEM');
+        }
+        s.classSystemBlockOrderMigrated = true;
+    }
+
     return extensionSettings[MODULE_NAME];
 }
 
@@ -1617,6 +1689,8 @@ export const CHAT_STATE_GLOBAL_UI_KEYS = [
     // Combat is global configuration + per-chat boards. None of it may be
     // projected from/into a chatStates partition.
     'combatStyle',
+    'combatPacingPreset',
+    'combatBalancePacingMigratedV1',
     'tacticalCombatEnabled',
     'tacticalCombatGridPreset',
     'tacticalCombatGridRows',
@@ -1705,6 +1779,14 @@ export const CHAT_STATE_GLOBAL_UI_KEYS = [
     'lewdCombatOpenaiKey',
     'lewdCombatOpenaiModel',
     'lewdCombatByChat',
+    // Dynamic Class System is an opt-in module whose toggles, prompt, and
+    // per-chat state store live globally (never chatStates projections).
+    'classSystemEnabled',
+    'classSystemRequireCapstone',
+    'classSystemAllowLewdClasses',
+    'classSystemGmPrompt',
+    'classSystemByChat',
+    'classSystemBlockOrderMigrated',
     // Tick targeting is operational campaign state: mapped roots differ by chat.
     // Keep these fields in chatStates so reload restores the active campaign's choices.
     'mapEvolutionSystemPrompt',

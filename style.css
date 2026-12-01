@@ -14568,3 +14568,368 @@ body.rt-tc-modal-open {
     color: #12151c;
 }
 
+/* ── Combat Balance, Pacing & Encounter Telemetry HUD ──────────────────────── */
+
+.rt-tc-shape-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    font-size: 0.76em;
+    font-weight: 600;
+    letter-spacing: 0.02em;
+    background: rgba(110, 168, 254, 0.14);
+    border: 1px solid rgba(110, 168, 254, 0.35);
+    color: #cfe2ff;
+    white-space: nowrap;
+}
+
+.rt-tc-shape-pill.is-boss,
+.rt-tc-shape-pill.is-legendary {
+    background: rgba(220, 53, 69, 0.18);
+    border-color: rgba(255, 107, 107, 0.45);
+    color: #ffd6d9;
+}
+
+.rt-tc-deploy-roster {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin: 8px 0;
+    padding: 8px 10px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.rt-tc-deploy-roster-title {
+    font-size: 0.78em;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    opacity: 0.85;
+}
+
+.rt-tc-deploy-enemy-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 4px 6px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.22);
+    font-size: 0.84em;
+}
+
+.rt-tc-deploy-enemy-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    min-width: 0;
+}
+
+.rt-tc-deploy-enemy-actions {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.rt-tc-source-badge,
+.rt-tc-apr-chip,
+.rt-tc-affinity-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 0.72em;
+    font-weight: 600;
+    line-height: 1.3;
+    background: rgba(255, 255, 255, 0.09);
+    border: 1px solid rgba(255, 255, 255, 0.16);
+}
+
+.rt-tc-affinity-chip.is-immune {
+    background: rgba(130, 140, 160, 0.24);
+    border-color: rgba(180, 190, 210, 0.45);
+    color: #dce3f0;
+}
+
+.rt-tc-affinity-chip.is-resist {
+    background: rgba(56, 178, 172, 0.18);
+    border-color: rgba(79, 209, 197, 0.4);
+    color: #b2f5ea;
+}
+
+.rt-tc-affinity-chip.is-vulnerable {
+    background: rgba(245, 101, 101, 0.2);
+    border-color: rgba(252, 129, 129, 0.45);
+    color: #fed7d7;
+}
+
+.rt-tc-boss-badge,
+.rt-tc-bloodied-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 0.72em;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.rt-tc-boss-badge {
+    background: rgba(236, 201, 75, 0.2);
+    border: 1px solid rgba(236, 201, 75, 0.45);
+    color: #fefcbf;
+}
+
+.rt-tc-bloodied-badge {
+    background: rgba(229, 62, 62, 0.28);
+    border: 1px solid rgba(252, 129, 129, 0.6);
+    color: #fff5f5;
+}
+
+.rt-tc-lr-pips {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 1px 6px;
+    border-radius: 4px;
+    font-size: 0.72em;
+    font-weight: 600;
+    background: rgba(159, 122, 234, 0.2);
+    border: 1px solid rgba(183, 148, 244, 0.45);
+    color: #e9d8fd;
+}
+
+.rt-tc-downed-pips {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 2px 7px;
+    border-radius: 5px;
+    font-size: 0.75em;
+    font-weight: 700;
+    background: rgba(220, 38, 38, 0.24);
+    border: 1px solid rgba(248, 113, 113, 0.55);
+    color: #fee2e2;
+}
+
+.rt-tc-downed-pips.is-stabilized {
+    background: rgba(52, 211, 153, 0.18);
+    border-color: rgba(52, 211, 153, 0.48);
+    color: #d1fae5;
+}
+
+@keyframes rt-telegraph-pulse {
+    0%, 100% { box-shadow: inset 0 0 0 2px rgba(255, 82, 82, 0.85), inset 0 0 10px rgba(255, 82, 82, 0.35); }
+    50% { box-shadow: inset 0 0 0 2px rgba(255, 190, 60, 0.95), inset 0 0 14px rgba(255, 82, 82, 0.6); }
+}
+
+.rt-tc-telegraph-cell {
+    background-image: repeating-linear-gradient(
+        -45deg,
+        rgba(239, 68, 68, 0.26),
+        rgba(239, 68, 68, 0.26) 5px,
+        rgba(245, 158, 11, 0.16) 5px,
+        rgba(245, 158, 11, 0.16) 10px
+    ) !important;
+    animation: rt-telegraph-pulse 1.4s ease-in-out infinite;
+}
+
+.rt-tc-telegraph-banner {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin: 6px 0;
+    padding: 6px 10px;
+    border-radius: 6px;
+    font-size: 0.82em;
+    font-weight: 600;
+    background: rgba(220, 38, 38, 0.18);
+    border: 1px solid rgba(248, 113, 113, 0.5);
+    color: #fecaca;
+}
+
+.rt-trad-row-group {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.025);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    margin-bottom: 6px;
+}
+
+.rt-trad-row-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 0.74em;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    opacity: 0.82;
+}
+
+.rt-trad-row-screened {
+    font-size: 0.9em;
+    padding: 1px 6px;
+    border-radius: 4px;
+    background: rgba(56, 189, 248, 0.16);
+    border: 1px solid rgba(56, 189, 248, 0.35);
+    color: #bae6fd;
+}
+
+/* ── Dynamic Class System Codex Button & Modal ─────────────────────────────── */
+
+.rt-class-codex-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 1px 7px;
+    margin-left: auto;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.22);
+    background: rgba(255, 255, 255, 0.08);
+    color: inherit;
+    font-size: 0.78em;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.rt-class-codex-btn:hover {
+    background: rgba(255, 255, 255, 0.18);
+    border-color: var(--rt-accent, #00ffaa);
+}
+
+.rt-class-codex-overlay {
+    position: fixed;
+    inset: 0;
+    z-index: 10050;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    padding: 16px;
+    background: rgba(6, 9, 16, 0.76);
+    backdrop-filter: blur(4px);
+}
+
+.rt-class-codex-modal {
+    width: min(860px, 95vw);
+    max-height: 88vh;
+    display: flex;
+    flex-direction: column;
+    border-radius: 12px;
+    overflow: hidden;
+    background: #141923;
+    color: #e8ecf5;
+    border: 1px solid rgba(255, 255, 255, 0.16);
+    box-shadow: 0 18px 48px rgba(0, 0, 0, 0.65);
+}
+
+.rt-class-codex-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 12px 16px;
+    background: rgba(255, 255, 255, 0.04);
+    border-bottom: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.rt-class-codex-body {
+    padding: 14px 16px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+}
+
+.rt-class-codex-section {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding: 12px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.1);
+}
+
+.rt-class-codex-card {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    border-radius: 8px;
+    background: rgba(0, 0, 0, 0.24);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.rt-class-codex-step {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 5px 8px;
+    border-radius: 6px;
+    background: rgba(255, 255, 255, 0.035);
+    cursor: pointer;
+}
+
+.rt-class-codex-step.is-done {
+    opacity: 0.78;
+    text-decoration: line-through;
+}
+
+.rt-class-codex-roster-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 7px 10px;
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.2);
+    border: 1px solid rgba(255, 255, 255, 0.08);
+}
+
+.rt-class-codex-badge {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.76em;
+    font-weight: 700;
+    background: rgba(0, 255, 170, 0.14);
+    border: 1px solid rgba(0, 255, 170, 0.36);
+    color: #9fffe0;
+}
+
+.rt-class-codex-badge.is-ready {
+    background: rgba(72, 187, 120, 0.22);
+    border-color: rgba(72, 187, 120, 0.55);
+    color: #c6f6d5;
+}
+
+.rt-class-codex-badge.is-blocked {
+    background: rgba(245, 101, 101, 0.22);
+    border-color: rgba(245, 101, 101, 0.55);
+    color: #fed7d7;
+}
+
+.rt-class-codex-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+

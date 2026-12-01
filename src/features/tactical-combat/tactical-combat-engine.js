@@ -13,6 +13,7 @@ import {
     TC_DEFAULT_MOVEMENT,
     TC_DEFAULT_TERRAIN_DENSITY,
     TC_AREA_MAX_RADIUS,
+    TC_ENEMY_TIERS,
     TC_MAX_DIMENSION,
     TC_MAX_LOG_ENTRIES,
     TC_MIN_DIMENSION,
@@ -28,7 +29,12 @@ import {
     clampInt,
     clampIntOr,
     describeArea,
+    getCombatPacingConfig,
+    inferEnemyTierFromStats,
     normalizeArea,
+    normalizeCombatPacingPreset,
+    normalizeEnemyTier,
+    resolveEngagementRange,
     terrainChar,
 } from './tactical-combat-constants.js';
 import { describeActionCatalog, isActionEnabled, getEnabledActions } from './tactical-combat-actions.js';
@@ -150,6 +156,616 @@ export function rollDie(sides, rng = Math.random) {
     return 1 + Math.floor(rng() * Math.max(2, Math.min(1000, Number(sides) || 20)));
 }
 
+/**
+ * Roll a d20 with Advantage (`2d20` take highest), Disadvantage (`2d20` take
+ * lowest), or normal (`1d20`).
+ * @param {() => number} rng
+ * @param {'advantage'|'disadvantage'|'normal'} [advState]
+ * @returns {{ roll: number, rolls: number[], state: 'advantage'|'disadvantage'|'normal' }}
+ */
+export function rollD20WithAdvantage(rng = Math.random, advState = 'normal') {
+    const mode = advState === 'advantage' || advState === 'disadvantage' ? advState : 'normal';
+    if (mode === 'normal') {
+        const roll = rollDie(20, rng);
+        return { roll, rolls: [roll], state: 'normal' };
+    }
+    const first = rollDie(20, rng);
+    const second = rollDie(20, rng);
+    return {
+        roll: mode === 'advantage' ? Math.max(first, second) : Math.min(first, second),
+        rolls: [first, second],
+        state: mode,
+    };
+}
+
+/**
+ * Total movement points remaining for a unit this turn, including Dash bonuses.
+ * @param {object} unit
+ * @returns {number}
+ */
+export function getUnitMovementBudget(unit) {
+    if (!unit) return 0;
+    const base = Number(unit.speed) || TC_DEFAULT_MOVEMENT;
+    const dash = Math.max(0, Number(unit.dashBonus) || 0);
+    return Math.max(0, base + dash - (Number(unit.movementUsed) || 0));
+}
+
+/**
+ * Resolve resistance (0.5x), vulnerability (2x), or immunity (0x) for a damage type.
+ * @param {object} unit
+ * @param {string} damageType
+ * @returns {{ multiplier: number, label: string }}
+ */
+export function getDamageAffinityMultiplier(unit, damageType = '') {
+    const type = String(damageType || '').trim().toLowerCase();
+    if (!type || !unit) return { multiplier: 1, label: '' };
+    const isPhysical = type === 'slashing' || type === 'piercing' || type === 'bludgeoning';
+    const matches = (list) => Array.isArray(list) && list.some(entry => {
+        const key = String(entry || '').trim().toLowerCase();
+        return key === type || (isPhysical && key === 'physical');
+    });
+    if (matches(unit.immunities)) return { multiplier: 0, label: 'immune' };
+    const resisted = matches(unit.resistances);
+    const vulnerable = matches(unit.vulnerabilities);
+    if (resisted && vulnerable) return { multiplier: 1, label: '' };
+    if (resisted) return { multiplier: 0.5, label: 'resistant' };
+    if (vulnerable) return { multiplier: 2, label: 'vulnerable' };
+    return { multiplier: 1, label: '' };
+}
+
+export function normalizeSaveKey(saveType) {
+    const raw = String(saveType || '').trim().toLowerCase();
+    if (raw === 'fort' || raw === 'fortitude' || raw === 'con' || raw === 'str') return 'fort';
+    if (raw === 'ref' || raw === 'reflex' || raw === 'dex') return 'ref';
+    if (raw === 'will' || raw === 'willpower' || raw === 'wis' || raw === 'int' || raw === 'cha') return 'will';
+    return '';
+}
+
+export function getUnitSaveBonus(state, unit, saveType) {
+    if (!unit) return 0;
+    const key = normalizeSaveKey(saveType);
+    if (!key) return 0;
+    const explicit = unit.saves && Number.isFinite(Number(unit.saves[key])) ? Number(unit.saves[key]) : null;
+    let base = explicit;
+    if (base == null) {
+        if (key === 'fort') base = Number(unit.stats?.conMod) || 0;
+        else if (key === 'ref') base = Number(unit.stats?.dexMod) || 0;
+        else base = Number.isFinite(Number(unit.willpowerSave)) ? Number(unit.willpowerSave) : (Number(unit.stats?.wisMod) || 0);
+    }
+    const statusBonus = (unit.statuses || []).reduce((sum, status) => {
+        if (!status) return sum;
+        const field = key === 'fort' ? 'fortSaveBonus' : key === 'ref' ? 'refSaveBonus' : 'willSaveBonus';
+        return sum + (Number(status[field]) || 0);
+    }, 0);
+    const terrainMorale = key === 'will' && state && !state.theater
+        ? (Number(getTerrain(state, unit.x, unit.y)?.moraleBonus) || 0)
+        : 0;
+    return base + statusBonus + terrainMorale;
+}
+
+export function getSourceSaveDC(unit, source) {
+    if (Number.isFinite(Number(source?.saveDC)) && Number(source.saveDC) > 0) {
+        return clampInt(source.saveDC, 5, 40);
+    }
+    if (Number.isFinite(Number(unit?.spellSaveDC)) && Number(unit.spellSaveDC) > 0) {
+        return clampInt(unit.spellSaveDC, 5, 40);
+    }
+    const tier = normalizeEnemyTier(unit?.tier);
+    if (tier && TC_ENEMY_TIERS[tier]) {
+        const [lo, hi] = TC_ENEMY_TIERS[tier].spellDc;
+        return Math.round((lo + hi) / 2);
+    }
+    const mental = Math.max(
+        Number(unit?.stats?.intMod) || 0,
+        Number(unit?.stats?.wisMod) || 0,
+        Number(unit?.stats?.chaMod) || 0,
+    );
+    return clampInt(10 + Math.ceil((Number(unit?.level) || 1) / 3) + Math.max(0, mental), 10, 30);
+}
+
+/**
+ * Canonical 1–3 attack sequence for a unit's basic Attack action.
+ * @param {object} unit
+ * @returns {{ bonus: number, damage: string, damageType: string, offhand: boolean }[]}
+ */
+export function getUnitAttackSchedule(unit) {
+    if (Array.isArray(unit?.attacks) && unit.attacks.length) {
+        return unit.attacks.slice(0, 3).map(entry => ({
+            bonus: Number.isFinite(Number(entry?.bonus)) ? clampInt(entry.bonus, -10, 30) : (Number(unit.attackBonus) || 0),
+            damage: String(entry?.damage || unit.damage || '1d6'),
+            damageType: String(entry?.damageType || unit.damageType || ''),
+            offhand: entry?.offhand === true,
+        }));
+    }
+    const baseBonus = Number(unit?.attackBonus) || 0;
+    const apr = clampIntOr(unit?.apr, 1, 1, 3);
+    const list = [{ bonus: baseBonus, damage: String(unit?.damage || '1d6'), damageType: String(unit?.damageType || ''), offhand: false }];
+    for (let i = 1; i < apr; i += 1) {
+        list.push({
+            bonus: clampInt(baseBonus - 5, -10, 30),
+            damage: String(unit?.damage || '1d6'),
+            damageType: String(unit?.damageType || ''),
+            offhand: i === 2,
+        });
+    }
+    return list;
+}
+
+/**
+ * In Traditional theater combat, a back-row target is screened from melee
+ * attacks while at least one standing, non-downed ally holds the front row.
+ * @param {object} state
+ * @param {object} target
+ * @returns {boolean}
+ */
+export function hasFrontlineScreen(state, targetOrSide) {
+    if (!state?.theater || !targetOrSide) return false;
+    if (typeof targetOrSide === 'string') {
+        const side = targetOrSide.toLowerCase();
+        return (state.units || []).some(other =>
+            other
+            && isFriendlySide(other.side, side)
+            && !other.defeated
+            && !other.fled
+            && !other.downed
+            && (other.row || 'front') === 'front',
+        );
+    }
+    const target = targetOrSide;
+    if ((target.row || 'front') !== 'back') return false;
+    return (state.units || []).some(other =>
+        other
+        && other.id !== target.id
+        && isFriendlySide(other.side, target.side)
+        && !other.defeated
+        && !other.fled
+        && !other.downed
+        && (other.row || 'front') === 'front',
+    );
+}
+
+/**
+ * Check whether a Boss/Legendary unit is currently outnumbered 2:1 or worse.
+ * @param {object} state
+ * @param {object} unit
+ * @returns {boolean}
+ */
+export function isBossOutnumbered(state, unit) {
+    if (!state || !unit || !unit.isBoss || unit.defeated || unit.fled) return false;
+    const friendlies = (state.units || []).filter(other =>
+        other && !other.defeated && !other.fled && !other.downed && isFriendlySide(other.side, unit.side),
+    ).length;
+    const hostiles = (state.units || []).filter(other =>
+        other && !other.defeated && !other.fled && !other.downed && isHostileSide(other.side, unit.side),
+    ).length;
+    return friendlies > 0 && hostiles >= Math.max(2, friendlies * 2);
+}
+
+const TIER_ORDER = ['minion', 'soldier', 'elite', 'boss', 'legendary'];
+
+export function getEncounterTier(state) {
+    const enemies = (state?.units || []).filter(unit => unit && unit.side === 'enemy' && !unit.summoned);
+    if (!enemies.length) return 'soldier';
+    let best = 0;
+    for (const enemy of enemies) {
+        const tier = normalizeEnemyTier(enemy.tier) || inferEnemyTierFromStats(enemy);
+        const rank = TIER_ORDER.indexOf(tier);
+        if (rank > best) best = rank;
+    }
+    return TIER_ORDER[best] || 'soldier';
+}
+
+export function getEncounterShapeMeta(state) {
+    const real = (state?.units || []).filter(unit => unit && !unit.summoned);
+    const players = real.filter(unit => (unit.originalSide || unit.side) === 'player' || unit.side === 'ally');
+    const enemies = real.filter(unit => unit.side === 'enemy');
+    const highestTier = getEncounterTier(state);
+    const tierLabel = TC_ENEMY_TIERS[highestTier]?.label || 'Soldier';
+    const isBossFight = enemies.some(unit => unit.isBoss || unit.tier === 'boss' || unit.tier === 'legendary');
+    const source = String(state?.encounterSource || 'local');
+    const sourceLabel = source === 'existing'
+        ? '[COMBAT]'
+        : source === 'lorebook'
+            ? 'Lorebook'
+            : source === 'agent'
+                ? 'Architect'
+                : 'Local';
+    const ratioLabel = `${players.length}v${enemies.length}`;
+    return {
+        playerCount: players.length,
+        enemyCount: enemies.length,
+        ratioLabel,
+        highestTier,
+        highestEnemyTier: highestTier,
+        tierLabel,
+        isBossFight,
+        source,
+        sourceLabel,
+        label: `${ratioLabel} · ${tierLabel} · ${sourceLabel}`,
+        pacingPreset: normalizeCombatPacingPreset(state?.rules?.pacingPreset),
+    };
+}
+
+function hasStatusLabel(unit, regex) {
+    return (unit?.statuses || []).some(status => regex.test(String(status?.label || status?.id || '')));
+}
+
+/**
+ * Determine Advantage / Disadvantage state for an attack roll. Advantage and
+ * Disadvantage cancel each other out cleanly.
+ * @param {object} state
+ * @param {object} attacker
+ * @param {object} target
+ * @param {{ range?: number, isRanged?: boolean }} [options]
+ * @returns {{ state: 'advantage'|'disadvantage'|'normal', reasons: string[] }}
+ */
+export function computeAttackAdvantageState(state, attacker, target, options = {}) {
+    let adv = 0;
+    let disadv = 0;
+    const reasons = [];
+    const range = Number(options.range ?? attacker?.attackRange ?? 1);
+    const isRanged = options.isRanged === true || range > 1;
+
+    if (attacker) {
+        if ((attacker.statuses || []).some(s => s.attackAdvantage === true) || hasStatusLabel(attacker, /\b(invisible|hidden|blessed\s+aim|inspired|advantage)\b/i)) {
+            adv += 1;
+            reasons.push('attacker advantage');
+        }
+        if (
+            (attacker.statuses || []).some(s => s.attackDisadvantage === true)
+            || hasStatusLabel(attacker, /\b(poisoned|blinded|restrained|exhausted|prone)\b/i)
+            || Boolean(getStatusBehavior(attacker, 'frightened'))
+        ) {
+            disadv += 1;
+            reasons.push('attacker impaired');
+        }
+        if (isRanged && state && !state.theater && state.grid) {
+            const threatened = (state.units || []).some(other =>
+                other && other.id !== attacker.id && !other.defeated && !other.fled && !other.downed
+                && isHostileSide(attacker.side, other.side)
+                && chebyshev(attacker, other) <= 1,
+            );
+            if (threatened) {
+                disadv += 1;
+                reasons.push('ranged in melee');
+            }
+        }
+    }
+
+    if (target) {
+        if (target.defending === true || (target.statuses || []).some(s => s.id === 'defending' || s.incomingAttackDisadvantage === true)) {
+            disadv += 1;
+            reasons.push('target defending');
+        }
+        if (hasStatusLabel(target, /\b(invisible|dodging|blur)\b/i)) {
+            disadv += 1;
+            reasons.push('target obscured');
+        }
+        if (hasStatusLabel(target, /\b(restrained|paralyzed|blinded|faerie\s+fire)\b/i) || getStatusBehavior(target, 'stunned')) {
+            adv += 1;
+            reasons.push('target vulnerable');
+        }
+        if (hasStatusLabel(target, /\bprone\b/i)) {
+            if (!isRanged) {
+                adv += 1;
+                reasons.push('target prone (melee)');
+            } else {
+                disadv += 1;
+                reasons.push('target prone (ranged)');
+            }
+        }
+        if (target.downed) {
+            adv += 1;
+            reasons.push('target downed');
+        }
+        if (!isRanged && state && !state.theater && state.grid && attacker) {
+            const allyAdjacent = (state.units || []).some(other =>
+                other && other.id !== attacker.id && other.id !== target.id
+                && !other.defeated && !other.fled && !other.downed
+                && isFriendlySide(attacker.side, other.side)
+                && chebyshev(other, target) <= 1
+                && (
+                    (Math.sign(attacker.x - target.x) === -Math.sign(other.x - target.x) && attacker.x !== target.x)
+                    || (Math.sign(attacker.y - target.y) === -Math.sign(other.y - target.y) && attacker.y !== target.y)
+                ),
+            );
+            if (allyAdjacent) {
+                adv += 1;
+                reasons.push('flanking');
+            }
+        }
+    }
+
+    if (adv > 0 && disadv > 0) return { state: 'normal', reasons };
+    if (adv > 0) return { state: 'advantage', reasons };
+    if (disadv > 0) return { state: 'disadvantage', reasons };
+    return { state: 'normal', reasons };
+}
+
+/**
+ * Resolve AoE targets in Traditional theater combat (where there is no grid).
+ * - radius <= 1: primary target + up to 2 other eligible targets in the same row (cleave/small burst).
+ * - radius === 2 (target origin): all eligible targets in the primary target's row.
+ * - radius >= 3 or self-origin aura: all eligible living units on the matching side.
+ * @param {object} state
+ * @param {object} caster
+ * @param {object} source
+ * @param {object|null} primaryTarget
+ * @returns {{ ok: boolean, error?: string, area?: object, targets?: object[], anchor?: {x:number,y:number}, cells?: object[] }}
+ */
+export function getTheaterAreaTargets(state, caster, source, primaryTarget = null) {
+    const area = normalizeArea(source?.area ?? source?.aoe);
+    if (!state || !caster || !area) return { ok: false, error: 'No area template is available.' };
+    const eligible = (state.units || []).filter(unit =>
+        unit && !unit.defeated && !unit.fled && (!unit.downed || source.kind === 'heal')
+        && isAreaTargetEligible(caster, unit, source, area),
+    );
+    if (!eligible.length) return { ok: false, error: `No legal targets for ${source.name || 'this ability'}.` };
+
+    let targets = [];
+    if (area.origin === 'self' || area.radius >= 3) {
+        targets = eligible;
+    } else {
+        const primary = primaryTarget && eligible.some(u => u.id === primaryTarget.id)
+            ? primaryTarget
+            : eligible[0];
+        const primaryRow = primary.row || 'front';
+        const sameRow = eligible.filter(u => (u.row || 'front') === primaryRow);
+        if (area.radius === 2) {
+            targets = sameRow.length ? sameRow : eligible;
+        } else {
+            const others = sameRow.filter(u => u.id !== primary.id).slice(0, 2);
+            targets = [primary, ...others];
+        }
+    }
+    return {
+        ok: true,
+        area,
+        anchor: { x: 0, y: 0 },
+        cells: [],
+        targets,
+        blocked: [],
+        friendly: [],
+    };
+}
+
+/**
+ * Spend a Boss's Legendary Resistance charge to shrug off a hard-CC save failure
+ * or lethal Willpower break.
+ * @param {object} state
+ * @param {object} target
+ * @param {string} reason
+ * @returns {boolean}
+ */
+export function tryUseLegendaryResistance(state, target, reason = 'effect') {
+    if (!target?.isBoss || !target.bossMeta) return false;
+    const left = Math.max(0, Number(target.bossMeta.legendaryResistances) || 0);
+    if (left <= 0) return false;
+    target.bossMeta.legendaryResistances = left - 1;
+    addLog(
+        state,
+        'boss',
+        `${target.name} expends Legendary Resistance to shrug off ${reason} (${target.bossMeta.legendaryResistances} left)!`,
+        target.id,
+    );
+    return true;
+}
+
+/**
+ * Trigger a Boss's one-time Bloodied / Phase 2 shift when dropping to <= 50% HP.
+ * @param {object} state
+ * @param {object} boss
+ * @param {() => number} [rng]
+ * @returns {boolean}
+ */
+export function triggerBossBloodiedPhase(state, boss, rng = Math.random) {
+    if (!boss?.isBoss || boss.defeated || boss.fled) return false;
+    boss.bossMeta = boss.bossMeta || {
+        legendaryResistances: TC_ENEMY_TIERS[boss.tier]?.legendaryResistances ?? 2,
+        maxLegendaryResistances: TC_ENEMY_TIERS[boss.tier]?.legendaryResistances ?? 2,
+        bloodiedTriggered: false,
+        extraActionUsedRound: 0,
+        activeTelegraph: null,
+    };
+    if (boss.bossMeta.bloodiedTriggered) return false;
+    boss.bossMeta.bloodiedTriggered = true;
+
+    const cleansed = [];
+    if (Array.isArray(boss.statuses) && boss.statuses.length) {
+        const idx = boss.statuses.findIndex(s => s && (s.polarity === 'negative' || s.kind === 'debuff' || Boolean(s.behavior)));
+        if (idx >= 0) {
+            const [removed] = boss.statuses.splice(idx, 1);
+            cleansed.push(removed.label || removed.id);
+        }
+    }
+
+    let recharged = '';
+    const spentSkill = (boss.skills || []).find(s => !s.passive && !s.unlimited && Number(s.maxUses) > 0 && Number(s.uses) < Number(s.maxUses));
+    if (spentSkill) {
+        spentSkill.uses = Math.min(Number(spentSkill.maxUses), (Number(spentSkill.uses) || 0) + 1);
+        recharged = spentSkill.name;
+    }
+
+    addStatus(state, boss, {
+        id: 'boss-bloodied-phase',
+        label: 'Bloodied Fury (Phase 2)',
+        rounds: 3,
+        attackBonus: 1,
+        damageBonus: 2,
+        polarity: 'positive',
+        description: 'Phase 2 surge: +1 attack, +2 damage.',
+    });
+    const extras = [
+        cleansed.length ? `shrugs off ${cleansed[0]}` : '',
+        recharged ? `recharges ${recharged}` : '',
+    ].filter(Boolean).join(' and ');
+    addLog(
+        state,
+        'boss',
+        `${boss.name} enters Phase 2 (Bloodied)!${extras ? ` ${boss.name} ${extras}.` : ''}`,
+        boss.id,
+    );
+    void rng;
+    return true;
+}
+
+/**
+ * Declare a visible Telegraphed Heavy/AoE Strike at the end of a Boss's turn.
+ * @param {object} state
+ * @param {object} boss
+ * @param {object} [options]
+ * @returns {object|null}
+ */
+export function declareBossTelegraph(state, boss, options = {}) {
+    if (!state || !boss || boss.defeated || boss.fled) return null;
+    boss.bossMeta = boss.bossMeta || {
+        legendaryResistances: 2,
+        maxLegendaryResistances: 2,
+        bloodiedTriggered: false,
+        extraActionUsedRound: 0,
+        activeTelegraph: null,
+    };
+    const telegraph = {
+        unitId: boss.id,
+        casterId: boss.id,
+        casterName: boss.name,
+        name: String(options.name || options.label || 'Crushing Slam').slice(0, 80),
+        label: String(options.label || options.name || 'Crushing Slam').slice(0, 80),
+        damage: String(options.damage || boss.damage || '2d8+4').slice(0, 40),
+        damageType: String(options.damageType || boss.damageType || 'Bludgeoning').slice(0, 20),
+        save: normalizeSaveKey(options.save || 'ref') || 'ref',
+        saveDC: getSourceSaveDC(boss, options),
+        cells: Array.isArray(options.cells) ? options.cells.map(c => ({ x: Number(c.x), y: Number(c.y) })) : [],
+        row: options.row === 'back' ? 'back' : (options.row === 'front' ? 'front' : ''),
+        targetIds: Array.isArray(options.targetIds) ? options.targetIds.map(String) : [],
+        declaredRound: Number(state.round) || 1,
+    };
+    boss.bossMeta.activeTelegraph = telegraph;
+    if (!Array.isArray(state.telegraphs)) state.telegraphs = [];
+    state.telegraphs = state.telegraphs.filter(t => t && t.unitId !== boss.id && t.casterId !== boss.id);
+    state.telegraphs.push(telegraph);
+    const zoneLabel = state.theater
+        ? (telegraph.row ? `the ${telegraph.row} row` : 'marked targets')
+        : `${telegraph.cells.length} marked tile${telegraph.cells.length === 1 ? '' : 's'}`;
+    addLog(
+        state,
+        'telegraph',
+        `${boss.name} telegraphs ${telegraph.name} targeting ${zoneLabel}! Move, Switch Row, or Defend before its next turn.`,
+        boss.id,
+    );
+    return telegraph;
+}
+
+/**
+ * Detonate any pending telegraphed strike declared by `boss` on its previous turn.
+ * @param {object} state
+ * @param {object} boss
+ * @param {() => number} [rng]
+ * @returns {boolean}
+ */
+export function resolveBossTelegraphsForUnit(state, boss, rng = Math.random) {
+    const telegraph = boss?.bossMeta?.activeTelegraph;
+    if (!telegraph || boss.defeated || boss.fled || isStunned(boss)) {
+        if (boss?.bossMeta) boss.bossMeta.activeTelegraph = null;
+        if (Array.isArray(state?.telegraphs) && boss) {
+            state.telegraphs = state.telegraphs.filter(t => t && t.unitId !== boss.id && t.casterId !== boss.id);
+        }
+        return false;
+    }
+    boss.bossMeta.activeTelegraph = null;
+    if (Array.isArray(state?.telegraphs)) {
+        state.telegraphs = state.telegraphs.filter(t => t && t.unitId !== boss.id && t.casterId !== boss.id);
+    }
+    const cellSet = new Set((telegraph.cells || []).map(c => cellKey(c.x, c.y)));
+    const targets = (state.units || []).filter(unit => {
+        if (!unit || unit.id === boss.id || unit.defeated || unit.fled || unit.downed) return false;
+        if (!isHostileSide(boss.side, unit.side)) return false;
+        if (state.theater) {
+            if (telegraph.row) return (unit.row || 'front') === telegraph.row;
+            return telegraph.targetIds.includes(unit.id);
+        }
+        return cellSet.has(cellKey(unit.x, unit.y));
+    });
+    if (!targets.length) {
+        addLog(state, 'telegraph', `${boss.name}'s ${telegraph.name} detonates harmlessly — everyone cleared the danger zone!`, boss.id);
+        return true;
+    }
+    addLog(state, 'telegraph', `${boss.name}'s telegraphed ${telegraph.name} strikes ${targets.length} target${targets.length === 1 ? '' : 's'}!`, boss.id);
+    for (const target of targets) {
+        const saveBonus = getUnitSaveBonus(state, target, telegraph.save);
+        const defending = (target.statuses || []).some(s => s.id === 'defending');
+        const rollInfo = rollD20WithAdvantage(rng, defending ? 'advantage' : 'normal');
+        const total = rollInfo.roll + saveBonus;
+        const saved = total >= telegraph.saveDC;
+        const rawDamage = rollDice(telegraph.damage, rng).total;
+        const finalDamage = saved ? Math.floor(rawDamage / 2) : rawDamage;
+        addLog(
+            state,
+            'save',
+            `${target.name} ${telegraph.save.toUpperCase()} save: d20(${rollInfo.roll}) + ${saveBonus} = ${total} vs DC ${telegraph.saveDC} — ${saved ? 'saved (half damage).' : 'failed!'}`,
+            target.id,
+        );
+        applyDamageToUnit(state, target, finalDamage, `${boss.name}'s ${telegraph.name}`, {
+            rng,
+            attackerId: boss.id,
+            damageType: telegraph.damageType,
+        });
+    }
+    checkEncounterEnd(state);
+    return true;
+}
+
+/**
+ * Morale / rout check for non-boss enemies when their leader falls or their side
+ * is heavily depleted while outnumbered.
+ * @param {object} state
+ * @param {() => number} [rng]
+ * @param {{ leaderFell?: boolean }} [options]
+ * @returns {number}
+ */
+export function checkEnemyMorale(state, rng = Math.random, options = {}) {
+    if (!state || state.status !== 'active' || state.rules?.moraleEnabled === false) return 0;
+    const pacing = getCombatPacingConfig(state.rules?.pacingPreset);
+    const allEnemies = (state.units || []).filter(u => u && u.side === 'enemy' && !u.summoned);
+    const livingEnemies = allEnemies.filter(u => !u.defeated && !u.fled && !u.downed);
+    if (!livingEnemies.length) return 0;
+    const standingParty = (state.units || []).filter(u => u && (u.side === 'player' || u.side === 'ally') && !u.defeated && !u.fled && !u.downed);
+    const totalMaxHp = allEnemies.reduce((sum, u) => sum + Math.max(1, Number(u.maxHp) || 1), 0);
+    const totalCurHp = livingEnemies.reduce((sum, u) => sum + Math.max(0, Number(u.hp) || 0), 0);
+    const hpRatio = totalMaxHp > 0 ? totalCurHp / totalMaxHp : 1;
+    const depletedAndOutnumbered = hpRatio <= pacing.moraleHpPct && standingParty.length > livingEnemies.length;
+    if (!options.leaderFell && !depletedAndOutnumbered) return 0;
+
+    let brokenCount = 0;
+    for (const enemy of livingEnemies) {
+        if (enemy.isBoss || enemy.tier === 'boss' || enemy.tier === 'legendary' || isWillpowerImmune(enemy)) continue;
+        if (Number(enemy.moraleCheckedRound) === Number(state.round)) continue;
+        enemy.moraleCheckedRound = Number(state.round) || 1;
+        const tier = normalizeEnemyTier(enemy.tier) || inferEnemyTierFromStats(enemy);
+        const baseDc = TC_ENEMY_TIERS[tier]?.moraleDc ?? 11;
+        if (!baseDc) continue;
+        const dc = Math.max(6, baseDc + pacing.moraleDcMod + (options.leaderFell ? 2 : 0));
+        const saveBonus = getUnitSaveBonus(state, enemy, 'will');
+        const roll = rollDie(20, rng);
+        if (roll + saveBonus < dc) {
+            brokenCount += 1;
+            if (state.rules?.allowFlee !== false && enemy.hp > Math.ceil(enemy.maxHp * 0.2)) {
+                enemy.fled = true;
+                enemy.doneForRound = true;
+                addLog(state, 'morale', `${enemy.name}'s morale breaks (${roll}+${saveBonus} vs DC ${dc}) and they flee the field!`, enemy.id);
+            } else {
+                enemy.defeated = true;
+                enemy.surrendered = true;
+                enemy.defeatCause = 'morale';
+                enemy.doneForRound = true;
+                addLog(state, 'morale', `${enemy.name}'s morale breaks (${roll}+${saveBonus} vs DC ${dc}) and they surrender!`, enemy.id);
+            }
+        }
+    }
+    if (brokenCount > 0) checkEncounterEnd(state);
+    return brokenCount;
+}
+
 // ── Grid helpers ─────────────────────────────────────────────────────────────
 
 export function cellKey(x, y) {
@@ -196,8 +812,8 @@ export function manhattan(a, b) {
  */
 export function computeReachableCells(state, unit, options = {}) {
     const result = new Map();
-    if (!unit || unit.defeated || unit.fled) return result;
-    const budget = Math.max(0, (Number(unit.speed) || TC_DEFAULT_MOVEMENT) - (Number(unit.movementUsed) || 0));
+    if (!unit || unit.defeated || unit.fled || unit.downed) return result;
+    const budget = getUnitMovementBudget(unit);
     if (budget <= 0) return result;
 
     /** @type {Map<string, number>} */
@@ -693,6 +1309,12 @@ function normalizeStatus(raw) {
         attackBonus: Number(raw.attackBonus) || 0,
         damageBonus: Number(raw.damageBonus) || 0,
         damageReduction: Math.max(0, Number(raw.damageReduction) || 0),
+        fortSaveBonus: Number(raw.fortSaveBonus) || 0,
+        refSaveBonus: Number(raw.refSaveBonus) || 0,
+        willSaveBonus: Number(raw.willSaveBonus) || 0,
+        attackAdvantage: raw.attackAdvantage === true,
+        attackDisadvantage: raw.attackDisadvantage === true,
+        incomingAttackDisadvantage: raw.incomingAttackDisadvantage === true,
         damage: String(raw.damage || '').trim(),
         damageResource: normalizeWillpowerResource(raw.damageResource || raw.resource, 'hp'),
         damageType: String(raw.damageType || '').slice(0, 20),
@@ -762,6 +1384,8 @@ function normalizeSkill(raw, index, side) {
     const safeHeal = passive || noncombat || utility
         ? ''
         : String(raw.heal || (kind === 'heal' ? '1d8+2' : '')).trim().slice(0, 40);
+    const descDamageType = String(raw.damageType || '').trim()
+        || (String(raw.description || '').match(/\b(slashing|piercing|bludgeoning|fire|cold|acid|lightning|necrotic|radiant|force|psychic|poison|thunder|arts)\b/i)?.[1] || '');
     return {
         id: String(raw.id || `skill-${slug(name, `skill-${index + 1}`)}`).slice(0, 60),
         name,
@@ -774,6 +1398,7 @@ function normalizeSkill(raw, index, side) {
         range,
         area,
         damage: safeDamage,
+        damageType: descDamageType.slice(0, 20),
         willpowerDamage: safeWillpowerDamage,
         willpowerOutcome: normalizeWillpowerOutcome(raw.willpowerOutcome ?? raw.willOutcome, 'defeat'),
         heal: safeHeal,
@@ -785,7 +1410,10 @@ function normalizeSkill(raw, index, side) {
         condition: normalizeCombatCondition(raw.condition),
         bonusAction: !!raw.bonusAction,
         rounds: clampInt(raw.rounds, 1, 10) || 2,
-        save: String(raw.save || '').toLowerCase().slice(0, 8),
+        save: String(raw.save || '').toLowerCase().slice(0, 12),
+        saveDC: raw.saveDC == null ? null : clampInt(raw.saveDC, 5, 40),
+        saveEffect: String(raw.saveEffect || (safeDamage ? 'half' : 'negate')).toLowerCase() === 'negate' ? 'negate' : 'half',
+        telegraphed: raw.telegraphed === true,
         spell: raw.spell === true,
         slotLevel: raw.slotLevel == null ? null : clampInt(raw.slotLevel, 0, 9),
         slotKey: String(raw.slotKey || ''),
@@ -862,6 +1490,14 @@ function normalizeItem(raw, index) {
     };
 }
 
+function normalizeAffinityList(raw) {
+    return [...new Set(
+        (Array.isArray(raw) ? raw : [])
+            .map(entry => String(entry || '').trim().toLowerCase())
+            .filter(Boolean),
+    )].slice(0, 16);
+}
+
 /**
  * Normalize a unit seed (from the memo parser, encounter agent, or tests).
  * @param {object} seed
@@ -907,19 +1543,51 @@ export function normalizeUnitSeed(seed, meta) {
             ? clampInt(explicit, -10, 20)
             : Math.floor((stats[key] - 10) / 2);
     }
-    const willSave = Number.isFinite(Number(seed?.willpowerSave ?? seed?.willSave ?? seed?.stats?.willSave))
-        ? clampInt(seed.willpowerSave ?? seed.willSave ?? seed.stats.willSave, -10, 30)
+    const fortSave = Number.isFinite(Number(seed?.saves?.fort ?? seed?.fortSave))
+        ? clampInt(seed?.saves?.fort ?? seed?.fortSave, -10, 30)
+        : stats.conMod;
+    const refSave = Number.isFinite(Number(seed?.saves?.ref ?? seed?.refSave))
+        ? clampInt(seed?.saves?.ref ?? seed?.refSave, -10, 30)
+        : stats.dexMod;
+    const willSave = Number.isFinite(Number(seed?.saves?.will ?? seed?.willpowerSave ?? seed?.willSave ?? seed?.stats?.willSave))
+        ? clampInt(seed?.saves?.will ?? seed?.willpowerSave ?? seed?.willSave ?? seed?.stats?.willSave, -10, 30)
         : 0;
     const hasExplicitMaxWillpower = seed?.maxWillpower != null || seed?.maxWill != null;
     const explicitMaxWillpower = Number(seed?.maxWillpower ?? seed?.maxWill);
     const maxWillpower = hasExplicitMaxWillpower && Number.isFinite(explicitMaxWillpower)
-        ? clampInt(explicitMaxWillpower, 0, 99)
+        ? clampInt(explicitMaxWillpower, 0, 250)
         : deriveMaxWillpower(maxHp, stats.wisMod, willSave, meta?.willpowerMaxPercent);
     const explicitWillpower = Number(seed?.willpower ?? seed?.will);
     const willpower = Number.isFinite(explicitWillpower)
         ? clampInt(explicitWillpower, 0, maxWillpower)
         : maxWillpower;
     const attackResource = normalizeWillpowerResource(seed?.attackResource, 'hp');
+    const damage = String(seed?.damage || '1d6').slice(0, 40);
+    const damageType = String(seed?.damageType || '').slice(0, 20);
+    const explicitTier = normalizeEnemyTier(seed?.tier);
+    const tier = explicitTier || (side === 'enemy' ? inferEnemyTierFromStats({ ...seed, maxHp, attackBonus }) : '');
+    const isBoss = seed?.isBoss === true || (side === 'enemy' && (tier === 'boss' || tier === 'legendary'));
+    const rawAttacks = Array.isArray(seed?.attacks) && seed.attacks.length
+        ? seed.attacks.slice(0, 3).map(entry => ({
+            bonus: Number.isFinite(Number(entry?.bonus)) ? clampInt(entry.bonus, -10, 30) : attackBonus,
+            damage: String(entry?.damage || damage).slice(0, 40),
+            damageType: String(entry?.damageType || damageType).slice(0, 20),
+            offhand: entry?.offhand === true,
+        }))
+        : (() => {
+            const explicitApr = clampIntOr(seed?.apr, 0, 0, 3);
+            const count = explicitApr || 1;
+            const list = [{ bonus: attackBonus, damage, damageType, offhand: false }];
+            for (let i = 1; i < count; i += 1) {
+                list.push({ bonus: clampInt(attackBonus - 5, -10, 30), damage, damageType, offhand: i === 2 });
+            }
+            return list;
+        })();
+    const rowRaw = String(seed?.row || '').trim().toLowerCase();
+    const row = rowRaw === 'back' || rowRaw === 'front' ? rowRaw : (attackRange > 1 ? 'back' : 'front');
+    const defaultLegRes = isBoss ? (TC_ENEMY_TIERS[tier]?.legendaryResistances ?? 2) : 0;
+    const maxLegRes = clampIntOr(seed?.bossMeta?.maxLegendaryResistances ?? seed?.legendaryResistances, defaultLegRes, 0, 5);
+    const curLegRes = clampIntOr(seed?.bossMeta?.legendaryResistances, maxLegRes, 0, maxLegRes);
 
     const unit = {
         id: String(seed?.id || `${prefix}-${index + 1}`).slice(0, 60),
@@ -928,6 +1596,9 @@ export function normalizeUnitSeed(seed, meta) {
         side,
         originalSide: side,
         sideChanged: false,
+        tier,
+        isBoss,
+        row,
         isPlayerCharacter: seed?.isPlayerCharacter === true,
         x: 0,
         y: 0,
@@ -935,12 +1606,19 @@ export function normalizeUnitSeed(seed, meta) {
         maxHp,
         willpower,
         maxWillpower,
+        saves: { fort: fortSave, ref: refSave, will: willSave },
         willpowerSave: willSave,
         willpowerImmune: maxWillpower === 0,
         willpowerBroken: false,
         willpowerOutcome: '',
         willpowerBreakSource: '',
         willpowerBreakAt: 0,
+        resistances: normalizeAffinityList(seed?.resistances),
+        vulnerabilities: normalizeAffinityList(seed?.vulnerabilities),
+        immunities: normalizeAffinityList(seed?.immunities),
+        downed: false,
+        stabilized: false,
+        deathSaves: { successes: 0, failures: 0 },
         defeatCause: '',
         incapacitated: false,
         surrendered: false,
@@ -948,8 +1626,11 @@ export function normalizeUnitSeed(seed, meta) {
         ac: clampIntOr(seed?.ac, 12, 1, 40),
         attackBonus,
         attackRange,
-        damage: String(seed?.damage || '1d6').slice(0, 40),
-        damageType: String(seed?.damageType || '').slice(0, 20),
+        weaponName: String(seed?.weaponName || '').slice(0, 60),
+        attacks: rawAttacks,
+        apr: rawAttacks.length,
+        damage,
+        damageType,
         attackResource,
         willpowerDamage: String(seed?.willpowerDamage ?? seed?.willDamage ?? '').trim().slice(0, 40),
         attackWillpowerOutcome: normalizeWillpowerOutcome(seed?.attackWillpowerOutcome ?? seed?.willOutcome, 'defeat'),
@@ -966,6 +1647,7 @@ export function normalizeUnitSeed(seed, meta) {
         initiativeBonus,
         initiative: 0,
         speed,
+        dashBonus: 0,
         movementUsed: 0,
         actionUsed: false,
         bonusUsed: false,
@@ -975,6 +1657,14 @@ export function normalizeUnitSeed(seed, meta) {
         surprised: false,
         defeated: false,
         fled: false,
+        moraleCheckedRound: 0,
+        bossMeta: isBoss ? {
+            legendaryResistances: curLegRes,
+            maxLegendaryResistances: maxLegRes,
+            bloodiedTriggered: seed?.bossMeta?.bloodiedTriggered === true,
+            extraActionUsedRound: Number(seed?.bossMeta?.extraActionUsedRound) || 0,
+            activeTelegraph: seed?.bossMeta?.activeTelegraph || null,
+        } : null,
         statuses: (Array.isArray(seed?.statuses) ? seed.statuses : [])
             .map(status => normalizeStatus({ ...status, carriedOver: status?.carriedOver !== false }))
             .filter(Boolean),
@@ -1043,7 +1733,8 @@ export function findFreeCell(state, anchorX, anchorY, occupied = new Set()) {
 }
 
 /**
- * Deploy players/allies on the left and enemies on the right.
+ * Deploy players/allies on the left band and enemies on the right band using
+ * context-aware engagement distance so melee units aren't stranded 13+ cells apart.
  * @param {object} state
  * @param {object[]} units
  * @param {() => number} rng
@@ -1058,8 +1749,6 @@ export function placeUnits(state, units, rng = Math.random) {
     const placeGroup = (group, xCandidates) => {
         const center = Math.floor(state.grid.rows / 2);
         group.forEach((unit, index) => {
-            const spread = Math.ceil(group.length / 2);
-            const offset = index % 2 === 0 ? Math.ceil(index / 2) : -Math.ceil(index / 2);
             const preferredY = center + (index % 2 === 0 ? Math.ceil(index / 2) : -Math.ceil(index / 2));
             let placed = null;
             for (const x of xCandidates) {
@@ -1067,7 +1756,6 @@ export function placeUnits(state, units, rng = Math.random) {
                 if (placed) break;
             }
             if (!placed) {
-                // Last-resort scan: any free walkable cell.
                 for (let y = 0; y < state.grid.rows && !placed; y += 1) {
                     for (let x = 0; x < state.grid.cols && !placed; x += 1) {
                         if (isWalkableTerrain(state, x, y) && !occupied.has(cellKey(x, y))) placed = { x, y };
@@ -1075,7 +1763,6 @@ export function placeUnits(state, units, rng = Math.random) {
                 }
             }
             if (!placed) {
-                // Extremely small/full grids: mark the unit as fled rather than overlap.
                 unit.x = 0;
                 unit.y = 0;
                 unit.fled = true;
@@ -1084,22 +1771,30 @@ export function placeUnits(state, units, rng = Math.random) {
             unit.x = placed.x;
             unit.y = placed.y;
             occupied.add(cellKey(placed.x, placed.y));
-            void spread;
-            void offset;
             void rng;
         });
     };
 
-    placeGroup(groups[0], [1, 0, 2]);
-    placeGroup(groups[1], [2, 1, 0]);
-    placeGroup(groups[2], [state.grid.cols - 2, state.grid.cols - 1, state.grid.cols - 3]);
+    const cols = Math.max(5, Number(state.grid?.cols) || 15);
+    const rangeCfg = resolveEngagementRange(state.terrainTheme, state.engagementRange, Boolean(state.surprise));
+    const idealSpan = Math.min(cols - 3, Math.round((rangeCfg.min + rangeCfg.max) / 2));
+    const mid = Math.floor((cols - 1) / 2);
+    const playerX = clampInt(mid - Math.ceil(idealSpan / 2), 1, Math.max(1, cols - 4));
+    const enemyX = clampInt(playerX + idealSpan, Math.min(cols - 2, playerX + 2), cols - 2);
+    const allyX = clampInt(playerX + 1, 0, Math.max(0, enemyX - 2));
+
+    placeGroup(groups[0], [playerX, Math.max(0, playerX - 1), Math.min(cols - 1, playerX + 1)]);
+    placeGroup(groups[1], [allyX, playerX, Math.max(0, playerX - 1)]);
+    placeGroup(groups[2], [enemyX, Math.min(cols - 1, enemyX + 1), Math.max(0, enemyX - 1)]);
 }
 
-// ── Deployment phase ─────────────────────────────────────────────────────────
+// ── Deployment / Pre-Battle Roster Review phase ──────────────────────────────
 
 /**
- * Start a pre-battle deployment phase. Player units may be repositioned inside
- * the left deployment lane before the first normal turn.
+ * Start a pre-battle deployment & roster review phase. Player units may be
+ * repositioned inside the left deployment lane (Tactical) or switched between
+ * Front/Back rows (Traditional), and stray enemies can be removed or marked Boss
+ * before Round 1 begins.
  * @param {object} state
  * @param {{ columns?: number }} [options]
  * @returns {boolean}
@@ -1108,10 +1803,12 @@ export function beginDeployment(state, options = {}) {
     if (!state || state.status !== 'active') return false;
     const players = state.units.filter(unit => unit.side === 'player' && !unit.defeated && !unit.fled);
     if (!players.length) return false;
+    const maxPlayerX = players.reduce((best, unit) => Math.max(best, Number(unit.x) || 0), 1);
+    const gridCols = Number(state.grid?.cols) || 4;
     const configured = Number(options.columns);
     const columns = Number.isFinite(configured)
-        ? clampInt(configured, 1, state.grid.cols - 1)
-        : Math.max(2, Math.min(6, Math.ceil(state.grid.cols * 0.25)));
+        ? clampInt(configured, 1, Math.max(1, gridCols - 1))
+        : Math.max(2, Math.min(Math.max(2, gridCols - 2), Math.max(Math.ceil(gridCols * 0.25), maxPlayerX + 2)));
     state.deployment = {
         active: true,
         maxX: columns - 1,
@@ -1121,8 +1818,88 @@ export function beginDeployment(state, options = {}) {
     state.phase = 'player';
     state.pendingAgentUnitIds = [];
     state.turnIndex = 0;
-    addLog(state, 'deployment', `Deployment: place player units within the left ${columns} column${columns === 1 ? '' : 's'}.`, null);
+    addLog(
+        state,
+        'deployment',
+        state.theater
+            ? 'Pre-battle review: confirm the enemy roster and Front/Back rows, then start battle.'
+            : `Deployment: review the roster and position player units within the left ${columns} column${columns === 1 ? '' : 's'}.`,
+        null,
+    );
     return true;
+}
+
+/**
+ * Pre-Battle Roster Review helper: remove a stray/unwanted enemy before battle starts.
+ * @param {object} state
+ * @param {string} unitId
+ * @returns {{ ok: boolean, error?: string }}
+ */
+export function removeUnitDuringDeployment(state, unitId) {
+    if (!state || state.status !== 'active') return { ok: false, error: 'The encounter is over.' };
+    if (!state.deployment?.active) return { ok: false, error: 'Roster edits are only allowed before Round 1 starts.' };
+    const idx = state.units.findIndex(u => u.id === unitId);
+    if (idx < 0) return { ok: false, error: 'Unit not found.' };
+    const target = state.units[idx];
+    if (target.side === 'player') return { ok: false, error: 'Player units cannot be removed from the roster.' };
+    const remainingEnemies = state.units.filter(u => u.side === 'enemy' && u.id !== unitId);
+    if (target.side === 'enemy' && remainingEnemies.length === 0) {
+        return { ok: false, error: 'At least one enemy must remain in the encounter.' };
+    }
+    state.units.splice(idx, 1);
+    state.initiativeOrder = (state.initiativeOrder || []).filter(entry => entry !== unitId && entry !== `${unitId}::boss-extra`);
+    addLog(state, 'deployment', `Removed ${target.name} from the pre-battle roster.`, null);
+    return { ok: true };
+}
+
+/**
+ * Pre-Battle Roster Review helper: toggle Boss mechanics on an enemy unit.
+ * @param {object} state
+ * @param {string} unitId
+ * @param {boolean} [forceValue]
+ * @returns {{ ok: boolean, isBoss?: boolean, error?: string }}
+ */
+export function toggleUnitBossDuringDeployment(state, unitId, forceValue) {
+    if (!state || state.status !== 'active') return { ok: false, error: 'The encounter is over.' };
+    if (!state.deployment?.active) return { ok: false, error: 'Roster edits are only allowed before Round 1 starts.' };
+    const unit = getUnitById(state, unitId);
+    if (!unit || unit.side !== 'enemy') return { ok: false, error: 'Only enemy units can be marked as Boss.' };
+    const next = typeof forceValue === 'boolean' ? forceValue : !unit.isBoss;
+    unit.isBoss = next;
+    if (next) {
+        if (unit.tier !== 'boss' && unit.tier !== 'legendary') unit.tier = 'boss';
+        const charges = TC_ENEMY_TIERS[unit.tier]?.legendaryResistances ?? 2;
+        unit.bossMeta = unit.bossMeta || {
+            legendaryResistances: charges,
+            maxLegendaryResistances: charges,
+            bloodiedTriggered: false,
+            extraActionUsedRound: 0,
+            activeTelegraph: null,
+        };
+    } else {
+        if (unit.tier === 'boss') unit.tier = 'elite';
+        unit.bossMeta = null;
+    }
+    addLog(state, 'deployment', `${unit.name} is now ${next ? 'marked as a Boss' : 'a standard enemy'}.`, unit.id);
+    return { ok: true, isBoss: next };
+}
+
+/**
+ * Pre-Battle Roster Review helper: place a player unit in Front or Back row (Traditional).
+ * @param {object} state
+ * @param {string} unitId
+ * @param {'front'|'back'} row
+ * @returns {{ ok: boolean, row?: string, error?: string }}
+ */
+export function setUnitRowDuringDeployment(state, unitId, row) {
+    if (!state || state.status !== 'active') return { ok: false, error: 'The encounter is over.' };
+    if (!state.deployment?.active) return { ok: false, error: 'Row deployment edits are only allowed before Round 1 starts.' };
+    const unit = getUnitById(state, unitId);
+    if (!unit || unit.side !== 'player') return { ok: false, error: 'Only player units can change starting row.' };
+    const nextRow = row === 'back' ? 'back' : 'front';
+    unit.row = nextRow;
+    addLog(state, 'deployment', `${unit.name} deploys to the ${nextRow} row.`, unit.id);
+    return { ok: true, row: nextRow };
 }
 
 /**
@@ -1177,6 +1954,7 @@ export function finishDeployment(state) {
     state.deployment.active = false;
     state.deployment.finishedAt = Date.now();
     if (state.turnStyle === 'initiative') {
+        syncBossExtraInitiativeSlots(state);
         state.turnIndex = 0;
         state.pendingAgentUnitIds = [];
         advanceTurnPointerToLiving(state);
@@ -1193,12 +1971,52 @@ export function finishDeployment(state) {
 
 // ── Initiative & turn flow ───────────────────────────────────────────────────
 
+const BOSS_EXTRA_SUFFIX = '::boss-extra';
+
+export function isBossExtraSlot(entryId) {
+    return String(entryId || '').endsWith(BOSS_EXTRA_SUFFIX);
+}
+
+export function baseSlotUnitId(entryId) {
+    return String(entryId || '').replace(/::boss-extra$/, '');
+}
+
+function syncBossExtraInitiativeSlots(state) {
+    if (!state || !Array.isArray(state.initiativeOrder)) return;
+    const baseEntries = state.initiativeOrder.filter(id => !isBossExtraSlot(id));
+    const entries = baseEntries.map(id => {
+        const unit = getUnitById(state, id);
+        return {
+            id,
+            init: Number(unit?.initiative) || 0,
+            sideOrder: unit?.side === 'player' ? 0 : unit?.side === 'ally' ? 1 : 2,
+            name: unit?.name || id,
+        };
+    });
+    for (const unit of state.units || []) {
+        if (unit.defeated || unit.fled || unit.downed) continue;
+        if (isBossOutnumbered(state, unit)) {
+            entries.push({
+                id: `${unit.id}${BOSS_EXTRA_SUFFIX}`,
+                init: Math.floor((Number(unit.initiative) || 0) / 2),
+                sideOrder: 2.5,
+                name: `${unit.name} (Extra)`,
+            });
+        }
+    }
+    entries.sort((a, b) => (b.init - a.init)
+        || (a.sideOrder - b.sideOrder)
+        || a.name.localeCompare(b.name));
+    state.initiativeOrder = entries.map(e => e.id);
+}
+
 export function getUnitById(state, unitId) {
-    return state.units.find(unit => unit.id === unitId) || null;
+    const cleanId = baseSlotUnitId(unitId);
+    return state.units.find(unit => unit.id === cleanId) || null;
 }
 
 export function livingUnits(state, side = null) {
-    return state.units.filter(unit => !unit.defeated && !unit.fled && (side == null || unit.side === side));
+    return state.units.filter(unit => !unit.defeated && !unit.fled && !unit.downed && (side == null || unit.side === side));
 }
 
 export function getActiveUnit(state) {
@@ -1212,7 +2030,9 @@ export function getPlayerControlledUnits(state) {
 }
 
 export function getAgentControlledUnits(state) {
-    return state.units.filter(unit => unit.side === 'enemy' || unit.side === 'ally').filter(unit => !unit.defeated && !unit.fled);
+    return state.units
+        .filter(unit => unit.side === 'enemy' || unit.side === 'ally')
+        .filter(unit => !unit.defeated && !unit.fled && !unit.downed);
 }
 
 export function rollInitiative(state, rng = Math.random) {
@@ -1220,13 +2040,77 @@ export function rollInitiative(state, rng = Math.random) {
         unit.initiative = rollDie(20, rng) + (Number(unit.initiativeBonus) || 0);
     }
     const sideOrder = { player: 0, ally: 1, enemy: 2 };
-    state.initiativeOrder = [...state.units]
-        .filter(unit => !unit.defeated)
-        .sort((a, b) => (b.initiative - a.initiative)
-            || ((sideOrder[a.side] ?? 9) - (sideOrder[b.side] ?? 9))
+    const entries = [];
+    for (const unit of state.units) {
+        if (unit.defeated) continue;
+        entries.push({
+            id: unit.id,
+            init: unit.initiative,
+            sideOrder: sideOrder[unit.side] ?? 9,
+            name: unit.name,
+        });
+        if (isBossOutnumbered(state, unit)) {
+            entries.push({
+                id: `${unit.id}${BOSS_EXTRA_SUFFIX}`,
+                init: Math.floor(unit.initiative / 2),
+                sideOrder: 2.5,
+                name: `${unit.name} (Extra)`,
+            });
+        }
+    }
+    state.initiativeOrder = entries
+        .sort((a, b) => (b.init - a.init)
+            || (a.sideOrder - b.sideOrder)
             || a.name.localeCompare(b.name))
-        .map(unit => unit.id);
+        .map(entry => entry.id);
     return state.initiativeOrder;
+}
+
+function resolveDeathSave(unit, state, rng) {
+    if (!unit || !unit.downed || unit.defeated || unit.fled) return;
+    unit.deathSaves = unit.deathSaves && typeof unit.deathSaves === 'object'
+        ? unit.deathSaves
+        : { successes: 0, failures: 0 };
+    if (unit.stabilized) {
+        unit.actionUsed = true;
+        unit.bonusUsed = true;
+        unit.doneForRound = true;
+        return;
+    }
+    const pacing = getCombatPacingConfig(state?.rules?.pacingPreset);
+    const roll = rollDie(20, rng);
+    if (roll === 20) {
+        unit.downed = false;
+        unit.stabilized = false;
+        unit.hp = 1;
+        unit.deathSaves = { successes: 0, failures: 0 };
+        addLog(state, 'death-save', `${unit.name} rolls a Natural 20 on their death save and regains consciousness with 1 HP!`, unit.id);
+        return;
+    }
+    if (roll === 1) {
+        unit.deathSaves.failures = Math.min(pacing.deathSaveMaxFails, (Number(unit.deathSaves.failures) || 0) + 2);
+        addLog(state, 'death-save', `${unit.name} rolls a Natural 1 on their death save (2 failures: ${unit.deathSaves.failures}/${pacing.deathSaveMaxFails})!`, unit.id);
+    } else if (roll >= pacing.deathSaveDc) {
+        unit.deathSaves.successes = Math.min(3, (Number(unit.deathSaves.successes) || 0) + 1);
+        addLog(state, 'death-save', `${unit.name} passes a death save (${roll} vs DC ${pacing.deathSaveDc}: ${unit.deathSaves.successes}/3 successes).`, unit.id);
+        if (unit.deathSaves.successes >= 3) {
+            unit.stabilized = true;
+            addLog(state, 'death-save', `${unit.name} stabilizes and is no longer bleeding out.`, unit.id);
+        }
+    } else {
+        unit.deathSaves.failures = Math.min(pacing.deathSaveMaxFails, (Number(unit.deathSaves.failures) || 0) + 1);
+        addLog(state, 'death-save', `${unit.name} fails a death save (${roll} vs DC ${pacing.deathSaveDc}: ${unit.deathSaves.failures}/${pacing.deathSaveMaxFails} failures).`, unit.id);
+    }
+    if (unit.deathSaves.failures >= pacing.deathSaveMaxFails) {
+        unit.defeated = true;
+        unit.downed = false;
+        unit.defeatCause = 'death_saves';
+        addLog(state, 'defeat', `${unit.name} succumbs to their wounds.`, unit.id);
+    } else if (unit.downed) {
+        unit.actionUsed = true;
+        unit.bonusUsed = true;
+        unit.doneForRound = true;
+    }
 }
 
 /**
@@ -1237,13 +2121,18 @@ export function rollInitiative(state, rng = Math.random) {
  */
 export function resetUnitForTurn(unit, state, rng, options = {}) {
     unit.movementUsed = 0;
+    unit.dashBonus = 0;
     unit.actionUsed = false;
     unit.bonusUsed = false;
     unit.reactionUsed = false;
     unit.doneForRound = false;
     unit.defending = false;
     if (!options.initial) {
-        tickStatuses(unit, state, rng);
+        if (unit.downed) {
+            resolveDeathSave(unit, state, rng);
+        } else {
+            tickStatuses(unit, state, rng);
+        }
     }
 }
 
@@ -1284,14 +2173,14 @@ function tickStatuses(unit, state, rng) {
                         outcome: status.willpowerOutcome,
                     });
                 } else if (status.damageResource === 'both') {
-                    applyDamageToUnit(state, unit, damage, `${status.label}`, { rng, attackerId: source?.id });
-                    if (!unit.defeated) {
+                    applyDamageToUnit(state, unit, damage, `${status.label}`, { rng, attackerId: source?.id, damageType: status.damageType || '' });
+                    if (!unit.defeated && !unit.downed) {
                         applyWillpowerDamageToUnit(state, unit, damage, status.label, {
                             outcome: status.willpowerOutcome,
                         });
                     }
                 } else {
-                    applyDamageToUnit(state, unit, damage, `${status.label}`, { rng, attackerId: source?.id });
+                    applyDamageToUnit(state, unit, damage, `${status.label}`, { rng, attackerId: source?.id, damageType: status.damageType || '' });
                 }
             }
         }
@@ -1423,11 +2312,13 @@ export function getSourceAttackBonus(state, unit, source, target = null) {
 }
 
 function applyHazardAtRoundStart(state, unit, rng) {
-    if (!unit || unit.defeated || unit.fled) return;
+    if (!unit || unit.defeated || unit.fled || unit.downed) return;
     const terrain = getTerrain(state, unit.x, unit.y);
     if (terrain.id !== 'hazard') return;
-    const damage = rollDie(4, rng);
-    addLog(state, 'hazard', `${unit.name} is caught in ${terrain.label.toLowerCase()} for ${damage} damage.`, unit.id);
+    const tier = getEncounterTier(state);
+    const dice = TC_ENEMY_TIERS[tier]?.hazardDice || '1d4';
+    const damage = rollDice(dice, rng).total;
+    addLog(state, 'hazard', `${unit.name} is caught in ${terrain.label.toLowerCase()} for ${damage} damage (${dice}).`, unit.id);
     applyDamageToUnit(state, unit, damage, 'Hazard', { rng });
 }
 
@@ -1492,14 +2383,15 @@ export function beginRound(state, rng = Math.random, options = {}) {
         }
     }
 
-    // If a DOT or hazard ended the fight, stop before assigning turns.
+    // If a DOT, death save, or hazard ended the fight, stop before assigning turns.
     if (checkEncounterEnd(state)) return state;
 
     if (state.turnStyle === 'initiative') {
         advanceTurnPointerToLiving(state);
+        const slotId = state.initiativeOrder?.[state.turnIndex];
         const active = getActiveUnit(state);
         state.phase = active && active.side !== 'player' ? 'enemy' : 'player';
-        triggerTurnStart(state, active, rng);
+        triggerTurnStart(state, active, rng, { isBossExtra: isBossExtraSlot(slotId) });
     } else {
         state.phase = 'player';
         for (const unit of livingUnits(state)) triggerTurnStart(state, unit, rng);
@@ -1508,8 +2400,20 @@ export function beginRound(state, rng = Math.random, options = {}) {
     return state;
 }
 
-function triggerTurnStart(state, unit, rng) {
-    if (!unit || unit.defeated || unit.fled) return 0;
+function triggerTurnStart(state, unit, rng, options = {}) {
+    if (!unit || unit.defeated || unit.fled || unit.downed) return 0;
+    if (options.isBossExtra && unit.bossMeta && Number(unit.bossMeta.extraActionUsedRound) !== Number(state.round)) {
+        unit.bossMeta.extraActionUsedRound = Number(state.round) || 1;
+        unit.actionUsed = false;
+        unit.bonusUsed = false;
+        unit.movementUsed = 0;
+        unit.dashBonus = 0;
+        unit.doneForRound = false;
+        addLog(state, 'boss', `${unit.name} seizes an outnumbered Boss Extra Activation!`, unit.id);
+    }
+    if (unit.bossMeta?.activeTelegraph) {
+        resolveBossTelegraphsForUnit(state, unit, rng);
+    }
     if (Number(unit.lastTurnStartRound) === Number(state.round)) return 0;
     unit.lastTurnStartRound = Number(state.round) || 0;
     return applyPassiveTriggers(state, 'turn-start', { unit, rng });
@@ -1519,10 +2423,22 @@ function isSurprisedThisRound(state, unit) {
     return !!unit?.surprised && Number(state.round) === 1 && Number(state.surprise?.remaining) > 0;
 }
 
+function canSlotAct(state, slotId) {
+    const extra = isBossExtraSlot(slotId);
+    const unit = getUnitById(state, slotId);
+    if (!unit || unit.defeated || unit.fled || unit.downed || isStunned(unit) || isSurprisedThisRound(state, unit)) {
+        return false;
+    }
+    if (extra) {
+        return isBossOutnumbered(state, unit) && Number(unit.bossMeta?.extraActionUsedRound) !== Number(state.round);
+    }
+    return !unit.doneForRound;
+}
+
 function advanceTurnPointerToLiving(state) {
     while ((state.turnIndex || 0) < state.initiativeOrder.length) {
-        const unit = getUnitById(state, state.initiativeOrder[state.turnIndex]);
-        if (unit && !unit.defeated && !unit.fled && !unit.doneForRound && !isStunned(unit) && !isSurprisedThisRound(state, unit)) return;
+        const slotId = state.initiativeOrder[state.turnIndex];
+        if (canSlotAct(state, slotId)) return;
         state.turnIndex += 1;
     }
 }
@@ -1531,13 +2447,16 @@ function collectConsecutiveAgentUnits(state) {
     const ids = [];
     let index = Number(state.turnIndex) || 0;
     while (index < state.initiativeOrder.length) {
-        const unit = getUnitById(state, state.initiativeOrder[index]);
-        if (!unit || unit.defeated || unit.fled || unit.doneForRound || isStunned(unit)) {
+        const slotId = state.initiativeOrder[index];
+        const unit = getUnitById(state, slotId);
+        if (!canSlotAct(state, slotId)) {
             index += 1;
             continue;
         }
         if (unit.side === 'player') break;
-        if (!isSurprisedThisRound(state, unit)) ids.push(unit.id);
+        // Stop before duplicating the same unit in a single batch (boss main + boss extra run sequentially).
+        if (ids.includes(unit.id)) break;
+        ids.push(unit.id);
         index += 1;
     }
     return ids;
@@ -1556,6 +2475,7 @@ export function advanceInitiative(state, rng = Math.random) {
     for (let guard = 0; guard < 200; guard += 1) {
         advanceTurnPointerToLiving(state);
         if (state.turnIndex < state.initiativeOrder.length) {
+            const slotId = state.initiativeOrder[state.turnIndex];
             const active = getActiveUnit(state);
             if (active && active.side === 'player') {
                 state.phase = 'player';
@@ -1566,7 +2486,11 @@ export function advanceInitiative(state, rng = Math.random) {
             const ids = collectConsecutiveAgentUnits(state);
             state.phase = ids.length ? 'enemy' : 'player';
             state.pendingAgentUnitIds = ids;
-            for (const id of ids) triggerTurnStart(state, getUnitById(state, id), rng);
+            for (let i = 0; i < ids.length; i += 1) {
+                const id = ids[i];
+                const candidateSlot = state.initiativeOrder[state.turnIndex + i] || slotId;
+                triggerTurnStart(state, getUnitById(state, id), rng, { isBossExtra: isBossExtraSlot(candidateSlot) });
+            }
             return { agentUnitIds: ids, roundAdvanced };
         }
         beginRound(state, rng);
@@ -1590,6 +2514,16 @@ export function endTurn(state, rng = Math.random) {
         if (state.phase === 'enemy') {
             beginRound(state, rng);
             return { agentUnitIds: [], phase: state.phase, roundAdvanced: true };
+        }
+        const agents = getAgentControlledUnits(state)
+            .filter(unit => !isSurprisedThisRound(state, unit) && !unit.doneForRound && !isStunned(unit));
+        for (const unit of agents) {
+            if (unit.bossMeta?.activeTelegraph) {
+                resolveBossTelegraphsForUnit(state, unit, rng);
+            }
+        }
+        if (state.status !== 'active') {
+            return { agentUnitIds: [], phase: state.phase, roundAdvanced: false };
         }
         const ids = getAgentControlledUnits(state)
             .filter(unit => !isSurprisedThisRound(state, unit) && !unit.doneForRound && !isStunned(unit))
@@ -1636,9 +2570,10 @@ export function completeAgentTurn(state, rng = Math.random) {
     }
 
     const acted = Array.isArray(state.pendingAgentUnitIds) ? state.pendingAgentUnitIds : [];
-    let maxIndex = Number(state.turnIndex) || 0;
+    const startIdx = Number(state.turnIndex) || 0;
+    let maxIndex = startIdx;
     for (const id of acted) {
-        const index = state.initiativeOrder.indexOf(id);
+        const index = state.initiativeOrder.findIndex((entry, idx) => idx >= startIdx && baseSlotUnitId(entry) === id);
         if (index > maxIndex) maxIndex = index;
     }
     state.turnIndex = maxIndex + 1;
@@ -1711,21 +2646,107 @@ function canTarget(unit, target, kind) {
 
 export function applyDamageToUnit(state, target, amount, sourceLabel = '', options = {}) {
     if (!target || target.defeated) return 0;
-    const damage = Math.max(0, Math.round(Number(amount) || 0));
-    if (!damage) return 0;
+    const rawDamage = Math.max(0, Math.round(Number(amount) || 0));
+    if (!rawDamage) return 0;
+
+    const affinity = getDamageAffinityMultiplier(target, options.damageType);
+    if (affinity.kind === 'immune') {
+        addLog(
+            state,
+            'damage',
+            `${target.name} is immune to ${affinity.type} damage${sourceLabel ? ` from ${sourceLabel}` : ''} (0 damage).`,
+            target.id,
+        );
+        return 0;
+    }
+    const damage = affinity.kind === 'resistant'
+        ? Math.floor(rawDamage * 0.5)
+        : affinity.kind === 'vulnerable'
+            ? rawDamage * 2
+            : rawDamage;
+    if (!damage) {
+        if (affinity.kind === 'resistant') {
+            addLog(state, 'damage', `${target.name} resists ${affinity.type} damage${sourceLabel ? ` from ${sourceLabel}` : ''} (0 damage).`, target.id);
+        }
+        return 0;
+    }
+
+    if (target.downed) {
+        const pacing = getCombatPacingConfig(state?.rules?.pacingPreset);
+        target.deathSaves = target.deathSaves && typeof target.deathSaves === 'object'
+            ? target.deathSaves
+            : { successes: 0, failures: 0 };
+        const addedFails = options.critical ? 2 : 1;
+        target.stabilized = false;
+        target.deathSaves.failures = Math.min(pacing.deathSaveMaxFails, (Number(target.deathSaves.failures) || 0) + addedFails);
+        addLog(
+            state,
+            'death-save',
+            `${target.name} is struck while downed${sourceLabel ? ` by ${sourceLabel}` : ''} (+${addedFails} death-save failure${addedFails === 1 ? '' : 's'}: ${target.deathSaves.failures}/${pacing.deathSaveMaxFails}).`,
+            target.id,
+        );
+        if (target.deathSaves.failures >= pacing.deathSaveMaxFails) {
+            target.defeated = true;
+            target.downed = false;
+            target.defeatCause = 'death_saves';
+            addLog(state, 'defeat', `${target.name} is killed while downed.`, target.id);
+        }
+        return damage;
+    }
+
     const beforeHp = Math.max(0, Number(target.hp) || 0);
     const maxHp = Math.max(1, Number(target.maxHp) || 1);
     const beforePct = (beforeHp / maxHp) * 100;
     target.hp = Math.max(0, beforeHp - damage);
-    addLog(state, 'damage', `${target.name} takes ${damage} damage${sourceLabel ? ` from ${sourceLabel}` : ''} (${target.hp}/${target.maxHp} HP).`, target.id);
+    const affinityNote = affinity.kind === 'resistant'
+        ? ` (${affinity.type} resisted 0.5×)`
+        : affinity.kind === 'vulnerable'
+            ? ` (${affinity.type} vulnerable 2×)`
+            : options.damageType ? ` ${String(options.damageType).toLowerCase()}` : '';
+    addLog(
+        state,
+        'damage',
+        `${target.name} takes ${damage}${affinityNote} damage${sourceLabel ? ` from ${sourceLabel}` : ''} (${target.hp}/${target.maxHp} HP).`,
+        target.id,
+    );
     const afterPct = (Math.max(0, Number(target.hp) || 0) / maxHp) * 100;
     if (target.hp <= 0) {
-        target.defeated = true;
         target.hp = 0;
-        target.defeatCause = target.defeatCause || 'hp';
-        addLog(state, 'defeat', `${target.name} is defeated.`, target.id);
+        const pacing = getCombatPacingConfig(state?.rules?.pacingPreset);
+        const excess = Math.max(0, damage - beforeHp);
+        const canEnterDowned = (target.side === 'player' || target.side === 'ally')
+            && !target.summoned
+            && state.rules?.downedEnabled !== false;
+        if (canEnterDowned && !(pacing.instantOverkillDeath && excess >= maxHp)) {
+            target.downed = true;
+            target.stabilized = false;
+            target.deathSaves = { successes: 0, failures: 0 };
+            target.actionUsed = true;
+            target.bonusUsed = true;
+            target.doneForRound = true;
+            addLog(state, 'downed', `${target.name} falls to 0 HP and is Downed (unconscious — stabilize or heal to revive)!`, target.id);
+        } else {
+            target.defeated = true;
+            target.downed = false;
+            target.defeatCause = (canEnterDowned && excess >= maxHp) ? 'overkill' : (target.defeatCause || 'hp');
+            addLog(
+                state,
+                'defeat',
+                target.defeatCause === 'overkill'
+                    ? `${target.name} is slain outright by massive overkill damage.`
+                    : `${target.name} is defeated.`,
+                target.id,
+            );
+            if (target.side === 'enemy' && !target.summoned && !options.skipMorale) {
+                const leaderFell = Boolean(target.isBoss || target.tier === 'boss' || target.tier === 'legendary');
+                checkEnemyMorale(state, options.rng || createStateRng(state), { leaderFell });
+            }
+        }
     }
-    if (options.rng && !target.defeated && !options.skipPassiveTriggers) {
+    if (!target.defeated && !target.downed && target.isBoss && beforePct > 50 && afterPct <= 50) {
+        triggerBossBloodiedPhase(state, target, options.rng || createStateRng(state));
+    }
+    if (options.rng && !target.defeated && !target.downed && !options.skipPassiveTriggers) {
         const attacker = options.attackerId ? getUnitById(state, options.attackerId) : (options.attacker || null);
         applyPassiveTriggers(state, 'damaged', {
             unit: target,
@@ -1735,7 +2756,7 @@ export function applyDamageToUnit(state, target, amount, sourceLabel = '', optio
             rng: options.rng,
         });
         const crossedLowHp = (beforePct > 50 && afterPct <= 50) || (beforePct > 25 && afterPct <= 25);
-        if (crossedLowHp && !target.defeated) {
+        if (crossedLowHp && !target.defeated && !target.downed) {
             applyPassiveTriggers(state, 'low-hp', {
                 unit: target,
                 attacker,
@@ -1796,12 +2817,20 @@ export function healUnit(state, target, amount, sourceLabel = '', resource = 'hp
         }
         return gained;
     }
+    const wasDowned = !!target.downed;
     const before = Number(target.hp) || 0;
     const healed = Math.max(0, Math.round(Number(amount) || 0));
     target.hp = Math.min(Number(target.maxHp) || before, before + healed);
     const gained = target.hp - before;
     if (gained > 0) {
-        addLog(state, 'heal', `${target.name} recovers ${gained} HP${sourceLabel ? ` (${sourceLabel})` : ''} (${target.hp}/${target.maxHp} HP).`, target.id);
+        if (wasDowned && target.hp > 0) {
+            target.downed = false;
+            target.stabilized = false;
+            target.deathSaves = { successes: 0, failures: 0 };
+            addLog(state, 'heal', `${target.name} revives from Downed with ${target.hp}/${target.maxHp} HP${sourceLabel ? ` (${sourceLabel})` : ''}!`, target.id);
+        } else {
+            addLog(state, 'heal', `${target.name} recovers ${gained} HP${sourceLabel ? ` (${sourceLabel})` : ''} (${target.hp}/${target.maxHp} HP).`, target.id);
+        }
     }
     return gained;
 }
@@ -1819,6 +2848,11 @@ export function breakWillpower(state, target, options = {}) {
     if (!target || target.defeated || target.fled) return false;
     if (isWillpowerImmune(target)) return false;
     if (target.willpowerBroken) return false;
+    if (!options.ignoreLegendaryResistance && target.isBoss && isBossOutnumbered(state, target)
+        && tryUseLegendaryResistance(state, target, 'a Willpower break')) {
+        target.willpower = Math.max(1, Math.ceil((Number(target.maxWillpower) || 4) * 0.25));
+        return false;
+    }
     const outcome = normalizeWillpowerOutcome(options.outcome, 'defeat');
     target.willpower = 0;
     target.willpowerBroken = true;
@@ -1892,6 +2926,13 @@ function applySideChange(state, target, options = {}) {
 function addStatus(state, unit, status) {
     const normalized = normalizeStatus(status);
     if (!normalized) return;
+    if (normalized.behavior && ['stunned', 'charmed', 'confused'].includes(normalized.behavior)
+        && !status?.ignoreLegendaryResistance
+        && unit?.isBoss
+        && isBossOutnumbered(state, unit)
+        && tryUseLegendaryResistance(state, unit, normalized.label || normalized.behavior)) {
+        return;
+    }
     unit.statuses = Array.isArray(unit.statuses) ? unit.statuses : [];
     const existing = unit.statuses.find(item => item.id === normalized.id);
     const stackCap = Math.max(normalized.maxStacks, Number(existing?.maxStacks) || 1);
@@ -1928,6 +2969,9 @@ function buildFinalUnit(unit) {
         originalSide: unit.originalSide || unit.side,
         sideChanged: !!unit.sideChanged,
         classLabel: unit.classLabel || '',
+        tier: unit.tier || '',
+        isBoss: !!unit.isBoss,
+        row: unit.row || 'front',
         hp: Math.max(0, Number(unit.hp) || 0),
         maxHp: Math.max(1, Number(unit.maxHp) || 1),
         willpower: Math.max(0, Number(unit.willpower) || 0),
@@ -1937,6 +2981,8 @@ function buildFinalUnit(unit) {
         defeatCause: unit.defeatCause || '',
         incapacitated: !!unit.incapacitated,
         surrendered: !!unit.surrendered,
+        downed: !!unit.downed,
+        stabilized: !!unit.stabilized,
         transformed: !!unit.transform,
         transformName: unit.transform ? unit.name : '',
         defeated: !!unit.defeated,
@@ -1966,6 +3012,10 @@ function buildCombatHighlights(state) {
         if (!text || seen.has(text)) continue;
         const type = String(entry?.type || '');
         const important = type === 'defeat'
+            || type === 'downed'
+            || type === 'boss'
+            || type === 'morale'
+            || type === 'telegraph'
             || type === 'special'
             || type === 'summon'
             || type === 'terrain'
@@ -1975,7 +3025,7 @@ function buildCombatHighlights(state) {
             || type === 'willpower-break'
             || type === 'transform'
             || type === 'side-change'
-            || /critical|crit\b|killing blow|falls|defeated|surrenders|willpower breaks/i.test(text);
+            || /critical|crit\b|killing blow|falls|defeated|surrenders|willpower breaks|bloodied|legendary resistance/i.test(text);
         if (!important) continue;
         seen.add(text);
         highlights.push(text);
@@ -1989,11 +3039,12 @@ export function buildOutcomeSummary(state) {
         : status === 'defeat' ? 'Defeat'
             : status === 'retreat' ? 'Retreat'
                 : 'Draw';
-    // A unit that fled is still a survivor; only 0 HP counts as fallen.
+    // A unit that fled is still a survivor; downed players survive victory (unconscious) but count as fallen on defeat.
     const realUnits = state.units.filter(unit => !unit.summoned);
     const originalSideOf = unit => unit.originalSide || unit.side;
-    const playerSurvivors = realUnits.filter(unit => originalSideOf(unit) === 'player' && !unit.defeated);
-    const playerFallen = realUnits.filter(unit => originalSideOf(unit) === 'player' && unit.defeated);
+    const isPlayerFallen = unit => unit.defeated || (status === 'defeat' && unit.downed);
+    const playerSurvivors = realUnits.filter(unit => originalSideOf(unit) === 'player' && !isPlayerFallen(unit));
+    const playerFallen = realUnits.filter(unit => originalSideOf(unit) === 'player' && isPlayerFallen(unit));
     const playerFled = realUnits.filter(unit => originalSideOf(unit) === 'player' && unit.fled && !unit.defeated);
     const enemyDefeated = realUnits.filter(unit => unit.side === 'enemy' && unit.defeated);
     const enemyFled = realUnits.filter(unit => unit.side === 'enemy' && unit.fled && !unit.defeated);
@@ -2045,14 +3096,14 @@ export function buildOutcomeSummary(state) {
         details.push('Both sides are spent. The fighting ends without a clear victor.');
     }
     if (playerSurvivors.length) {
-        details.push(`Survivors: ${playerSurvivors.map(unit => `${unit.name} (${unit.hp}/${unit.maxHp} HP, ${unit.willpower}/${unit.maxWillpower} WP)`).join(', ')}.`);
+        details.push(`Survivors: ${playerSurvivors.map(unit => `${unit.name} (${unit.hp}/${unit.maxHp} HP${unit.downed ? ' [Downed]' : ''}, ${unit.willpower}/${unit.maxWillpower} WP)`).join(', ')}.`);
     }
     if (enemySurvivors.length) {
         details.push(`Still standing: ${enemySurvivors.map(unit => `${unit.name} (${unit.hp}/${unit.maxHp} HP, ${unit.willpower}/${unit.maxWillpower} WP)`).join(', ')}.`);
     }
     if (enemyFled.length) details.push(`Enemies driven off: ${enemyFled.map(unit => unit.name).join(', ')}.`);
     if (allySurvivors.length) {
-        details.push(`Allies standing: ${allySurvivors.map(unit => `${unit.name} (${unit.hp}/${unit.maxHp} HP, ${unit.willpower}/${unit.maxWillpower} WP)`).join(', ')}.`);
+        details.push(`Allies standing: ${allySurvivors.map(unit => `${unit.name} (${unit.hp}/${unit.maxHp} HP${unit.downed ? ' [Downed]' : ''}, ${unit.willpower}/${unit.maxWillpower} WP)`).join(', ')}.`);
     }
     if (allyFallen.length) details.push(`Fallen allies: ${allyFallen.map(unit => unit.name).join(', ')}.`);
     if (allyFled.length) details.push(`Allies withdrawn: ${allyFled.map(unit => unit.name).join(', ')}.`);
@@ -2074,13 +3125,13 @@ export function buildOutcomeSummary(state) {
         title: state.title || 'Tactical encounter',
         location: state.location || '',
         rounds: state.round,
-        survivors: playerSurvivors.map(unit => ({ id: unit.id, name: unit.name, hp: unit.hp, maxHp: unit.maxHp, willpower: unit.willpower, maxWillpower: unit.maxWillpower })),
+        survivors: playerSurvivors.map(unit => ({ id: unit.id, name: unit.name, hp: unit.hp, maxHp: unit.maxHp, willpower: unit.willpower, maxWillpower: unit.maxWillpower, downed: !!unit.downed })),
         fallen: playerFallen.map(unit => ({ id: unit.id, name: unit.name })),
         fled: playerFled.map(unit => ({ id: unit.id, name: unit.name })),
         defeatedEnemies: enemyDefeated.map(unit => ({ id: unit.id, name: unit.name })),
         enemySurvivors: enemySurvivors.map(unit => ({ id: unit.id, name: unit.name, hp: unit.hp, maxHp: unit.maxHp, willpower: unit.willpower, maxWillpower: unit.maxWillpower })),
         enemyFled: enemyFled.map(unit => ({ id: unit.id, name: unit.name })),
-        allySurvivors: allySurvivors.map(unit => ({ id: unit.id, name: unit.name, hp: unit.hp, maxHp: unit.maxHp, willpower: unit.willpower, maxWillpower: unit.maxWillpower })),
+        allySurvivors: allySurvivors.map(unit => ({ id: unit.id, name: unit.name, hp: unit.hp, maxHp: unit.maxHp, willpower: unit.willpower, maxWillpower: unit.maxWillpower, downed: !!unit.downed })),
         allyFallen: allyFallen.map(unit => ({ id: unit.id, name: unit.name })),
         allyFled: allyFled.map(unit => ({ id: unit.id, name: unit.name })),
         willpowerBreaks,
@@ -2109,9 +3160,9 @@ export function buildOutcomeSummary(state) {
 export function checkEncounterEnd(state) {
     if (!state || state.status !== 'active') return !!state && state.status !== 'active';
     const players = state.units.filter(unit => unit.side === 'player' && !unit.summoned);
-    const livingPlayers = players.filter(unit => !unit.defeated && !unit.fled);
-    const livingEnemies = state.units.filter(unit => unit.side === 'enemy' && !unit.summoned && !unit.defeated && !unit.fled);
-    const livingAllUnits = state.units.filter(unit => !unit.defeated && !unit.fled);
+    const livingPlayers = players.filter(unit => !unit.defeated && !unit.fled && !unit.downed);
+    const livingEnemies = state.units.filter(unit => unit.side === 'enemy' && !unit.summoned && !unit.defeated && !unit.fled && !unit.downed);
+    const livingAllUnits = state.units.filter(unit => !unit.defeated && !unit.fled && !unit.downed);
 
     let status = null;
     if (!livingPlayers.length) {
@@ -2224,7 +3275,7 @@ function applyTransform(state, target, effect) {
     if (effect.maxHp != null) target.maxHp = clampIntOr(effect.maxHp, target.maxHp, 1, 999);
     if (effect.hp != null) target.hp = clampInt(effect.hp, 0, target.maxHp);
     else target.hp = Math.min(Math.max(0, Number(target.hp) || 0), target.maxHp);
-    if (effect.maxWillpower != null) target.maxWillpower = clampIntOr(effect.maxWillpower, target.maxWillpower, 0, 99);
+    if (effect.maxWillpower != null) target.maxWillpower = clampIntOr(effect.maxWillpower, target.maxWillpower, 0, 250);
     if (effect.willpower != null) target.willpower = clampInt(effect.willpower, 0, target.maxWillpower);
     else target.willpower = Math.min(Math.max(0, Number(target.willpower) || 0), target.maxWillpower);
     target.willpowerImmune = target.maxWillpower === 0;
@@ -2718,6 +3769,7 @@ function validateActor(state, action, options) {
     const unit = getUnitById(state, action.unitId);
     if (!unit) return { error: `Unknown unit "${action.unitId}".` };
     if (unit.defeated) return { error: `${unit.name} is defeated.` };
+    if (unit.downed) return { error: `${unit.name} is downed and unconscious.` };
     if (unit.fled) return { error: `${unit.name} has fled.` };
     if (isStunned(unit)) return { error: `${unit.name} is stunned.` };
     if (unit.doneForRound && !options.ignoreTurn) return { error: `${unit.name} has already finished acting this round.` };
@@ -2793,7 +3845,30 @@ export function prepareSpecialAction(state, action, options = {}) {
         return { ok: false, error: skill?.bonusAction ? `${unit.name} has already used a bonus action.` : `${unit.name} has already used their action.` };
     }
     const area = normalizeArea(source.area ?? source.aoe);
-    if (area && !state.theater && state.grid) {
+    if (area) {
+        if (state.theater || !state.grid) {
+            const targetId = String(action.targetId || '').trim();
+            const primary = area.origin === 'self' ? unit : (targetId ? getUnitById(state, targetId) : null);
+            if (area.origin !== 'self' && (!primary || primary.defeated || primary.fled)) {
+                return { ok: false, error: primary ? `${primary.name} is not a valid target.` : `${source.name} needs a target.` };
+            }
+            const areaResult = getTheaterAreaTargets(state, unit, source, primary, { ...options, allowEmpty: options.allowEmptyArea === true });
+            if (!areaResult.ok) return { ok: false, error: areaResult.error || `${source.name} has no legal targets.` };
+            return {
+                ok: true,
+                unit,
+                skill,
+                item,
+                target: areaResult.targets[0] || primary || null,
+                targets: areaResult.targets,
+                anchor: areaResult.anchor,
+                areaCells: [],
+                area: areaResult.area,
+                blocked: areaResult.blocked,
+                friendly: areaResult.friendly,
+                label: source.name,
+            };
+        }
         let anchor = null;
         if (area.origin === 'self') {
             anchor = { x: unit.x, y: unit.y };
@@ -3182,7 +4257,16 @@ function resolveTarget(state, unit, action, options) {
 
 function resolveAreaAction(state, unit, source, action, options = {}) {
     const area = normalizeArea(source?.area ?? source?.aoe);
-    if (!area || state.theater || !state.grid) return null;
+    if (!area) return null;
+    if (state.theater || !state.grid) {
+        const primaryResult = area.origin === 'self'
+            ? { target: unit }
+            : resolveTarget(state, unit, action, options);
+        if (area.origin !== 'self' && !primaryResult.target) {
+            return { ok: false, error: primaryResult.error || `${source.name} needs a target.` };
+        }
+        return getTheaterAreaTargets(state, unit, source, primaryResult.target, options);
+    }
     let anchor = null;
     if (area.origin === 'self') {
         anchor = { x: unit.x, y: unit.y };
@@ -3200,10 +4284,11 @@ function resolveAreaAction(state, unit, source, action, options = {}) {
 
 function resolveAreaAttack(state, unit, source, areaResult, options, rng, sourceLabel) {
     const label = source.name;
+    const atSuffix = state.theater || !areaResult.anchor ? '' : ` at (${areaResult.anchor.x},${areaResult.anchor.y})`;
     addLog(
         state,
         'attack',
-        `${unit.name} uses ${label} (${describeArea(areaResult.area)}) at (${areaResult.anchor.x},${areaResult.anchor.y}), catching ${areaResult.targets.length} target${areaResult.targets.length === 1 ? '' : 's'}.`,
+        `${unit.name} uses ${label} (${describeArea(areaResult.area)})${atSuffix}, catching ${areaResult.targets.length} target${areaResult.targets.length === 1 ? '' : 's'}.`,
         unit.id,
     );
     let hits = 0;
@@ -3214,6 +4299,7 @@ function resolveAreaAttack(state, unit, source, areaResult, options, rng, source
             source: sourceLabel,
             attackBonus: getSourceAttackBonus(state, unit, source, target),
             damage: source.damage || unit.damage || '1d6',
+            damageType: source.damageType || '',
             resource: source.resource,
             willpowerDamage: source.willpowerDamage,
             willpowerOutcome: source.willpowerOutcome,
@@ -3301,6 +4387,15 @@ function resolveAreaBuff(state, unit, source, areaResult) {
     };
 }
 
+function maybeGrantPhaseBossExtraAction(state, unit) {
+    if (!state || state.status !== 'active' || state.turnStyle !== 'phase') return;
+    if (!unit?.isBoss || !unit.bossMeta || !isBossOutnumbered(state, unit)) return;
+    if (Number(unit.bossMeta.extraActionUsedRound) === Number(state.round)) return;
+    unit.bossMeta.extraActionUsedRound = Number(state.round) || 1;
+    unit.actionUsed = false;
+    addLog(state, 'boss', `${unit.name} seizes an outnumbered Boss Extra Activation!`, unit.id);
+}
+
 /**
  * Apply one already-normalized action.
  * @param {object} state
@@ -3357,29 +4452,94 @@ export function applyAction(state, action, options = {}) {
             return applyMove(state, unit, path, rng, source);
         }
 
+        case 'dash': {
+            if (state.theater) return rejectAction(state, action, 'Dash is only available in grid tactical combat.', source);
+            if (unit.actionUsed) return rejectAction(state, action, `${unit.name} has already used their action.`, source);
+            unit.actionUsed = true;
+            const bonus = Math.max(1, Number(unit.speed) || TC_DEFAULT_MOVEMENT);
+            unit.dashBonus = (Number(unit.dashBonus) || 0) + bonus;
+            const left = getUnitMovementBudget(unit);
+            addLog(state, 'move', `${unit.name} dashes (+${bonus} movement; ${left} cell${left === 1 ? '' : 's'} remaining this turn).`, unit.id);
+            return { ok: true, log: `Dashed (+${bonus} movement).`, ended: false };
+        }
+
         case 'attack': {
             if (unit.actionUsed) return rejectAction(state, action, `${unit.name} has already used their action.`, source);
             const { target, error } = resolveTarget(state, unit, action, options);
             if (!target) return rejectAction(state, action, error || 'Attack needs a targetId.', source);
             if (!canTarget(unit, target, 'attack')) return rejectAction(state, action, 'That target is not hostile.', source);
+            const attackRange = Number(unit.attackRange) || 1;
+            if (state.theater && !options.ignoreRange && attackRange <= 1
+                && (target.row || 'front') === 'back' && hasFrontlineScreen(state, target.side)) {
+                return rejectAction(
+                    state,
+                    action,
+                    `${target.name} is screened in the Back Row by living Front Row defenders (use a ranged attack, spell, or clear the Front Row).`,
+                    source,
+                );
+            }
             const distance = chebyshev(unit, target);
-            if (!options.ignoreRange && distance > (Number(unit.attackRange) || 1)) {
+            if (!options.ignoreRange && distance > attackRange) {
                 return rejectAction(state, action, `${target.name} is out of range (${distance} cells, range ${unit.attackRange}).`, source);
             }
-            if (!options.ignoreLineOfSight && (Number(unit.attackRange) || 1) > 1 && !hasLineOfSight(state, unit, target)) {
+            if (!options.ignoreLineOfSight && attackRange > 1 && !hasLineOfSight(state, unit, target)) {
                 return rejectAction(state, action, 'Line of sight is blocked.', source);
             }
-            return resolveAttack(state, unit, target, {
-                rng,
-                source,
-                attackBonus: getEffectiveAttackBonus(state, unit, 0, target),
-                damage: unit.damage,
-                resource: unit.attackResource,
-                willpowerDamage: unit.willpowerDamage,
-                willpowerOutcome: unit.attackWillpowerOutcome,
-                label: 'attack',
-                consumeAction: true,
-            });
+            const schedule = getUnitAttackSchedule(unit);
+            if (schedule.length <= 1) {
+                const res = resolveAttack(state, unit, target, {
+                    rng,
+                    source,
+                    attackBonus: getEffectiveAttackBonus(state, unit, 0, target),
+                    damage: schedule[0]?.damage || unit.damage,
+                    damageType: schedule[0]?.damageType || unit.damageType || '',
+                    resource: unit.attackResource,
+                    willpowerDamage: unit.willpowerDamage,
+                    willpowerOutcome: unit.attackWillpowerOutcome,
+                    label: unit.weaponName || 'attack',
+                    consumeAction: true,
+                });
+                if (res.ok && !res.ended) maybeGrantPhaseBossExtraAction(state, unit);
+                return res;
+            }
+            let hits = 0;
+            let totalAttacks = 0;
+            let lastLog = '';
+            unit.actionUsed = true;
+            for (let i = 0; i < schedule.length; i += 1) {
+                if (state.status !== 'active' || target.defeated || target.fled || target.downed) break;
+                const entry = schedule[i];
+                totalAttacks += 1;
+                const extraMod = (Number(entry.bonus) || 0) - (Number(unit.attackBonus) || 0);
+                const strikeLabel = `${entry.label || unit.weaponName || 'attack'} (${i + 1}/${schedule.length})`;
+                const res = resolveAttack(state, unit, target, {
+                    rng,
+                    source,
+                    attackBonus: getEffectiveAttackBonus(state, unit, extraMod, target),
+                    damage: entry.damage || unit.damage,
+                    damageType: entry.damageType || unit.damageType || '',
+                    resource: unit.attackResource,
+                    willpowerDamage: unit.willpowerDamage,
+                    willpowerOutcome: unit.attackWillpowerOutcome,
+                    label: strikeLabel,
+                    consumeAction: false,
+                    deferEndCheck: true,
+                });
+                if (res.ok && res.hit) hits += 1;
+                if (res.log) lastLog = res.log;
+            }
+            checkEncounterEnd(state);
+            if (state.status === 'active') maybeGrantPhaseBossExtraAction(state, unit);
+            return {
+                ok: true,
+                hit: hits > 0,
+                hits,
+                attacks: totalAttacks,
+                log: totalAttacks > 1
+                    ? `${totalAttacks} attacks (${hits} hit${hits === 1 ? '' : 's'}).`
+                    : (lastLog || 'Attack resolved.'),
+                ended: state.status !== 'active',
+            };
         }
 
         case 'skill': {
@@ -3401,9 +4561,12 @@ export function applyAction(state, action, options = {}) {
                 if (!areaResult.ok) return rejectAction(state, action, areaResult.error || `No legal targets for ${skill.name}.`, source);
                 unit[resourceKey] = true;
                 consumeUse(skill, unit);
-                if (skill.kind === 'attack') return resolveAreaAttack(state, unit, skill, areaResult, options, rng, source);
-                if (skill.kind === 'heal') return resolveAreaHeal(state, unit, skill, areaResult, rng);
-                return resolveAreaBuff(state, unit, skill, areaResult);
+                let res;
+                if (skill.kind === 'attack') res = resolveAreaAttack(state, unit, skill, areaResult, options, rng, source);
+                else if (skill.kind === 'heal') res = resolveAreaHeal(state, unit, skill, areaResult, rng);
+                else res = resolveAreaBuff(state, unit, skill, areaResult);
+                if (!skill.bonusAction && res.ok && !res.ended) maybeGrantPhaseBossExtraAction(state, unit);
+                return res;
             }
             const wantsSelf = skill.target === 'self' || (skill.kind !== 'attack' && !action.targetId);
             const targetResult = wantsSelf ? { target: unit } : resolveTarget(state, unit, action, options);
@@ -3411,6 +4574,16 @@ export function applyAction(state, action, options = {}) {
             if (!target) return rejectAction(state, action, targetResult.error || `${skill.name} needs a target.`, source);
             if (!canTarget(unit, target, skill.kind)) {
                 return rejectAction(state, action, `${skill.name} cannot target ${target.name}.`, source);
+            }
+            if (state.theater && skill.kind === 'attack' && !options.ignoreRange
+                && (Number(skill.range) || 1) <= 1 && !skill.spell
+                && (target.row || 'front') === 'back' && hasFrontlineScreen(state, target.side)) {
+                return rejectAction(
+                    state,
+                    action,
+                    `${target.name} is screened in the Back Row by living Front Row defenders.`,
+                    source,
+                );
             }
             const distance = unit.id === target.id ? 0 : chebyshev(unit, target);
             if (!options.ignoreRange && distance > (Number(skill.range) || 1)) {
@@ -3432,11 +4605,12 @@ export function applyAction(state, action, options = {}) {
             unit[resourceKey] = true;
             consumeUse(skill, unit);
             if (skill.kind === 'attack') {
-                return resolveAttack(state, unit, target, {
+                const res = resolveAttack(state, unit, target, {
                     rng,
                     source,
                     attackBonus: getSourceAttackBonus(state, unit, skill, target),
                     damage: skill.damage || unit.damage || '1d6',
+                    damageType: skill.damageType || '',
                     resource: skill.resource,
                     willpowerDamage: skill.willpowerDamage,
                     willpowerOutcome: skill.willpowerOutcome,
@@ -3446,6 +4620,8 @@ export function applyAction(state, action, options = {}) {
                     range: skill.range,
                     area: skill.area,
                 });
+                if (!skill.bonusAction && res.ok && !res.ended) maybeGrantPhaseBossExtraAction(state, unit);
+                return res;
             }
             if (skill.kind === 'heal') {
                 const healExpression = scaledSourceExpression({
@@ -3481,6 +4657,7 @@ export function applyAction(state, action, options = {}) {
                 addLog(state, 'skill', `${unit.name} uses ${skill.name} on ${target.name}.`, unit.id);
             }
             checkEncounterEnd(state);
+            if (!skill.bonusAction && state.status === 'active') maybeGrantPhaseBossExtraAction(state, unit);
             return { ok: true, log: `${skill.name} used.`, ended: state.status !== 'active' };
         }
 
@@ -3511,7 +4688,7 @@ export function applyAction(state, action, options = {}) {
                 return rejectAction(state, action, 'This item can only target enemies.', source);
             }
             const distance = unit.id === target.id ? 0 : chebyshev(unit, target);
-            if (distance > (Number(item.range) || 0)) {
+            if (!options.ignoreRange && distance > (Number(item.range) || 0)) {
                 return rejectAction(state, action, `${target.name} is out of item range.`, source);
             }
             unit.actionUsed = true;
@@ -3549,15 +4726,52 @@ export function applyAction(state, action, options = {}) {
         case 'defend': {
             if (unit.actionUsed) return rejectAction(state, action, `${unit.name} has already used their action.`, source);
             unit.actionUsed = true;
+            unit.defending = true;
             addStatus(state, unit, {
                 id: 'defending',
                 label: 'Defending',
                 rounds: 1,
-                acBonus: 4,
-                description: '+4 AC until the next round.',
+                acBonus: 0,
+                refSaveBonus: 2,
+                incomingAttackDisadvantage: true,
+                description: 'Incoming attacks suffer Disadvantage; +2 Reflex saves until next turn.',
             });
-            addLog(state, 'defend', `${unit.name} takes a defensive stance (+4 AC).`, unit.id);
-            return { ok: true, log: 'Defending.' };
+            addLog(state, 'defend', `${unit.name} takes a defensive stance (incoming attacks at Disadvantage, +2 Reflex saves).`, unit.id);
+            return { ok: true, log: 'Defending (incoming Disadvantage, +2 Ref).' };
+        }
+
+        case 'stabilize': {
+            if (unit.actionUsed) return rejectAction(state, action, `${unit.name} has already used their action.`, source);
+            const targetId = String(action.targetId || '').trim();
+            const target = targetId ? getUnitById(state, targetId) : null;
+            if (!target) return rejectAction(state, action, 'Stabilize needs a downed ally targetId.', source);
+            if (!isFriendly(unit.side, target.side)) return rejectAction(state, action, 'You can only stabilize friendly units.', source);
+            if (!target.downed || target.defeated || target.fled) {
+                return rejectAction(state, action, `${target.name} is not downed.`, source);
+            }
+            if (!state.theater && !options.ignoreRange && chebyshev(unit, target) > 1) {
+                return rejectAction(state, action, `${target.name} must be adjacent to stabilize.`, source);
+            }
+            unit.actionUsed = true;
+            target.stabilized = true;
+            target.deathSaves = { ...(target.deathSaves || { successes: 0, failures: 0 }), successes: 3 };
+            addLog(state, 'stabilize', `${unit.name} stabilizes ${target.name} (no longer rolling death saves).`, unit.id);
+            return { ok: true, log: `Stabilized ${target.name}.`, ended: false };
+        }
+
+        case 'switch_row': {
+            if (unit.bonusUsed) return rejectAction(state, action, `${unit.name} has already used their bonus action.`, source);
+            const currentRow = unit.row === 'back' ? 'back' : 'front';
+            const nextRow = action.row === 'front' || action.row === 'back'
+                ? action.row
+                : (currentRow === 'front' ? 'back' : 'front');
+            if (currentRow === nextRow) {
+                return rejectAction(state, action, `${unit.name} is already in the ${nextRow} row.`, source);
+            }
+            unit.bonusUsed = true;
+            unit.row = nextRow;
+            addLog(state, 'row', `${unit.name} shifts to the ${nextRow} row.`, unit.id);
+            return { ok: true, log: `Switched to ${nextRow} row.`, ended: false };
         }
 
         case 'wait': {
@@ -3782,7 +4996,7 @@ export function applyOpeningAction(state, opening, options = {}) {
 
 function applyMove(state, unit, path, rng, source) {
     const cost = pathCost(state, path);
-    const budget = Math.max(0, (Number(unit.speed) || TC_DEFAULT_MOVEMENT) - (Number(unit.movementUsed) || 0));
+    const budget = getUnitMovementBudget(unit);
     if (cost > budget) {
         return rejectAction(state, { type: 'move', unitId: unit.id }, `Not enough movement (needs ${cost}, has ${budget}).`, source);
     }
@@ -3805,7 +5019,7 @@ function applyMove(state, unit, path, rng, source) {
     addLog(
         state,
         'move',
-        `${unit.name} moves from (${from.x},${from.y}) to (${unit.x},${unit.y}) [${cost} movement, ${Math.max(0, unit.speed - unit.movementUsed)} left].`,
+        `${unit.name} moves from (${from.x},${from.y}) to (${unit.x},${unit.y}) [${cost} movement, ${getUnitMovementBudget(unit)} left].`,
         unit.id,
     );
     void rng;
@@ -3844,6 +5058,106 @@ export function scaledSourceExpression(source, state, unit, target, field = 'dam
     return String(scaled?.[field] || base).trim();
 }
 
+function resolveSaveSkill(state, unit, target, options, variableContext, saveKey) {
+    const rng = options.rng;
+    const sourceSkill = options.sourceSkill;
+    const resource = normalizeWillpowerResource(options.resource, 'hp');
+    const label = options.label || sourceSkill?.name || 'ability';
+    const dc = getSourceSaveDC(state, unit, sourceSkill);
+    const saveBonus = getUnitSaveBonus(state, target, saveKey);
+    const defendingRef = saveKey === 'ref' && (target.statuses || []).some(s => s.id === 'defending');
+    const rollInfo = rollD20WithAdvantage(rng, defendingRef ? 'advantage' : 'normal');
+    const total = rollInfo.roll + saveBonus;
+    let saved = total >= dc;
+    const saveEffect = String(sourceSkill?.saveEffect || (sourceSkill?.damage ? 'half' : 'negate')).toLowerCase();
+
+    if (!saved && target.isBoss && isBossOutnumbered(state, target)
+        && (saveEffect === 'negate' || !sourceSkill?.damage)) {
+        if (tryUseLegendaryResistance(state, target, label)) {
+            saved = true;
+        }
+    }
+
+    const rollDetail = rollInfo.rolls.length > 1
+        ? `2d20(${rollInfo.rolls.join(',')})→${rollInfo.roll}`
+        : `d20(${rollInfo.roll})`;
+    addLog(
+        state,
+        'save',
+        `${target.name} ${saveKey.toUpperCase()} save vs ${unit.name}'s ${label}: ${rollDetail} + ${saveBonus} = ${total} vs DC ${dc} — ${saved ? (saveEffect === 'negate' ? 'saved (negated).' : 'saved (half damage).') : 'failed!'}`,
+        target.id,
+    );
+
+    if (options.consumeAction !== false) unit.actionUsed = true;
+    if (saved && saveEffect === 'negate') {
+        if (!options.deferEndCheck) checkEncounterEnd(state);
+        return { ok: true, log: 'Target saved.', hit: false, saved: true, ended: state.status !== 'active' };
+    }
+
+    let hpDamage = 0;
+    let willpowerDamage = 0;
+    const targetAliveBefore = !target.defeated;
+    const outgoingBonus = getStatusDamageBonus(unit, state, target);
+    const incomingReduction = getStatusDamageReduction(target, state, unit);
+    const damageType = options.damageType || sourceSkill?.damageType || '';
+
+    if (resource === 'hp' || resource === 'both') {
+        const hpExpression = scaledSourceExpression({
+            damage: options.damage || sourceSkill?.damage || unit.damage || '1d6',
+            scale: sourceSkill?.scale,
+        }, state, unit, target);
+        hpDamage = rollDamagePool(hpExpression, false, rng, variableContext);
+        hpDamage = Math.max(0, hpDamage + outgoingBonus - incomingReduction);
+        if (saved) hpDamage = Math.floor(hpDamage / 2);
+        applyDamageToUnit(state, target, hpDamage, `${unit.name}'s ${label}`, {
+            rng,
+            attackerId: unit.id,
+            damageType,
+        });
+    }
+    if ((resource === 'willpower' || resource === 'both') && !target.defeated && !target.downed) {
+        const willpowerExpression = scaledSourceExpression({
+            damage: options.willpowerDamage || options.damage || unit.willpowerDamage || '1d6',
+            scale: sourceSkill?.scale,
+        }, state, unit, target);
+        willpowerDamage = rollDamagePool(willpowerExpression, false, rng, variableContext);
+        willpowerDamage = Math.max(0, willpowerDamage + outgoingBonus - incomingReduction);
+        if (saved) willpowerDamage = Math.floor(willpowerDamage / 2);
+        applyWillpowerDamageToUnit(state, target, willpowerDamage, `${unit.name}'s ${label}`, {
+            outcome: options.willpowerOutcome,
+            casterId: unit.id,
+            deferEndCheck: options.deferEndCheck === true,
+        });
+    }
+
+    const sourceArea = sourceSkill?.area || options.area || null;
+    const sourceRange = Number(options.range ?? sourceSkill?.range ?? unit.attackRange ?? 1);
+    const attackType = sourceArea?.origin === 'self' ? 'area' : (sourceRange <= 1 ? 'melee' : 'ranged');
+    if (sourceSkill && !saved) {
+        applyAttackSkillRider(state, unit, target, sourceSkill, rng);
+    }
+    if (!target.defeated && !target.downed) {
+        applyPassiveTriggers(state, 'hit', { unit, target, rng, attackType, actionType: 'skill' });
+        applyPassiveTriggers(state, 'attacked', { unit: target, attacker: unit, rng, attackType, actionType: 'skill' });
+    }
+    if (targetAliveBefore && target.defeated) {
+        applyPassiveTriggers(state, 'kill', { unit, target, rng, attackType, actionType: 'skill' });
+    }
+    if (!options.deferEndCheck) checkEncounterEnd(state);
+    const parts = [];
+    if (hpDamage) parts.push(`${hpDamage} HP`);
+    if (willpowerDamage) parts.push(`${willpowerDamage} Willpower`);
+    return {
+        ok: true,
+        log: saved
+            ? `Saved (${parts.length ? `${parts.join(' and ')} half` : 'half'}).`
+            : (parts.length ? `Failed save for ${parts.join(' and ')}.` : 'Failed save.'),
+        hit: !saved || hpDamage > 0 || willpowerDamage > 0,
+        saved,
+        ended: state.status !== 'active',
+    };
+}
+
 function resolveAttack(state, unit, target, options) {
     const rng = options.rng;
     const attackBonus = Number(options.attackBonus) || 0;
@@ -3858,18 +5172,31 @@ function resolveAttack(state, unit, target, options) {
         addLog(state, 'rejected', `${sourceSkill.name}'s condition was not met.`, unit.id);
         return { ok: false, error: `${sourceSkill.name}'s condition was not met.`, hit: false, ended: state.status !== 'active' };
     }
-    const roll = rollDie(20, rng);
+
+    // Standard Fort/Ref/Will saving throw spells resolve vs Spell Save DC (while
+    // explicit willpower-resource skills stay on the Willpower morale-pool track).
+    const saveKey = normalizeSaveKey(sourceSkill?.save);
+    if (saveKey && resource !== 'willpower') {
+        return resolveSaveSkill(state, unit, target, options, variableContext, saveKey);
+    }
+
+    const advInfo = computeAttackAdvantageState(state, unit, target, options);
+    const rollInfo = rollD20WithAdvantage(rng, advInfo.state);
+    const roll = rollInfo.roll;
     const natural = roll;
     const total = roll + attackBonus;
     const ac = getEffectiveAc(state, target, unit);
     const label = options.label || 'attack';
     const crit = natural === 20;
     const miss = natural === 1 || (!crit && total < ac);
+    const rollDisplay = rollInfo.rolls.length > 1
+        ? `2d20(${rollInfo.rolls.join(',')})→${roll} [${advInfo.state === 'advantage' ? 'Adv' : 'Disadv'}]`
+        : `d20(${roll})`;
 
     addLog(
         state,
         'attack',
-        `${unit.name} uses ${label} on ${target.name}: d20(${roll}) + ${attackBonus} = ${total} vs AC ${ac}${crit ? ' — CRITICAL!' : miss ? ' — miss.' : ' — hit.'}`,
+        `${unit.name} uses ${label} on ${target.name}: ${rollDisplay} + ${attackBonus} = ${total} vs AC ${ac}${crit ? ' — CRITICAL!' : miss ? ' — miss.' : ' — hit.'}`,
         unit.id,
     );
 
@@ -3884,6 +5211,7 @@ function resolveAttack(state, unit, target, options) {
     const targetAliveBefore = !target.defeated;
     const outgoingBonus = getStatusDamageBonus(unit, state, target);
     const incomingReduction = getStatusDamageReduction(target, state, unit);
+    const damageType = options.damageType || sourceSkill?.damageType || unit.damageType || '';
     if (resource === 'hp' || resource === 'both') {
         const hpExpression = scaledSourceExpression({
             damage: options.damage || unit.damage || '1d6',
@@ -3891,9 +5219,14 @@ function resolveAttack(state, unit, target, options) {
         }, state, unit, target);
         hpDamage = rollDamagePool(hpExpression, crit, rng, variableContext);
         hpDamage = Math.max(0, hpDamage + outgoingBonus - incomingReduction);
-        applyDamageToUnit(state, target, hpDamage, `${unit.name}'s ${label}`, { rng, attackerId: unit.id });
+        hpDamage = applyDamageToUnit(state, target, hpDamage, `${unit.name}'s ${label}`, {
+            rng,
+            attackerId: unit.id,
+            damageType,
+            critical: crit,
+        });
     }
-    if ((resource === 'willpower' || resource === 'both') && !target.defeated) {
+    if ((resource === 'willpower' || resource === 'both') && !target.defeated && !target.downed) {
         const willpowerExpression = scaledSourceExpression({
             damage: options.willpowerDamage || options.damage || unit.willpowerDamage || '1d6',
             scale: sourceSkill?.scale,
@@ -3915,7 +5248,7 @@ function resolveAttack(state, unit, target, options) {
     if (sourceSkill) {
         applyAttackSkillRider(state, unit, target, sourceSkill, rng);
     }
-    if (!target.defeated) {
+    if (!target.defeated && !target.downed) {
         applyPassiveTriggers(state, 'hit', {
             unit,
             target,
@@ -3990,15 +5323,23 @@ export function interpretActions(state, actions, options = {}) {
  * Compact, model-friendly list of legal targets/reachable cells for a unit.
  * @param {object} state
  * @param {object} unit
- * @returns {{ reachableCells: string[], attackTargets: string[], skillTargets: Record<string,string[]>, aoeTargets: Record<string,Record<string,string[]>> }}
+ * @returns {{ reachableCells: number[][], attackTargets: string[], skillTargets: Record<string,string[]>, itemTargets: Record<string,string[]>, aoeTargets: Record<string,Record<string,string[]>>, stabilizeTargets: string[] }}
  */
 export function describeUnitOptions(state, unit) {
-    const reachable = [...computeReachableCells(state, unit).keys()]
-        .map(key => key.split(',').map(Number));
+    const reachable = state.theater
+        ? []
+        : [...computeReachableCells(state, unit).keys()].map(key => key.split(',').map(Number));
+    const attackRange = Number(unit.attackRange) || 1;
     const attackTargets = state.units
-        .filter(target => target.id !== unit.id && !target.defeated && !target.fled && canTarget(unit, target, 'attack'))
-        .filter(target => chebyshev(unit, target) <= (Number(unit.attackRange) || 1))
-        .filter(target => (Number(unit.attackRange) || 1) <= 1 || hasLineOfSight(state, unit, target))
+        .filter(target => target.id !== unit.id && !target.defeated && !target.fled && !target.downed && canTarget(unit, target, 'attack'))
+        .filter(target => !state.theater || attackRange > 1 || (target.row || 'front') !== 'back' || !hasFrontlineScreen(state, target.side))
+        .filter(target => state.theater || chebyshev(unit, target) <= attackRange)
+        .filter(target => state.theater || attackRange <= 1 || hasLineOfSight(state, unit, target))
+        .map(target => target.id);
+    const stabilizeTargets = state.units
+        .filter(target => target.id !== unit.id && target.downed && !target.defeated && !target.fled && !target.stabilized)
+        .filter(target => isFriendly(unit.side, target.side))
+        .filter(target => state.theater || chebyshev(unit, target) <= 1)
         .map(target => target.id);
     const skillTargets = {};
     const aoeTargets = {};
@@ -4009,7 +5350,24 @@ export function describeUnitOptions(state, unit) {
         if (area) {
             const primaries = [];
             const byPrimary = {};
-            if (area.origin === 'self') {
+            if (state.theater || !state.grid) {
+                if (area.origin === 'self') {
+                    const result = getTheaterAreaTargets(state, unit, skill, unit, { allowEmpty: true });
+                    if (result.ok && (result.targets || []).length) {
+                        primaries.push(unit.id);
+                        byPrimary[unit.id] = result.targets.map(target => target.id);
+                    }
+                } else {
+                    for (const target of state.units) {
+                        if (target.defeated || target.fled || target.downed) continue;
+                        if (!isAreaTargetEligible(unit, target, skill, area)) continue;
+                        const result = getTheaterAreaTargets(state, unit, skill, target, { allowEmpty: true });
+                        if (!result.ok || !(result.targets || []).length) continue;
+                        primaries.push(target.id);
+                        byPrimary[target.id] = result.targets.map(entry => entry.id);
+                    }
+                }
+            } else if (area.origin === 'self') {
                 const result = getAreaTargets(state, unit, skill, { x: unit.x, y: unit.y }, { allowEmpty: true });
                 if (result.ok && (result.targets || []).length) {
                     primaries.push(unit.id);
@@ -4032,11 +5390,15 @@ export function describeUnitOptions(state, unit) {
             if (Object.keys(byPrimary).length) aoeTargets[skill.id] = byPrimary;
             continue;
         }
+        const skillRange = Number(skill.range) || 1;
         const options = state.units
             .filter(target => !target.defeated && !target.fled)
+            .filter(target => skill.kind === 'heal' || !target.downed)
             .filter(target => skill.kind === 'special' || canTarget(unit, target, skill.kind))
-            .filter(target => (unit.id === target.id ? 0 : chebyshev(unit, target)) <= (Number(skill.range) || 1))
-            .filter(target => skill.kind !== 'attack' || (Number(skill.range) || 1) <= 1 || hasLineOfSight(state, unit, target))
+            .filter(target => !state.theater || skill.kind !== 'attack' || skillRange > 1 || skill.spell
+                || (target.row || 'front') !== 'back' || !hasFrontlineScreen(state, target.side))
+            .filter(target => state.theater || (unit.id === target.id ? 0 : chebyshev(unit, target)) <= skillRange)
+            .filter(target => state.theater || skill.kind !== 'attack' || skillRange <= 1 || hasLineOfSight(state, unit, target))
             .map(target => target.id);
         skillTargets[skill.id] = options;
     }
@@ -4047,15 +5409,16 @@ export function describeUnitOptions(state, unit) {
         const range = Math.max(0, Number(item.range) || 0);
         itemTargets[item.id] = state.units
             .filter(target => !target.defeated && !target.fled)
+            .filter(target => item.kind === 'heal' || !target.downed)
             .filter(target => {
                 if (mode === 'enemy') return target.id !== unit.id && isHostile(unit.side, target.side);
                 if (mode === 'any') return true;
                 return isFriendly(unit.side, target.side);
             })
-            .filter(target => (unit.id === target.id ? 0 : chebyshev(unit, target)) <= range)
+            .filter(target => state.theater || (unit.id === target.id ? 0 : chebyshev(unit, target)) <= range)
             .map(target => target.id);
     }
-    return { reachableCells: reachable, attackTargets, skillTargets, itemTargets, aoeTargets };
+    return { reachableCells: reachable, attackTargets, skillTargets, itemTargets, aoeTargets, stabilizeTargets };
 }
 
 /**
@@ -4078,6 +5441,7 @@ export function buildAgentGameState(state, unitIds, catalog = state.actionCatalo
                 side: unit.side,
                 originalSide: unit.originalSide || unit.side,
                 classLabel: unit.classLabel,
+                row: unit.row || 'front',
                 x: unit.x,
                 y: unit.y,
                 hp: unit.hp,
@@ -4086,6 +5450,12 @@ export function buildAgentGameState(state, unitIds, catalog = state.actionCatalo
                 maxWillpower: unit.maxWillpower,
                 willpowerBroken: !!unit.willpowerBroken,
                 ac: getEffectiveAc(state, unit),
+                saves: unit.saves,
+                resistances: unit.resistances || [],
+                vulnerabilities: unit.vulnerabilities || [],
+                immunities: unit.immunities || [],
+                downed: !!unit.downed,
+                stabilized: !!unit.stabilized,
                 statuses: (unit.statuses || []).map(status => ({
                     label: status.label,
                     rounds: status.rounds,
@@ -4105,126 +5475,150 @@ export function buildAgentGameState(state, unitIds, catalog = state.actionCatalo
             };
         }
         return {
-        id: unit.id,
-        name: unit.name,
-        side: unit.side,
-        originalSide: unit.originalSide || unit.side,
-        sideChanged: !!unit.sideChanged,
-        classLabel: unit.classLabel,
-        x: unit.x,
-        y: unit.y,
-        hp: unit.hp,
-        maxHp: unit.maxHp,
-        willpower: unit.willpower,
-        maxWillpower: unit.maxWillpower,
-        willpowerSave: unit.willpowerSave,
-        willpowerBroken: !!unit.willpowerBroken,
-        willpowerOutcome: unit.willpowerOutcome || '',
-        defeatedBy: unit.defeatCause || '',
-        ac: getEffectiveAc(state, unit),
-        attackBonus: getEffectiveAttackBonus(state, unit),
-        spellAttackBonus: unit.spellAttackBonus ?? null,
-        spellSaveDC: unit.spellSaveDC ?? null,
-        attackRange: unit.attackRange,
-        damage: unit.damage,
-        attackResource: unit.attackResource || 'hp',
-        willpowerDamage: unit.willpowerDamage || '',
-        attackWillpowerOutcome: unit.attackWillpowerOutcome || 'defeat',
-        speed: unit.speed,
-        movementUsed: unit.movementUsed,
-        movementLeft: Math.max(0, (Number(unit.speed) || 0) - (Number(unit.movementUsed) || 0)),
-        actionUsed: unit.actionUsed,
-        bonusUsed: unit.bonusUsed,
-        defeated: unit.defeated,
-        fled: unit.fled,
-        defending: !!unit.defending || (unit.statuses || []).some(status => status.id === 'defending'),
-        statuses: (unit.statuses || []).map(status => ({
-            label: status.label,
-            rounds: status.rounds,
-            acBonus: status.acBonus,
-            attackBonus: status.attackBonus,
-            behavior: status.behavior || '',
-            stacks: status.stacks || 1,
-            damage: status.damage || '',
-            damageResource: status.damageResource || 'hp',
-            damageType: status.damageType || '',
-            durationMinutes: status.durationMinutes || 0,
-            permanent: status.permanent === true,
-        })),
-        spellSlots: Object.fromEntries(
-            Object.entries(unit.spellSlots || {}).map(([key, pool]) => [key, {
-                current: Math.max(0, Number(pool?.current) || 0),
-                max: Math.max(0, Number(pool?.max) || 0),
-            }]),
-        ),
-        stats: unit.stats,
-        initiative: unit.initiative,
-        skills: (unit.skills || []).filter(skill => !skill.passive && !skill.noncombat).map(skill => {
-            const resourceState = describeResource(skill, unit);
-            return {
+            id: unit.id,
+            name: unit.name,
+            side: unit.side,
+            originalSide: unit.originalSide || unit.side,
+            sideChanged: !!unit.sideChanged,
+            classLabel: unit.classLabel,
+            tier: unit.tier || 'soldier',
+            isBoss: !!unit.isBoss,
+            bossMeta: unit.bossMeta ? {
+                legendaryResistances: Number(unit.bossMeta.legendaryResistances) || 0,
+                maxLegendaryResistances: Number(unit.bossMeta.maxLegendaryResistances) || 0,
+                bloodiedTriggered: !!unit.bossMeta.bloodiedTriggered,
+                activeTelegraph: unit.bossMeta.activeTelegraph || null,
+            } : null,
+            row: unit.row || 'front',
+            x: unit.x,
+            y: unit.y,
+            hp: unit.hp,
+            maxHp: unit.maxHp,
+            willpower: unit.willpower,
+            maxWillpower: unit.maxWillpower,
+            willpowerSave: unit.willpowerSave,
+            willpowerBroken: !!unit.willpowerBroken,
+            willpowerOutcome: unit.willpowerOutcome || '',
+            defeatedBy: unit.defeatCause || '',
+            downed: !!unit.downed,
+            stabilized: !!unit.stabilized,
+            deathSaves: unit.deathSaves || { successes: 0, failures: 0 },
+            ac: getEffectiveAc(state, unit),
+            saves: unit.saves,
+            resistances: unit.resistances || [],
+            vulnerabilities: unit.vulnerabilities || [],
+            immunities: unit.immunities || [],
+            attackBonus: getEffectiveAttackBonus(state, unit),
+            apr: getUnitAttackSchedule(unit).length,
+            attacks: getUnitAttackSchedule(unit),
+            weaponName: unit.weaponName || '',
+            spellAttackBonus: unit.spellAttackBonus ?? null,
+            spellSaveDC: unit.spellSaveDC ?? null,
+            attackRange: unit.attackRange,
+            damage: unit.damage,
+            damageType: unit.damageType || '',
+            attackResource: unit.attackResource || 'hp',
+            willpowerDamage: unit.willpowerDamage || '',
+            attackWillpowerOutcome: unit.attackWillpowerOutcome || 'defeat',
+            speed: unit.speed,
+            movementUsed: unit.movementUsed,
+            movementLeft: getUnitMovementBudget(unit),
+            actionUsed: unit.actionUsed,
+            bonusUsed: unit.bonusUsed,
+            defeated: unit.defeated,
+            fled: unit.fled,
+            defending: !!unit.defending || (unit.statuses || []).some(status => status.id === 'defending'),
+            statuses: (unit.statuses || []).map(status => ({
+                label: status.label,
+                rounds: status.rounds,
+                acBonus: status.acBonus,
+                attackBonus: status.attackBonus,
+                behavior: status.behavior || '',
+                stacks: status.stacks || 1,
+                damage: status.damage || '',
+                damageResource: status.damageResource || 'hp',
+                damageType: status.damageType || '',
+                durationMinutes: status.durationMinutes || 0,
+                permanent: status.permanent === true,
+            })),
+            spellSlots: Object.fromEntries(
+                Object.entries(unit.spellSlots || {}).map(([key, pool]) => [key, {
+                    current: Math.max(0, Number(pool?.current) || 0),
+                    max: Math.max(0, Number(pool?.max) || 0),
+                }]),
+            ),
+            stats: unit.stats,
+            initiative: unit.initiative,
+            skills: (unit.skills || []).filter(skill => !skill.passive && !skill.noncombat).map(skill => {
+                const resourceState = describeResource(skill, unit);
+                return {
+                    id: skill.id,
+                    name: skill.name,
+                    kind: skill.kind,
+                    intent: skill.intent || skill.kind,
+                    utility: skill.utility === true,
+                    resource: skill.resource || 'hp',
+                    range: skill.range,
+                    area: skill.area || null,
+                    damage: skill.damage,
+                    damageType: skill.damageType || '',
+                    willpowerDamage: skill.willpowerDamage || '',
+                    willpowerOutcome: skill.willpowerOutcome || 'defeat',
+                    heal: skill.heal,
+                    slotLevel: skill.slotLevel,
+                    slotKey: skill.slotKey || '',
+                    spell: skill.spell === true,
+                    save: skill.save || '',
+                    saveDC: skill.saveDC ?? null,
+                    saveEffect: skill.saveEffect || '',
+                    telegraphed: skill.telegraphed === true,
+                    uses: resourceState.current,
+                    maxUses: resourceState.max,
+                    unlimited: resourceState.unlimited,
+                    usesLabel: resourceState.label,
+                    bonusAction: skill.bonusAction,
+                    description: skill.description,
+                    usable: hasUses(skill, unit),
+                    resolvable: skill.kind === 'special',
+                };
+            }),
+            passives: (unit.skills || []).filter(skill => skill.passive && !skill.noncombat).map(skill => ({
                 id: skill.id,
                 name: skill.name,
-                kind: skill.kind,
-                intent: skill.intent || skill.kind,
-                utility: skill.utility === true,
-                resource: skill.resource || 'hp',
-                range: skill.range,
-                area: skill.area || null,
-                damage: skill.damage,
-                willpowerDamage: skill.willpowerDamage || '',
-                willpowerOutcome: skill.willpowerOutcome || 'defeat',
-                heal: skill.heal,
-                slotLevel: skill.slotLevel,
-                slotKey: skill.slotKey || '',
-                spell: skill.spell === true,
-                save: skill.save || '',
-                uses: resourceState.current,
-                maxUses: resourceState.max,
-                unlimited: resourceState.unlimited,
-                usesLabel: resourceState.label,
-                bonusAction: skill.bonusAction,
-                description: skill.description,
-                usable: hasUses(skill, unit),
-                resolvable: skill.kind === 'special',
-            };
-        }),
-        passives: (unit.skills || []).filter(skill => skill.passive && !skill.noncombat).map(skill => ({
-            id: skill.id,
-            name: skill.name,
-            description: skill.description || '',
-            trigger: describePassiveTrigger(skill.trigger),
-            resolved: Array.isArray(skill.effectTemplate) && skill.effectTemplate.length > 0,
-        })),
-        items: (unit.items || []).map(item => {
-            const resourceState = describeResource(item, unit);
-            return {
-                id: item.id,
-                name: item.name,
-                kind: item.kind,
-                resource: item.resource || 'hp',
-                target: item.target || 'ally',
-                area: item.area || null,
-                uses: resourceState.current,
-                maxUses: resourceState.max,
-                unlimited: resourceState.unlimited,
-                usesLabel: resourceState.label,
-                amount: item.amount,
-                description: item.description,
-                usable: hasUses(item, unit),
-                resolvable: item.kind === 'special',
-            };
-        }),
-        ...(compact ? {} : {
-            inventory: (unit.inventory || []).slice(0, 24).map(entry => ({
-                name: entry.name,
-                description: entry.description,
-                equipped: !!entry.equipped,
-                section: entry.section,
-                rarity: entry.rarity,
-                quantity: entry.quantity,
+                description: skill.description || '',
+                trigger: describePassiveTrigger(skill.trigger),
+                resolved: Array.isArray(skill.effectTemplate) && skill.effectTemplate.length > 0,
             })),
-        }),
-        notes: unit.notes,
+            items: (unit.items || []).map(item => {
+                const resourceState = describeResource(item, unit);
+                return {
+                    id: item.id,
+                    name: item.name,
+                    kind: item.kind,
+                    resource: item.resource || 'hp',
+                    target: item.target || 'ally',
+                    area: item.area || null,
+                    uses: resourceState.current,
+                    maxUses: resourceState.max,
+                    unlimited: resourceState.unlimited,
+                    usesLabel: resourceState.label,
+                    amount: item.amount,
+                    description: item.description,
+                    usable: hasUses(item, unit),
+                    resolvable: item.kind === 'special',
+                };
+            }),
+            ...(compact ? {} : {
+                inventory: (unit.inventory || []).slice(0, 24).map(entry => ({
+                    name: entry.name,
+                    description: entry.description,
+                    equipped: !!entry.equipped,
+                    section: entry.section,
+                    rarity: entry.rarity,
+                    quantity: entry.quantity,
+                })),
+            }),
+            notes: unit.notes,
         };
     });
 
@@ -4236,10 +5630,12 @@ export function buildAgentGameState(state, unitIds, catalog = state.actionCatalo
             unitId: unit.id,
             name: unit.name,
             side: unit.side,
+            row: unit.row || 'front',
             reachableCells: options.reachableCells,
             attackTargets: options.attackTargets,
             skillTargets: options.skillTargets,
             itemTargets: options.itemTargets,
+            ...(options.stabilizeTargets.length ? { stabilizeTargets: options.stabilizeTargets } : {}),
             ...(Object.keys(options.aoeTargets).length ? { aoeTargets: options.aoeTargets } : {}),
             actionUsed: !!unit.actionUsed,
             bonusUsed: !!unit.bonusUsed,
@@ -4257,6 +5653,10 @@ export function buildAgentGameState(state, unitIds, catalog = state.actionCatalo
             round: state.round,
             phase: state.phase,
             turnStyle: state.turnStyle,
+            pacingPreset: normalizeCombatPacingPreset(state.rules?.pacingPreset),
+            engagementRange: state.engagementRange || '',
+            rosterSource: state.rosterSource || state.encounterSource || 'local',
+            shape: getEncounterShapeMeta(state),
         },
         grid: {
             rows: state.grid.rows,
@@ -4268,9 +5668,10 @@ export function buildAgentGameState(state, unitIds, catalog = state.actionCatalo
         rules: {
             movement: Number(state.rules?.movement) || TC_DEFAULT_MOVEMENT,
             allowFlee: state.rules?.allowFlee !== false,
+            pacingPreset: normalizeCombatPacingPreset(state.rules?.pacingPreset),
             victory: 'Defeat every enemy unit.',
-            defeat: 'All player units are defeated.',
-            willpower: 'Willpower is a morale pool. Ordinary attacks target HP only. Skills/items with resource "willpower" or "both" damage it. At 0 Willpower the unit breaks according to willpowerOutcome. Willpower recovers after combat.',
+            defeat: 'All player units are downed or defeated.',
+            willpower: 'Willpower is a morale pool. Ordinary attacks target HP only. Skills/items with resource "willpower" or "both" damage it. Standard Fort/Ref/Will save spells roll d20 + save vs Spell Save DC instead of draining Willpower. At 0 Willpower the unit breaks according to willpowerOutcome. Willpower recovers after combat.',
             area: 'Skills/items may include an "area" object. Choose a primary targetId from skillTargets; the engine centers the burst there and affects every eligible unit listed in aoeTargets. Never assume only the primary target is hit. Hostile areas exclude allies unless friendlyFire is true. Self-origin auras are centered on the caster.',
             actions: describeActionCatalog(catalog),
             actionTypes: getEnabledActions(catalog).map(entry => entry.type),
@@ -4302,6 +5703,11 @@ export function serializeAgentGameState(state, unitIds = []) {
  *   description?: string,
  *   location?: string,
  *   terrainTheme?: string,
+ *   engagementRange?: string,
+ *   rosterSource?: string,
+ *   pacingPreset?: string,
+ *   moraleEnabled?: boolean,
+ *   downedEnabled?: boolean,
  *   grid?: {rows:number, cols:number},
  *   terrainRows?: string[]|null,
  *   units?: object[],
@@ -4362,6 +5768,8 @@ export function createEncounterState(options = {}) {
         description: String(options.description || '').slice(0, 4000),
         location: String(options.location || '').slice(0, 200),
         terrainTheme: generated.theme,
+        engagementRange: String(options.engagementRange || '').toLowerCase(),
+        rosterSource: String(options.rosterSource || options.encounterSource || 'local'),
         turnStyle,
         grid: { rows: generated.rows, cols: generated.cols },
         terrain: generated.terrain,
@@ -4383,8 +5791,11 @@ export function createEncounterState(options = {}) {
             movement: clampIntOr(options.movement, TC_DEFAULT_MOVEMENT, 1, 24),
             allowFlee: options.allowFlee !== false,
             willpowerMaxPercent: clampIntOr(options.willpowerMaxPercent, 30, 10, 60),
+            pacingPreset: normalizeCombatPacingPreset(options.pacingPreset),
+            moraleEnabled: options.moraleEnabled !== false,
+            downedEnabled: options.downedEnabled !== false,
             victory: 'Defeat every enemy unit.',
-            defeat: 'All player units are defeated.',
+            defeat: 'All player units are downed or defeated.',
         },
         actionCatalog: Array.isArray(options.actionCatalog) && options.actionCatalog.length
             ? options.actionCatalog.map(entry => ({ ...entry }))
@@ -4399,9 +5810,14 @@ export function createEncounterState(options = {}) {
     addLog(state, 'start', `${state.title} begins${state.location ? ` at ${state.location}` : ''}. ${state.units.length} combatants deployed.`, null);
     if (state.turnStyle === 'initiative') {
         const order = state.initiativeOrder
-            .map(id => getUnitById(state, id))
+            .map(entryId => {
+                const unit = getUnitById(state, entryId);
+                if (!unit) return '';
+                return isBossExtraSlot(entryId)
+                    ? `${unit.name} [Boss Extra] (${Math.floor(unit.initiative / 2)})`
+                    : `${unit.name} (${unit.initiative})`;
+            })
             .filter(Boolean)
-            .map(unit => `${unit.name} (${unit.initiative})`)
             .join(' → ');
         addLog(state, 'initiative', `Initiative: ${order}.`, null);
         const active = getActiveUnit(state);
@@ -4423,7 +5839,7 @@ export function getPendingAgentUnitIds(state) {
     if (Array.isArray(state.pendingAgentUnitIds) && state.pendingAgentUnitIds.length) {
         return state.pendingAgentUnitIds.filter(id => {
             const unit = getUnitById(state, id);
-            return unit && !unit.defeated && !unit.fled && !unit.doneForRound && !isStunned(unit) && !isSurprisedThisRound(state, unit);
+            return unit && !unit.defeated && !unit.fled && !unit.downed && !unit.doneForRound && !isStunned(unit) && !isSurprisedThisRound(state, unit);
         });
     }
     if (state.turnStyle === 'phase') {
@@ -4440,7 +5856,7 @@ export function getPendingAgentUnitIds(state) {
 }
 
 /**
- * Hydrate a board saved before Willpower existed. Safe to call repeatedly.
+ * Hydrate a board saved before newer combat mechanics existed. Safe to call repeatedly.
  * @param {object} state
  * @returns {object}
  */
@@ -4448,10 +5864,16 @@ export function hydrateEncounterState(state) {
     if (!state || !Array.isArray(state.units)) return state;
     state.version = TC_VERSION;
     state.log = Array.isArray(state.log) ? state.log : [];
+    state.telegraphs = Array.isArray(state.telegraphs) ? state.telegraphs : [];
     state.actionCatalog = Array.isArray(state.actionCatalog) && state.actionCatalog.length
         ? state.actionCatalog
         : DEFAULT_TACTICAL_ACTION_CATALOG.map(entry => ({ ...entry }));
     state.rules = state.rules && typeof state.rules === 'object' ? state.rules : {};
+    state.rules.pacingPreset = normalizeCombatPacingPreset(state.rules.pacingPreset);
+    if (state.rules.moraleEnabled == null) state.rules.moraleEnabled = true;
+    if (state.rules.downedEnabled == null) state.rules.downedEnabled = true;
+    state.engagementRange = String(state.engagementRange || '').toLowerCase();
+    state.rosterSource = String(state.rosterSource || state.encounterSource || 'local');
     state.round = clampIntOr(state.round, 1, 1, 999);
     state.phase = ['player', 'enemy', 'ended'].includes(state.phase) ? state.phase : 'player';
     state.initiativeOrder = Array.isArray(state.initiativeOrder) ? state.initiativeOrder : [];
@@ -4481,7 +5903,7 @@ export function hydrateEncounterState(state) {
             const explicitSource = unit.maxWill ?? unit.maxWillpower;
             const explicit = explicitSource == null || String(explicitSource).trim() === '' ? NaN : Number(explicitSource);
             unit.maxWillpower = Number.isFinite(explicit)
-                ? clampInt(explicit, 0, 99)
+                ? clampInt(explicit, 0, 250)
                 : deriveMaxWillpower(unit.maxHp, unit.stats.wisMod, unit.willpowerSave, state.rules?.willpowerMaxPercent);
         }
         if (unit.willpower == null || String(unit.willpower).trim() === '' || !Number.isFinite(Number(unit.willpower))) {
@@ -4502,6 +5924,52 @@ export function hydrateEncounterState(state) {
         unit.defeatCause = unit.defeatCause || '';
         unit.incapacitated = !!unit.incapacitated;
         unit.surrendered = !!unit.surrendered;
+        unit.downed = !!unit.downed;
+        unit.stabilized = !!unit.stabilized;
+        unit.deathSaves = unit.deathSaves && typeof unit.deathSaves === 'object'
+            ? {
+                successes: clampInt(unit.deathSaves.successes, 0, 3),
+                failures: clampInt(unit.deathSaves.failures, 0, 5),
+            }
+            : { successes: 0, failures: 0 };
+        unit.dashBonus = Math.max(0, Number(unit.dashBonus) || 0);
+        unit.saves = unit.saves && typeof unit.saves === 'object'
+            ? {
+                fort: clampInt(unit.saves.fort ?? unit.stats.conMod ?? 0, -10, 30),
+                ref: clampInt(unit.saves.ref ?? unit.stats.dexMod ?? 0, -10, 30),
+                will: clampInt(unit.saves.will ?? unit.willpowerSave ?? unit.stats.wisMod ?? 0, -10, 30),
+            }
+            : {
+                fort: clampInt(unit.stats.conMod ?? 0, -10, 30),
+                ref: clampInt(unit.stats.dexMod ?? 0, -10, 30),
+                will: clampInt(unit.willpowerSave ?? unit.stats.wisMod ?? 0, -10, 30),
+            };
+        unit.resistances = Array.isArray(unit.resistances) ? unit.resistances.map(s => String(s).trim().toLowerCase()).filter(Boolean) : [];
+        unit.vulnerabilities = Array.isArray(unit.vulnerabilities) ? unit.vulnerabilities.map(s => String(s).trim().toLowerCase()).filter(Boolean) : [];
+        unit.immunities = Array.isArray(unit.immunities) ? unit.immunities.map(s => String(s).trim().toLowerCase()).filter(Boolean) : [];
+        unit.weaponName = String(unit.weaponName || '');
+        if (!Array.isArray(unit.attacks) || !unit.attacks.length) {
+            unit.attacks = getUnitAttackSchedule(unit);
+        }
+        unit.apr = clampIntOr(unit.apr, unit.attacks.length, 1, 3);
+        if (unit.row !== 'front' && unit.row !== 'back') {
+            unit.row = (Number(unit.attackRange) || 1) >= 3 ? 'back' : 'front';
+        }
+        unit.tier = normalizeEnemyTier(unit.tier) || inferEnemyTierFromStats(unit);
+        unit.isBoss = unit.isBoss === true || unit.tier === 'boss' || unit.tier === 'legendary';
+        if (unit.isBoss && (!unit.bossMeta || typeof unit.bossMeta !== 'object')) {
+            const charges = TC_ENEMY_TIERS[unit.tier]?.legendaryResistances ?? 2;
+            unit.bossMeta = {
+                legendaryResistances: charges,
+                maxLegendaryResistances: charges,
+                bloodiedTriggered: false,
+                extraActionUsedRound: 0,
+                activeTelegraph: null,
+            };
+        } else if (!unit.isBoss) {
+            unit.bossMeta = null;
+        }
+        unit.moraleCheckedRound = Number(unit.moraleCheckedRound) || 0;
         unit.transform = unit.transform && typeof unit.transform === 'object' ? unit.transform : null;
         unit.attackResource = normalizeWillpowerResource(unit.attackResource, 'hp');
         unit.willpowerDamage = String(unit.willpowerDamage ?? unit.willDamage ?? '');

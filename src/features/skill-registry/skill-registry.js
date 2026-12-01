@@ -41,7 +41,12 @@ export const MAX_REGISTRY_CLASSES = 80;
 const SKILL_TYPES = new Set(['spell', 'ability', 'item', 'trait', 'technique', 'class-feature']);
 const SKILL_KINDS = new Set(['attack', 'heal', 'buff', 'special']);
 const STATUS_RANK = { inferred: 0, confirmed: 1, resolved: 2, conflict: 3 };
-const SOURCE_RANK = { inferred: 0, memo: 1, global: 2, architect: 3, lorebook: 3, resolver: 4, manual: 5 };
+const SOURCE_RANK = { inferred: 0, memo: 1, global: 2, architect: 3, lorebook: 3, compiler: 4, resolver: 4, fallback: 2, manual: 5 };
+const CLASS_KINDS = new Set(['base', 'promotion', 'hybrid', 'discoverable', 'forced']);
+const CLASS_COMBAT_TIERS = new Set(['low', 'medium', 'high']);
+const CLASS_HIT_DICE = new Set(['d6', 'd8', 'd10', 'd12']);
+const CLASS_SAVES = new Set(['fort', 'ref', 'will']);
+const CLASS_UNLOCK_TIERS = ['novice', 'apprentice', 'adept', 'expert', 'mastered'];
 
 function cloneJson(value) {
     try { return JSON.parse(JSON.stringify(value)); } catch (_) { return value; }
@@ -362,6 +367,155 @@ export function normalizeSkillForm(raw, fallbackKey = '') {
     return form;
 }
 
+function normalizeClassSave(raw) {
+    const token = stringValue(raw, 20).trim().toLowerCase();
+    if (token === 'fort' || token === 'fortitude' || token === 'con') return 'fort';
+    if (token === 'ref' || token === 'reflex' || token === 'dex') return 'ref';
+    if (token === 'will' || token === 'willpower' || token === 'wis') return 'will';
+    return CLASS_SAVES.has(token) ? token : '';
+}
+
+function normalizeClassHitDie(raw) {
+    const token = stringValue(raw, 12).trim().toLowerCase().replace(/^1/, '');
+    if (token === '6' || token === 'd6') return 'd6';
+    if (token === '8' || token === 'd8') return 'd8';
+    if (token === '10' || token === 'd10') return 'd10';
+    if (token === '12' || token === 'd12') return 'd12';
+    return CLASS_HIT_DICE.has(token) ? token : 'd8';
+}
+
+function normalizeClassCombatTier(raw) {
+    const token = stringValue(raw, 16).trim().toLowerCase();
+    if (token === 'med') return 'medium';
+    return CLASS_COMBAT_TIERS.has(token) ? token : 'medium';
+}
+
+function normalizeClassParents(raw) {
+    const list = Array.isArray(raw) ? raw : [];
+    const seen = new Set();
+    const parents = [];
+    for (const item of list) {
+        const value = stringValue(item, 80).trim();
+        const key = normalizeSkillKey(value);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        parents.push(value);
+        if (parents.length >= 6) break;
+    }
+    return parents;
+}
+
+function normalizeClassProgression(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const rawSaves = Array.isArray(raw.favoredSaves) ? raw.favoredSaves : [];
+    const favoredSaves = [];
+    for (const item of rawSaves) {
+        const save = normalizeClassSave(item);
+        if (save && !favoredSaves.includes(save)) favoredSaves.push(save);
+        if (favoredSaves.length >= 3) break;
+    }
+    const rawStats = Array.isArray(raw.primaryStats) ? raw.primaryStats : [];
+    const primaryStats = [];
+    const seenStats = new Set();
+    for (const item of rawStats) {
+        const stat = stringValue(item, 16).trim().toUpperCase();
+        if (!stat || seenStats.has(stat)) continue;
+        seenStats.add(stat);
+        primaryStats.push(stat);
+        if (primaryStats.length >= 4) break;
+    }
+    const rowRaw = stringValue(raw.preferredRow, 12).trim().toLowerCase();
+    return {
+        combatTier: normalizeClassCombatTier(raw.combatTier),
+        hitDie: normalizeClassHitDie(raw.hitDie),
+        favoredSaves,
+        preferredRow: rowRaw === 'back' ? 'back' : 'front',
+        primaryStats,
+    };
+}
+
+function normalizeClassBonus(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const typeRaw = stringValue(raw.type, 20).trim().toLowerCase();
+    const type = (typeRaw === 'save' || typeRaw === 'saving_throw' || typeRaw === 'saving throw')
+        ? 'save'
+        : (typeRaw === 'skill' ? 'skill' : '');
+    if (!type) return null;
+    const target = type === 'save'
+        ? normalizeClassSave(raw.target)
+        : stringValue(raw.target, 60).trim();
+    if (!target) return null;
+    return {
+        type,
+        target,
+        value: clampInt(raw.value, 1, 2, 1),
+    };
+}
+
+function normalizeClassUnlockSkill(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const mech = raw.mechanics && typeof raw.mechanics === 'object' ? raw.mechanics : raw;
+    const explicitPassive = raw.passive === true || mech.passive === true || String(raw.intent || mech.intent || '').toLowerCase() === 'passive';
+    const hasActiveEffect = !!(
+        mech.damage
+        || mech.heal
+        || mech.willpowerDamage
+        || mech.willDamage
+        || ['attack', 'heal', 'buff'].includes(String(mech.kind || '').toLowerCase())
+        || (mech.maxUses != null && Number(mech.maxUses) > 0)
+    );
+    const prepared = {
+        ...raw,
+        active: raw.active === true || (!explicitPassive && hasActiveEffect),
+    };
+    return normalizeSkillRegistryEntry(prepared);
+}
+
+function normalizeClassUnlocks(raw) {
+    const unlocks = {
+        novice: null,
+        apprentice: null,
+        adept: null,
+        expert: null,
+        mastered: null,
+    };
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return unlocks;
+    for (const tier of CLASS_UNLOCK_TIERS) {
+        const tierRaw = raw[tier];
+        if (!tierRaw || typeof tierRaw !== 'object' || Array.isArray(tierRaw)) continue;
+        const skill = normalizeClassUnlockSkill(tierRaw.skill);
+        const bonus = normalizeClassBonus(tierRaw.bonus);
+        const capstoneTrial = stringValue(tierRaw.capstoneTrial, 300).trim();
+        if (!skill && !bonus && !capstoneTrial) continue;
+        const entry = {};
+        if (skill) entry.skill = skill;
+        if (bonus) entry.bonus = bonus;
+        if (capstoneTrial) entry.capstoneTrial = capstoneTrial;
+        unlocks[tier] = entry;
+    }
+    return unlocks;
+}
+
+function normalizePromotionSeeds(raw) {
+    if (!Array.isArray(raw)) return [];
+    const seen = new Set();
+    const seeds = [];
+    for (const item of raw) {
+        if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+        const name = stringValue(item.name, 80).trim();
+        const key = normalizeSkillKey(name);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        seeds.push({
+            name,
+            condition: stringValue(item.condition, 240).trim(),
+            brief: stringValue(item.brief || item.description, 240).trim(),
+        });
+        if (seeds.length >= 4) break;
+    }
+    return seeds;
+}
+
 /**
  * @param {any} raw
  * @param {string} [fallbackKey]
@@ -371,14 +525,32 @@ export function normalizeSkillClass(raw, fallbackKey = '') {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const name = stringValue(raw.name || titleFromKey(fallbackKey), 80).trim();
     if (!name) return null;
+    const kindRaw = stringValue(raw.kind, 20).trim().toLowerCase();
+    const kind = CLASS_KINDS.has(kindRaw) ? kindRaw : 'base';
+    const progression = normalizeClassProgression(raw.progression);
+    const unlocks = normalizeClassUnlocks(raw.unlocks);
+    const promotionSeeds = normalizePromotionSeeds(raw.promotionSeeds);
+    const compiled = raw.compiled === true || (raw.compiled !== false && stringValue(raw.source, 20).toLowerCase() === 'compiler');
+    const explicitSkillIds = Array.isArray(raw.skillIds)
+        ? raw.skillIds.map(id => stringValue(id, 80).trim()).filter(Boolean)
+        : [];
+    const unlockSkillNames = CLASS_UNLOCK_TIERS
+        .map(tier => unlocks[tier]?.skill?.name || '')
+        .filter(Boolean);
+    const skillIds = [...new Set([...explicitSkillIds, ...unlockSkillNames])].slice(0, 80);
     return {
         id: slugifySkill(raw.id || fallbackKey || name, 'class'),
         name,
-        brief: stringValue(raw.brief || raw.description, 400),
+        brief: stringValue(raw.brief || raw.description, 400).trim(),
+        kind,
+        parents: normalizeClassParents(raw.parents),
+        lewdCompatible: raw.lewdCompatible === true,
+        progression,
+        unlocks,
+        promotionSeeds,
+        compiled,
         tags: normalizeTags(raw.tags),
-        skillIds: Array.isArray(raw.skillIds)
-            ? raw.skillIds.map(id => stringValue(id, 80).trim()).filter(Boolean).slice(0, 80)
-            : [],
+        skillIds,
         source: stringValue(raw.source || 'memo', 20).toLowerCase(),
         owners: normalizeOwners(raw.owners),
         updatedAt: clampInt(raw.updatedAt, 0, Number.MAX_SAFE_INTEGER, 0),
@@ -504,15 +676,137 @@ export function mergeSkillRegistries(primary, secondary) {
             out.classes[classKey] = cls;
             continue;
         }
-        existing.aliases = existing.aliases || [];
-        existing.skillIds = [...new Set([...(existing.skillIds || []), ...(cls.skillIds || [])])].slice(0, 80);
-        existing.owners = mergeOwners(existing.owners, cls.owners);
-        if (!existing.brief && cls.brief) existing.brief = cls.brief;
-        if (!existing.source && cls.source) existing.source = cls.source;
-        existing.updatedAt = Math.max(Number(existing.updatedAt) || 0, Number(cls.updatedAt) || 0);
+        mergeClassCardData(existing, cls, { force: false });
     }
     out.updatedAt = Math.max(Number(out.updatedAt) || 0, Number(incoming.updatedAt) || 0, Date.now());
     return out;
+}
+
+function mergeClassCardData(existing, incoming, options = {}) {
+    const force = options.force === true;
+    const upgradeFromUncompiled = !existing.compiled && incoming.compiled === true;
+    const downgradeBlocked = existing.compiled === true && !incoming.compiled && !force;
+
+    existing.aliases = existing.aliases || [];
+    existing.skillIds = [...new Set([...(existing.skillIds || []), ...(incoming.skillIds || [])])].slice(0, 80);
+    existing.owners = mergeOwners(existing.owners, incoming.owners);
+    existing.tags = [...new Set([...(existing.tags || []), ...(incoming.tags || [])])].slice(0, 24);
+    existing.parents = normalizeClassParents([...(existing.parents || []), ...(incoming.parents || [])]);
+
+    if (force) {
+        if (incoming.name) existing.name = incoming.name;
+        if (incoming.brief) existing.brief = incoming.brief;
+        existing.kind = incoming.kind || existing.kind || 'base';
+        existing.parents = normalizeClassParents(incoming.parents);
+        existing.lewdCompatible = incoming.lewdCompatible === true;
+        existing.progression = incoming.progression ? cloneJson(incoming.progression) : null;
+        existing.unlocks = cloneJson(incoming.unlocks || normalizeClassUnlocks(null));
+        existing.promotionSeeds = cloneJson(incoming.promotionSeeds || []);
+        existing.compiled = incoming.compiled === true;
+        existing.source = incoming.source || existing.source;
+    } else if (upgradeFromUncompiled) {
+        if (incoming.brief) existing.brief = incoming.brief;
+        existing.kind = incoming.kind || existing.kind || 'base';
+        existing.lewdCompatible = existing.lewdCompatible === true || incoming.lewdCompatible === true;
+        if (incoming.progression) existing.progression = cloneJson(incoming.progression);
+        existing.unlocks = cloneJson(incoming.unlocks || normalizeClassUnlocks(null));
+        if (incoming.promotionSeeds?.length) existing.promotionSeeds = cloneJson(incoming.promotionSeeds);
+        existing.compiled = true;
+        if ((SOURCE_RANK[incoming.source] || 0) >= (SOURCE_RANK[existing.source] || 0)) {
+            existing.source = incoming.source;
+        }
+    } else if (!downgradeBlocked) {
+        if (!existing.brief && incoming.brief) existing.brief = incoming.brief;
+        if (existing.kind === 'base' && incoming.kind && incoming.kind !== 'base') existing.kind = incoming.kind;
+        if (!existing.lewdCompatible && incoming.lewdCompatible === true) existing.lewdCompatible = true;
+        if (!existing.progression && incoming.progression) existing.progression = cloneJson(incoming.progression);
+        existing.unlocks = existing.unlocks || normalizeClassUnlocks(null);
+        for (const tier of CLASS_UNLOCK_TIERS) {
+            if (!existing.unlocks[tier] && incoming.unlocks?.[tier]) {
+                existing.unlocks[tier] = cloneJson(incoming.unlocks[tier]);
+            }
+        }
+        if (!(existing.promotionSeeds?.length) && incoming.promotionSeeds?.length) {
+            existing.promotionSeeds = cloneJson(incoming.promotionSeeds);
+        }
+        if ((SOURCE_RANK[incoming.source] || 0) > (SOURCE_RANK[existing.source] || 0)) {
+            existing.source = incoming.source;
+        }
+    } else {
+        // Never downgrade a compiled Class Card with an uncompiled skeleton.
+        if (!existing.brief && incoming.brief) existing.brief = incoming.brief;
+    }
+
+    const unlockSkillNames = CLASS_UNLOCK_TIERS
+        .map(tier => existing.unlocks?.[tier]?.skill?.name || '')
+        .filter(Boolean);
+    existing.skillIds = [...new Set([...(existing.skillIds || []), ...unlockSkillNames])].slice(0, 80);
+    existing.updatedAt = Math.max(Number(existing.updatedAt) || 0, Number(incoming.updatedAt) || 0);
+    return existing;
+}
+
+/**
+ * Find a class entry (minimal skeleton or compiled Class Card) by name or id.
+ * @param {Record<string, any>|object} settingsOrRegistry
+ * @param {string} nameOrId
+ * @returns {object|null}
+ */
+export function findSkillClass(settingsOrRegistry, nameOrId) {
+    const registry = registryFrom(settingsOrRegistry);
+    const slug = slugifySkill(nameOrId, '');
+    if (!slug) return null;
+    if (registry.classes[slug]) return registry.classes[slug];
+    const nameKey = normalizeSkillKey(nameOrId);
+    for (const cls of Object.values(registry.classes || {})) {
+        if (!cls) continue;
+        if (slugifySkill(cls.id, '') === slug || normalizeSkillKey(cls.name) === nameKey) {
+            return cls;
+        }
+        if (Array.isArray(cls.aliases) && cls.aliases.some(alias => normalizeSkillKey(alias) === nameKey)) {
+            return cls;
+        }
+    }
+    return null;
+}
+
+/**
+ * Insert or merge a class entry (minimal or compiled Class Card) without
+ * downgrading an existing compiled card unless `options.force` is true.
+ * @param {Record<string, any>|object} settingsOrRegistry
+ * @param {any} rawClass
+ * @param {{ force?: boolean }} [options]
+ * @returns {{ entry: object|null, created: boolean, changed: boolean }}
+ */
+export function upsertSkillClass(settingsOrRegistry, rawClass, options = {}) {
+    if (!settingsOrRegistry || typeof settingsOrRegistry !== 'object') {
+        return { entry: null, created: false, changed: false };
+    }
+    const registry = isNormalizedRegistry(settingsOrRegistry)
+        ? settingsOrRegistry
+        : ensureSkillRegistry(settingsOrRegistry);
+    const cls = normalizeSkillClass(rawClass);
+    if (!cls) return { entry: null, created: false, changed: false };
+    const now = Date.now();
+    cls.updatedAt = cls.updatedAt || now;
+    const key = slugifySkill(cls.id || cls.name, 'class');
+    const existing = registry.classes[key] || findSkillClass(registry, cls.name);
+    if (!existing) {
+        if (Object.keys(registry.classes).length >= MAX_REGISTRY_CLASSES) {
+            const oldest = Object.entries(registry.classes)
+                .filter(([, item]) => !item?.compiled)
+                .sort((a, b) => Number(a[1]?.updatedAt || 0) - Number(b[1]?.updatedAt || 0))[0];
+            if (oldest) delete registry.classes[oldest[0]];
+            else return { entry: null, created: false, changed: false };
+        }
+        registry.classes[key] = cls;
+        registry.updatedAt = now;
+        return { entry: cls, created: true, changed: true };
+    }
+    const before = JSON.stringify(existing);
+    mergeClassCardData(existing, cls, { force: options.force === true });
+    existing.updatedAt = now;
+    registry.updatedAt = now;
+    return { entry: existing, created: false, changed: before !== JSON.stringify(existing) };
 }
 
 /**

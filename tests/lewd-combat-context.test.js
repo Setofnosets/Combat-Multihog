@@ -9,9 +9,16 @@ import {
     createLewdEncounterFromContext,
     isLewdStartLatched,
     markLewdResolutionDelivered,
+    parseBenchedPartyNames,
     resolveLewdControlMode,
     resolveLewdStartMode,
 } from '../src/features/lewd-combat/lewd-combat-context.js';
+import {
+    DEFAULT_LEWD_AGENT_PROMPT,
+    DEFAULT_LEWD_INFERENCE_PROMPT,
+    DEFAULT_LEWD_OUTCOME_PROMPT,
+    DEFAULT_LEWD_PROSE_PROMPT,
+} from '../src/features/lewd-combat/lewd-combat-prompts.js';
 import {
     hydrateLewdState,
     serializeLewdState,
@@ -650,5 +657,154 @@ Body: A strange flipper and a soul.
             expect(copy.arousal).toBe(participant.arousal);
             expect(copy.poise).toBe(participant.poise);
         }
+    });
+
+    it('parses [BENCHED PARTY] names across full, compact, and command formats', () => {
+        const memo = `[BENCHED PARTY]
+Gareth (Fighter): 30/38 HP
+Willpower: 12/12
+Status: Benched (investigating the docks)
+- Mira (Rogue): Status: Benched (at the inn)
+[BENCH] Torin — scouting ahead
+[UNBENCH] Bran
+[/BENCHED PARTY]`;
+        expect(parseBenchedPartyNames(memo)).toEqual(['Gareth', 'Mira', 'Torin']);
+    });
+
+    it('excludes [BENCHED PARTY] members from default candidates even with a [LEWD] profile unless explicitly named', () => {
+        const benchedMemo = `[CHARACTER]
+Aria: 24/24 HP | AC 14
+Attr: STR 10 DEX 14 CON 12 INT 10 WIS 12 CHA 16
+[/CHARACTER]
+
+[PARTY]
+- Bran: 18/18 HP | AC 13
+- Gareth: 30/38 HP | AC 16
+[/PARTY]
+
+[BENCHED PARTY]
+Gareth (Fighter): 30/38 HP
+Willpower: 12/12
+Status: Benched (stayed back at the inn)
+[/BENCHED PARTY]
+
+[LEWD]
+- Aria: role=switch | stamina=4/4
+- Gareth: role=dominant | stamina=5/5 | limits=marking
+[/LEWD]`;
+        const settings = makeSettings({ currentMemo: benchedMemo });
+        const context = collectLewdContext(settings, { chatId: 'bench-chat' });
+
+        expect(context.benchedNames).toContain('Gareth');
+        expect(candidate(context, 'Aria')).toBeTruthy();
+        expect(candidate(context, 'Bran')).toBeTruthy();
+        // Gareth is benched and must not be pulled into default candidates.
+        expect(candidate(context, 'Gareth')).toBeNull();
+
+        // Explicit naming still honors direct player intent, retains profile, and warns.
+        const explicit = createLewdEncounterFromContext(settings, { chatId: 'bench-chat' }, {
+            participantNames: ['Aria', 'Gareth'],
+            seed: 'bench-explicit',
+        });
+        const gareth = explicit.state.participants.find(entry => entry.name === 'Gareth');
+        expect(gareth).toBeTruthy();
+        expect(gareth.profile.role).toBe('dominant');
+        expect(gareth.profile.limits).toContain('marking');
+        expect(explicit.warnings.some(msg => /benched party member "Gareth"/i.test(msg))).toBe(true);
+
+        // Strict presence / allowBenched:false refuses to pull benched characters in.
+        expect(() => createLewdEncounterFromContext(settings, { chatId: 'bench-chat' }, {
+            participantNames: ['Aria', 'Gareth'],
+            strictPresence: true,
+            seed: 'bench-strict',
+        })).toThrow(/at least two active participants/i);
+    });
+
+    it('excludes absent [LEWD]-only and absent card characters when scene context establishes presence', () => {
+        const sceneMemo = `[CHARACTER]
+Aria: 24/24 HP | AC 14
+[/CHARACTER]
+
+[PARTY]
+- Bran: 18/18 HP | AC 13
+[/PARTY]
+
+[LEWD]
+- Aria: role=switch | stamina=4/4
+- Nyx: role=dominant | stamina=3/3
+- OldFlame: role=submissive | stamina=3/3
+[/LEWD]`;
+        const settings = makeSettings({ currentMemo: sceneMemo });
+        const ctx = {
+            chatId: 'scene-presence-chat',
+            name1: 'Aria',
+            name2: 'AbsentCard',
+            chat: [
+                { is_user: false, mes: 'In the candlelit study, Nyx pours wine for Aria and Bran.' },
+            ],
+        };
+
+        const context = collectLewdContext(settings, ctx);
+        expect(candidate(context, 'Aria')?.present).toBe(true);
+        expect(candidate(context, 'Bran')?.present).toBe(true);
+        expect(candidate(context, 'Nyx')?.present).toBe(true);
+        expect(candidate(context, 'OldFlame')).toBeNull();
+        expect(candidate(context, 'AbsentCard')).toBeNull();
+        expect(context.absentNames).toEqual(expect.arrayContaining(['OldFlame', 'AbsentCard']));
+    });
+
+    it('strictly prefers present participants, recognizes scene NPCs, and drops phantom partners with warnings', () => {
+        const settings = makeSettings({ currentMemo: MEMO_NO_COMBAT });
+        const ctx = {
+            chatId: 'phantom-chat',
+            name1: 'Aria',
+            chat: [
+                { is_user: false, mes: 'Lyra leans across the tavern booth, challenging Aria while Bran watches.' },
+            ],
+        };
+
+        // Lyra appears in the scene excerpt (even without a memo block): accepted as scene-present.
+        const sceneNpc = createLewdEncounterFromContext(settings, ctx, {
+            participantNames: ['Aria', 'Lyra'],
+            seed: 'scene-npc-seed',
+        });
+        expect(sceneNpc.state.participants.map(p => p.name).sort()).toEqual(['Aria', 'Lyra']);
+        expect(sceneNpc.warnings.some(msg => /unestablished/i.test(msg))).toBe(false);
+
+        // Phantom partner alongside >= 2 present participants is dropped with a warning.
+        const pruned = createLewdEncounterFromContext(settings, ctx, {
+            participantNames: ['Aria', 'Bran', 'Phantom Stranger'],
+            spectatorNames: ['Ghost Watcher'],
+            seed: 'phantom-prune-seed',
+        });
+        expect(pruned.state.participants.map(p => p.name).sort()).toEqual(['Aria', 'Bran']);
+        expect(pruned.warnings.some(msg => /Ignored unestablished participant "Phantom Stranger"/i.test(msg))).toBe(true);
+        expect(pruned.warnings.some(msg => /Ignored unestablished spectator "Ghost Watcher"/i.test(msg))).toBe(true);
+
+        // Explicit sceneRoster strictly enforces roster membership and refuses phantom fabrication.
+        const rosterOnly = createLewdEncounterFromContext(settings, { chatId: 'roster-chat' }, {
+            sceneRoster: ['Aria', 'Bran'],
+            participantNames: ['Aria', 'Bran', 'Invented Partner'],
+            seed: 'roster-seed',
+        });
+        expect(rosterOnly.state.participants.map(p => p.name).sort()).toEqual(['Aria', 'Bran']);
+        expect(rosterOnly.warnings.some(msg => /Invented Partner/i.test(msg))).toBe(true);
+
+        expect(() => createLewdEncounterFromContext(settings, { chatId: 'roster-chat' }, {
+            sceneRoster: ['Aria', 'Bran'],
+            participantNames: ['Aria', 'Invented Partner'],
+            seed: 'roster-reject-seed',
+        })).toThrow(/at least two active participants/i);
+    });
+
+    it('ships present-participant discipline rules in all Lewd Combat prompts', () => {
+        expect(DEFAULT_LEWD_AGENT_PROMPT).toContain('[BENCHED PARTY]');
+        expect(DEFAULT_LEWD_AGENT_PROMPT).toMatch(/present/i);
+        expect(DEFAULT_LEWD_PROSE_PROMPT).toContain('[BENCHED PARTY]');
+        expect(DEFAULT_LEWD_PROSE_PROMPT).toMatch(/unestablished partners/i);
+        expect(DEFAULT_LEWD_INFERENCE_PROMPT).toContain('[BENCHED PARTY]');
+        expect(DEFAULT_LEWD_INFERENCE_PROMPT).toMatch(/present participants/i);
+        expect(DEFAULT_LEWD_OUTCOME_PROMPT).toContain('[BENCHED PARTY]');
+        expect(DEFAULT_LEWD_OUTCOME_PROMPT).toMatch(/present participants/i);
     });
 });

@@ -2383,6 +2383,22 @@ function formatValueToCurrency(totalCp, detectedCurrency) {
                         <select id="rt-cr-class" class="text_pole rt-cr-input" style="width:100%;"></select>
                         <input id="rt-cr-class-other" class="text_pole rt-cr-input" type="text" placeholder="Describe your custom class…" style="display:none; margin-top:3px; width:100%;" />
                     </div>
+                    <div class="rt-cr-row rt-cr-class-system-row">
+                        <div class="rt-cr-field" style="width:100%; display:flex; flex-direction:column; gap:4px;">
+                            <label style="display:flex; align-items:center; gap:5px; cursor:pointer; font-size:0.88em; font-weight:normal;">
+                                <input type="checkbox" id="rt-cr-class-system-cb" ${obSettings.classSystemEnabled === true ? 'checked' : ''} />
+                                <span>Dynamic Class System (Optional)</span>
+                                <span class="rt-cr-help-icon" title="Tracks your starting class mastery (0–100), auto-compiles a Class Card with tiered unlocks and promotion paths, and adds a [CLASS_SYSTEM] Codex card.">?</span>
+                            </label>
+                            <div id="rt-cr-class-system-lewd-wrap" style="padding-left:20px; display:${obSettings.classSystemEnabled === true ? 'flex' : 'none'}; align-items:center; gap:5px;">
+                                <label style="display:flex; align-items:center; gap:5px; cursor:pointer; font-size:0.84em; font-weight:normal; opacity:0.9;">
+                                    <input type="checkbox" id="rt-cr-class-system-lewd-cb" ${obSettings.classSystemAllowLewdClasses === true ? 'checked' : ''} />
+                                    <span>Allow Adult/Seduction/Transformation Classes</span>
+                                    <span class="rt-cr-help-icon" title="Independent opt-in toggle for seductive, courtesan, corruption, or transformative class archetypes and forced-class hybrids (separate from combat modes).">?</span>
+                                </label>
+                            </div>
+                        </div>
+                    </div>
                     <div class="rt-cr-row">
                         <div class="rt-cr-field">
                             <label class="rt-cr-label">Traits</label>
@@ -2753,6 +2769,10 @@ function formatValueToCurrency(totalCp, detectedCurrency) {
             </button>
         ` : '';
 
+        const classCodexBtn = tag === 'CLASS_SYSTEM'
+            ? `<button type="button" class="rt-class-codex-btn" data-open-class-codex="1" title="Open Dynamic Class Codex">📜 Codex</button>`
+            : '';
+
         const partyCompactBtn = tag === 'PARTY' ? renderPartyCompactButton(isPartyCompact) : '';
 
         const fullViewBtn = NO_PAGINATE.has(renderType) ? '' : `
@@ -2796,6 +2816,7 @@ function formatValueToCurrency(totalCp, detectedCurrency) {
                 <div class="rt-section-header-right">
                     ${totalValueBadge}
                     ${personaFromCharBtn}
+                    ${classCodexBtn}
                     ${partyCompactBtn}
                     ${detachBtn}
                     ${fullViewBtn}
@@ -2825,12 +2846,16 @@ function formatValueToCurrency(totalCp, detectedCurrency) {
         )).join('');
         if (!memberBodies) return '';
 
+        const classCodexBtn = tags.includes('CLASS_SYSTEM')
+            ? `<button type="button" class="rt-class-codex-btn" data-open-class-codex="1" title="Open Dynamic Class Codex">📜 Codex</button>`
+            : '';
         const partyCompactBtn = tags.includes('PARTY') ? renderPartyCompactButton(loadPartyCompact()) : '';
 
         return `<div class="rt-section-card rt-display-group-card${isCollapsed ? ' rt-collapsed' : ''}" data-tag="${key}" data-display-group-id="${escapeHtml(group.id)}">
             <div class="rt-section-header" data-tag="${key}">
                 <span>${escapeHtml(group.icon)} ${escapeHtml(group.name)}</span>
                 <div class="rt-section-header-right">
+                    ${classCodexBtn}
                     ${partyCompactBtn}
                     <span class="rt-item-count">${tags.length} ${tags.length === 1 ? 'module' : 'modules'}</span>
                     <span class="rt-collapse-icon">${isCollapsed ? '&#9656;' : '&#9662;'}</span>

@@ -22,6 +22,28 @@ import {
     isShallowCharacterCard,
     normalizeListedCharacterCard,
 } from './src/state/character-cards.js';
+import {
+    createEmptyClassSystemState,
+    setClassSystemState,
+} from './src/features/class-system/class-system-store.js';
+import {
+    buildFallbackClassCard,
+    compileClassCardWithAgent,
+} from './src/features/class-system/class-system-compiler.js';
+import { syncClassLoadoutToRegistry } from './src/features/class-system/class-system-engine.js';
+import {
+    buildClassSystemMemoBlock,
+    replaceClassSystemBlock,
+    syncClassSkillsIntoMemo,
+} from './src/features/class-system/class-system-memo.js';
+import { syncClassSystemSettingsUi } from './src/features/class-system/class-system-ui.js';
+import {
+    ensureSkillRegistry,
+    normalizeSkillKey,
+    slugifySkill,
+    upsertSkillClass,
+} from './src/features/skill-registry/skill-registry.js';
+import { scheduleSkillLorebookMirror } from './src/features/skill-registry/skill-lorebook.js';
 
 /**
  * sendDirectPrompt already refuses memo commits after a chat switch, but callers
@@ -37,6 +59,159 @@ function assertDirectPromptOwned(result, label = 'Character generation') {
         throw new Error(`${label} stopped because the active chat changed or the request was cancelled.`);
     }
     throw new Error(result?.message || `${label} failed — State Model returned no character sheet. Check your API connection.`);
+}
+
+function extractStartingClassFromMemo(memo) {
+    const src = String(memo || '');
+    const charMatch = src.match(/\[CHARACTER\]([\s\S]*?)\[\/CHARACTER\]/i);
+    if (!charMatch) return '';
+    const body = charMatch[1].replace(/<[^>]+>/g, '').trim();
+    const classLine = body.match(/(?:^|\n)\s*(?:-\s*)?Class\s*[:|]\s*([^\n|\[\(<]+)/i);
+    if (classLine && classLine[1]) {
+        const cleaned = classLine[1]
+            .replace(/\(\([^)]*\)\)/g, '')
+            .replace(/\s*\((?:level|lvl|lv\.?)\s*\d+[^)]*\)\s*$/i, '')
+            .replace(/\s+(?:level|lvl|lv\.?)\s*\d+\s*$/i, '')
+            .trim();
+        if (cleaned && !/^(unknown|none|n\/a)$/i.test(cleaned)) return cleaned;
+    }
+    const firstLine = body.split('\n')[0]?.trim() || '';
+    const paren = firstLine.match(/^[^(\n:]{1,60}\(\s*([^)\n]{2,80}?)\s*\)\s*:/);
+    if (paren && paren[1]) {
+        const cleaned = paren[1]
+            .replace(/^(?:level|lvl|lv\.?)\s*\d+\s+/i, '')
+            .replace(/\s*(?:,|·|-)?\s*(?:level|lvl|lv\.?)\s*\d+$/i, '')
+            .trim();
+        if (cleaned && !/^(unknown|none|n\/a)$/i.test(cleaned)) return cleaned;
+    }
+    return '';
+}
+
+/**
+ * Seed Dynamic Class System state and auto-compile the starting Class Card
+ * immediately after character creation (both Quick Start and full creator).
+ * Respects chat-switch ownership via `canCommit` and falls back deterministically
+ * if the LLM compiler is offline.
+ *
+ * @param {{
+ *   settings?: Record<string, any>,
+ *   chatId?: string,
+ *   canCommit?: () => boolean,
+ *   fallbackClassName?: string,
+ *   charName?: string,
+ *   genre?: string,
+ *   setting?: string,
+ * }} [opts]
+ * @returns {Promise<{ ok: boolean, skipped?: boolean, className?: string, classCard?: object|null, state?: object|null }>}
+ */
+export async function initializeClassSystemForNewCharacter(opts = {}) {
+    const settings = opts.settings || getSettings();
+    const chatId = String(opts.chatId || getActiveChatId() || '').trim();
+    const canCommit = typeof opts.canCommit === 'function' ? opts.canCommit : () => true;
+    if (!settings || settings.classSystemEnabled !== true || !chatId || !canCommit()) {
+        return { ok: false, skipped: true };
+    }
+
+    const memo = String(settings.currentMemo || '');
+    const className = extractStartingClassFromMemo(memo) || String(opts.fallbackClassName || '').trim();
+    if (!className) {
+        return { ok: false, skipped: true };
+    }
+
+    const ownerName = String(opts.charName || '').trim() || 'Player';
+    const owners = [{ type: 'character', name: ownerName }];
+    const registry = ensureSkillRegistry(settings);
+
+    let classCard = null;
+    try {
+        const compiled = await compileClassCardWithAgent(
+            className,
+            {
+                setting: String(opts.setting || opts.genre || '').trim(),
+                recentNarrative: memo.slice(0, 1200),
+                owners,
+                existingClasses: Object.values(registry.classes || {}).map(c => c?.name).filter(Boolean),
+            },
+            settings,
+            { force: false },
+        );
+        if (compiled?.ok && compiled.classCard) {
+            classCard = compiled.classCard;
+        }
+    } catch (_) {
+        classCard = null;
+    }
+
+    if (!canCommit()) {
+        return { ok: false, skipped: true };
+    }
+
+    if (!classCard) {
+        classCard = buildFallbackClassCard(className, {
+            allowLewdClasses: settings.classSystemAllowLewdClasses === true,
+            owners,
+        });
+    }
+    if (classCard) {
+        upsertSkillClass(settings, classCard, { force: false });
+    }
+
+    const state = createEmptyClassSystemState(chatId, classCard?.name || className);
+    if (Array.isArray(classCard?.promotionSeeds) && classCard.promotionSeeds.length) {
+        if (!state.roster || typeof state.roster !== 'object') {
+            state.roster = { promotions: [], hybrids: [], discoverables: [] };
+        }
+        for (const seed of classCard.promotionSeeds) {
+            const seedName = String(seed?.name || '').trim();
+            if (!seedName) continue;
+            const seedId = slugifySkill(seedName, '');
+            if (!seedId || seedId === state.activeClassId) continue;
+            const exists = state.roster.promotions.some(
+                item => item.classId === seedId || normalizeSkillKey(item.name) === normalizeSkillKey(seedName),
+            );
+            if (exists) continue;
+            state.roster.promotions.push({
+                id: seedId,
+                name: seedName,
+                classId: seedId,
+                condition: String(seed?.condition || `Master ${state.activeClassName} and prove yourself worthy.`).trim().slice(0, 240),
+                parents: [state.activeClassName],
+                status: 'available',
+                reason: '',
+                fromClassId: state.activeClassId,
+                addedAt: Date.now(),
+            });
+        }
+    }
+
+    const syncRes = syncClassLoadoutToRegistry(settings, state, ownerName);
+    const persisted = setClassSystemState(settings, chatId, state) || state;
+
+    const latestRegistry = ensureSkillRegistry(settings);
+    const classBlock = buildClassSystemMemoBlock(persisted, latestRegistry);
+    if (classBlock) {
+        let nextMemo = replaceClassSystemBlock(String(settings.currentMemo || ''), classBlock);
+        if (!settings.modules || settings.modules.abilities !== false) {
+            nextMemo = syncClassSkillsIntoMemo(nextMemo, syncRes.loadout);
+        }
+        settings.currentMemo = nextMemo;
+    }
+
+    try { saveSettings(); } catch (_) { /* non-fatal */ }
+    if (settings.chatLinkEnabled) {
+        try { saveChatState(chatId); } catch (_) { /* non-fatal */ }
+    }
+    try { scheduleSkillLorebookMirror(settings, { chatId }); } catch (_) { /* non-fatal */ }
+    try { globalThis._rpgUpdateUIMemo?.(settings.currentMemo); } catch (_) { /* non-fatal */ }
+    try { refreshRenderedView?.(); } catch (_) { /* non-fatal */ }
+    try { syncClassSystemSettingsUi({ getSettings }); } catch (_) { /* non-fatal */ }
+
+    return {
+        ok: true,
+        className: persisted.activeClassName,
+        classCard,
+        state: persisted,
+    };
 }
 
 const _CR_CLASS_LISTS = {
@@ -319,6 +494,23 @@ export async function generateQuickStartCharacter(opts) {
     }
 
     const extractedName = extractCharNameFromMemo(memoAfter);
+    if (s2.classSystemEnabled === true && ownsChat() && typeof initializeClassSystemForNewCharacter === 'function') {
+        try {
+            await initializeClassSystemForNewCharacter({
+                settings: s2,
+                chatId: passChatId,
+                canCommit: ownsChat,
+                fallbackClassName: className,
+                charName: extractedName,
+                genre,
+            });
+        } catch (csErr) {
+            console.warn('[Character Creator] Quick Start Class System init failed (non-fatal):', csErr);
+        }
+        if (!ownsChat()) {
+            throw new Error('Character generation stopped because the active chat changed or the request was cancelled.');
+        }
+    }
     return { charName: extractedName || 'My Character', passChatId };
 }
 
@@ -378,6 +570,8 @@ export function collectCharacterCreatorDraft(panel) {
         combatScalingGuide: !!/** @type {HTMLInputElement} */ (panel.querySelector('#rt-cr-combat-guide-cb'))?.checked,
         class: classSelect?.value ?? '__story__',
         classOther: /** @type {HTMLInputElement} */ (panel.querySelector('#rt-cr-class-other'))?.value ?? '',
+        classSystemEnabled: !!/** @type {HTMLInputElement} */ (panel.querySelector('#rt-cr-class-system-cb'))?.checked,
+        classSystemAllowLewdClasses: !!/** @type {HTMLInputElement} */ (panel.querySelector('#rt-cr-class-system-lewd-cb'))?.checked,
         traits: /** @type {HTMLTextAreaElement} */ (panel.querySelector('#rt-cr-traits'))?.value ?? '',
         abilities: /** @type {HTMLTextAreaElement} */ (panel.querySelector('#rt-cr-abilities'))?.value ?? '',
         background: /** @type {HTMLInputElement} */ (panel.querySelector('#rt-cr-background'))?.value ?? '',
@@ -424,6 +618,19 @@ export function applyCharacterCreatorDraft(panel, draft, populateClasses) {
         classOther.value = draft.classOther ?? '';
         classOther.style.display = classSelect?.value === '__other__' ? 'block' : 'none';
     }
+    const classSysCb = /** @type {HTMLInputElement|null} */ (panel.querySelector('#rt-cr-class-system-cb'));
+    const classSysLewdCb = /** @type {HTMLInputElement|null} */ (panel.querySelector('#rt-cr-class-system-lewd-cb'));
+    const classSysLewdWrap = /** @type {HTMLElement|null} */ (panel.querySelector('#rt-cr-class-system-lewd-wrap'));
+    const currentSettings = getSettings();
+    const classSysOn = draft.classSystemEnabled !== undefined
+        ? !!draft.classSystemEnabled
+        : currentSettings.classSystemEnabled === true;
+    const classSysLewdOn = draft.classSystemAllowLewdClasses !== undefined
+        ? !!draft.classSystemAllowLewdClasses
+        : currentSettings.classSystemAllowLewdClasses === true;
+    if (classSysCb) classSysCb.checked = classSysOn;
+    if (classSysLewdCb) classSysLewdCb.checked = classSysLewdOn;
+    if (classSysLewdWrap) classSysLewdWrap.style.display = classSysOn ? 'flex' : 'none';
     setVal('#rt-cr-traits', draft.traits);
     setVal('#rt-cr-abilities', draft.abilities);
     setVal('#rt-cr-background', draft.background);
@@ -472,6 +679,12 @@ export function resetCharacterCreatorFields(panel, populateClasses) {
     if (classSelect) classSelect.value = '__story__';
     const classOther = /** @type {HTMLInputElement|null} */ (panel.querySelector('#rt-cr-class-other'));
     if (classOther) { classOther.value = ''; classOther.style.display = 'none'; }
+    const classSysCbReset = /** @type {HTMLInputElement|null} */ (panel.querySelector('#rt-cr-class-system-cb'));
+    const classSysLewdCbReset = /** @type {HTMLInputElement|null} */ (panel.querySelector('#rt-cr-class-system-lewd-cb'));
+    const classSysLewdWrapReset = /** @type {HTMLElement|null} */ (panel.querySelector('#rt-cr-class-system-lewd-wrap'));
+    if (classSysCbReset) classSysCbReset.checked = s.classSystemEnabled === true;
+    if (classSysLewdCbReset) classSysLewdCbReset.checked = s.classSystemAllowLewdClasses === true;
+    if (classSysLewdWrapReset) classSysLewdWrapReset.style.display = s.classSystemEnabled === true ? 'flex' : 'none';
     setVal('#rt-cr-traits', '');
     setVal('#rt-cr-abilities', '');
     setVal('#rt-cr-background', '');
@@ -537,6 +750,9 @@ export function showCharacterRollPanel(el) {
     const levelSelect = /** @type {HTMLSelectElement|null} */ (panel.querySelector('#rt-cr-level'));
     const classSelect = /** @type {HTMLSelectElement|null} */ (panel.querySelector('#rt-cr-class'));
     const classOther  = /** @type {HTMLInputElement|null}  */ (panel.querySelector('#rt-cr-class-other'));
+    const classSysCb  = /** @type {HTMLInputElement|null}  */ (panel.querySelector('#rt-cr-class-system-cb'));
+    const classSysLewdCb = /** @type {HTMLInputElement|null} */ (panel.querySelector('#rt-cr-class-system-lewd-cb'));
+    const classSysLewdWrap = /** @type {HTMLElement|null}  */ (panel.querySelector('#rt-cr-class-system-lewd-wrap'));
 
     function populateClasses(genre) {
         if (!classSelect) return;
@@ -563,6 +779,10 @@ export function showCharacterRollPanel(el) {
         const combatGuideCbInit = /** @type {HTMLInputElement|null} */ (panel.querySelector('#rt-cr-combat-guide-cb'));
         if (combatGuideCbInit) combatGuideCbInit.checked = s.onboardingUseCombatScalingGuide !== false;
     }
+    // Always reflect live settings for the optional Dynamic Class System toggles.
+    if (classSysCb) classSysCb.checked = s.classSystemEnabled === true;
+    if (classSysLewdCb) classSysLewdCb.checked = s.classSystemAllowLewdClasses === true;
+    if (classSysLewdWrap) classSysLewdWrap.style.display = s.classSystemEnabled === true ? 'flex' : 'none';
 
     const nameInput = /** @type {HTMLInputElement|null} */ (panel.querySelector('#rt-cr-name'));
     const randomNameBtn = panel.querySelector('#rt-cr-random-name');
@@ -603,6 +823,25 @@ export function showCharacterRollPanel(el) {
         classSelect._crBound = true;
         classSelect.addEventListener('change', () => {
             if (classOther) classOther.style.display = classSelect.value === '__other__' ? 'block' : 'none';
+        });
+    }
+    if (classSysCb && !classSysCb._crBound) {
+        classSysCb._crBound = true;
+        classSysCb.addEventListener('change', () => {
+            const st = getSettings();
+            st.classSystemEnabled = !!classSysCb.checked;
+            if (classSysLewdWrap) classSysLewdWrap.style.display = st.classSystemEnabled ? 'flex' : 'none';
+            saveSettings();
+            syncClassSystemSettingsUi({ getSettings });
+        });
+    }
+    if (classSysLewdCb && !classSysLewdCb._crBound) {
+        classSysLewdCb._crBound = true;
+        classSysLewdCb.addEventListener('change', () => {
+            const st = getSettings();
+            st.classSystemAllowLewdClasses = !!classSysLewdCb.checked;
+            saveSettings();
+            syncClassSystemSettingsUi({ getSettings });
         });
     }
 
@@ -760,9 +999,13 @@ async function handleCharRollGenerate(el, panel) {
     const gearTier       = gearTierEl?.value || s.onboardingGearTier || 'auto';
     const combatGuideCb  = /** @type {HTMLInputElement|null} */ (panel.querySelector('#rt-cr-combat-guide-cb'));
     const useCombatScalingGuide = combatGuideCb ? !!combatGuideCb.checked : (s.onboardingUseCombatScalingGuide !== false);
+    const classSysCb     = /** @type {HTMLInputElement|null} */ (panel.querySelector('#rt-cr-class-system-cb'));
+    const classSysLewdCb = /** @type {HTMLInputElement|null} */ (panel.querySelector('#rt-cr-class-system-lewd-cb'));
     s.onboardingLevel = levelRawVal === 'none' ? 'none' : level;
     s.onboardingGearTier = gearTier;
     if (combatGuideCb) s.onboardingUseCombatScalingGuide = useCombatScalingGuide;
+    if (classSysCb) s.classSystemEnabled = !!classSysCb.checked;
+    if (classSysLewdCb) s.classSystemAllowLewdClasses = !!classSysLewdCb.checked;
     saveSettings();
     const classSelect    = /** @type {HTMLSelectElement|null} */ (panel.querySelector('#rt-cr-class'));
     const classRaw       = classSelect?.value || '__story__';
@@ -803,6 +1046,27 @@ async function handleCharRollGenerate(el, panel) {
         });
         assertDirectPromptOwned(result);
         if (!ownsChat()) return;
+
+        const postSettings = getSettings();
+        if (postSettings.classSystemEnabled === true) {
+            try {
+                const formClass = classRaw === '__other__'
+                    ? classOtherVal
+                    : (classRaw && classRaw !== '__story__' ? classRaw : '');
+                await initializeClassSystemForNewCharacter({
+                    settings: postSettings,
+                    chatId: passChatId,
+                    canCommit: ownsChat,
+                    fallbackClassName: formClass,
+                    charName: extractCharNameFromMemo(postSettings.currentMemo) || nameVal,
+                    genre,
+                    setting: cardSnippet || genre,
+                });
+            } catch (csErr) {
+                console.warn('[Character Creator] Class System init failed (non-fatal):', csErr);
+            }
+            if (!ownsChat()) return;
+        }
 
         if (wantPlayerCard || wantStPersona) {
             const s2 = getSettings();

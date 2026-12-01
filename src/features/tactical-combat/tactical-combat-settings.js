@@ -202,7 +202,7 @@ function syncStatus(settings = depsRef?.settings) {
 function syncControls(settings) {
     if (!settings) return;
     setValue(el('rpg_tactical_combat_grid_preset'), settings.tacticalCombatGridPreset || '15x15');
-    setValue(el('rpg_tactical_combat_turn_style'), settings.tacticalCombatTurnStyle || 'phase');
+    setValue(el('rpg_tactical_combat_turn_style'), settings.tacticalCombatTurnStyle || 'initiative');
     setValue(el('rpg_tactical_combat_terrain_theme'), settings.tacticalCombatTerrainTheme || 'auto');
     setValue(el('rpg_tactical_combat_terrain_density'), settings.tacticalCombatTerrainDensity ?? 35);
     const densityValue = el('rpg_tactical_combat_terrain_density_value');

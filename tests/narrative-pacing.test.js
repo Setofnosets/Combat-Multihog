@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { buildNarrativeModeTags, buildNarrativePacingSection } from '../src/state/narrative-pacing.js';
+import {
+    buildCombatPacingHint,
+    buildNarrativeModeTags,
+    buildNarrativePacingSection,
+    hasInjectableNarrativePacing,
+} from '../src/state/narrative-pacing.js';
 
 describe('Narrator Configuration pacing', () => {
     it('offers Shorter Outputs directly below Normal in both configuration surfaces', () => {
@@ -58,5 +63,40 @@ describe('Narrator Configuration pacing', () => {
         expect(result).not.toContain('<output_length>');
         expect(result).not.toContain('<high_agency_mode_on>');
         expect(result).not.toContain('short-to moderate-length');
+    });
+
+    it('returns mode-tailored combat pacing hints via buildCombatPacingHint', () => {
+        expect(buildCombatPacingHint('shorter_outputs')).toContain('one round');
+        expect(buildCombatPacingHint('shorter_outputs')).toContain('concise');
+        expect(buildCombatPacingHint('high_agency')).toContain('telegraph');
+        expect(buildCombatPacingHint('high_agency')).toContain('one round');
+        expect(buildCombatPacingHint('downtime')).toContain('de-escalation');
+        expect(buildCombatPacingHint('normal')).toContain('established present combatants');
+        expect(buildCombatPacingHint('unknown_mode')).toBe(buildCombatPacingHint('normal'));
+    });
+
+    it('injects combat-aware hints when inCombat or includeCombatHints is set without breaking default callers', () => {
+        expect(hasInjectableNarrativePacing('normal')).toBe(false);
+        expect(hasInjectableNarrativePacing('normal', { inCombat: true })).toBe(true);
+        expect(hasInjectableNarrativePacing('normal', { includeCombatHints: true })).toBe(true);
+        expect(hasInjectableNarrativePacing('shorter_outputs')).toBe(true);
+
+        const shorterCombat = buildNarrativeModeTags('shorter_outputs', { inCombat: true });
+        expect(shorterCombat).toContain('<output_length>');
+        expect(shorterCombat).toContain(buildCombatPacingHint('shorter_outputs'));
+
+        const agencyCombat = buildNarrativePacingSection('high_agency', { includeCombatHints: true });
+        expect(agencyCombat).toContain('<high_agency_mode_on>');
+        expect(agencyCombat).toContain(buildCombatPacingHint('high_agency'));
+        expect(agencyCombat).not.toContain('- Voice:');
+
+        const downtimeCombat = buildNarrativePacingSection('downtime', { inCombat: true });
+        expect(downtimeCombat).toContain('<slice_of_life_mode_on>');
+        expect(downtimeCombat).toContain(buildCombatPacingHint('downtime'));
+
+        const normalCombat = buildNarrativePacingSection('normal', { inCombat: true });
+        expect(normalCombat).toContain('<combat_pacing_mode>');
+        expect(normalCombat).toContain(buildCombatPacingHint('normal'));
+        expect(normalCombat).not.toContain('<output_length>');
     });
 });

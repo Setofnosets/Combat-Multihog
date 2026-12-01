@@ -1696,6 +1696,8 @@ export function stripPromptInjectionsFromUserText(text, opts = {}) {
     raw = raw.replace(/<high_agency_mode_on>[\s\S]*?<\/high_agency_mode_on>[ \t]*\n?/gi, '');
     raw = raw.replace(/<output_length>[\s\S]*?<\/output_length>[ \t]*\n?/gi, '');
     raw = raw.replace(/<slice_of_life_mode_on>[\s\S]*?<\/slice_of_life_mode_on>[ \t]*\n?/gi, '');
+    raw = raw.replace(/<combat_pacing_mode>[\s\S]*?<\/combat_pacing_mode>[ \t]*\n?/gi, '');
+    raw = raw.replace(/<class_system>[\s\S]*?<\/class_system>[ \t]*\n?/gi, '');
     raw = raw.replace(/\[PLAYER_CHARACTER\][\s\S]*?\[\/PLAYER_CHARACTER\][ \t]*\n?/gi, '');
     raw = raw.replace(/\[NPC_RELATIONS\][\s\S]*?\[\/NPC_RELATIONS\][ \t]*\n?/gi, '');
     raw = raw.replace(/\[[A-Z_]+\][\s\S]*?\[\/[A-Z_]+\]/g, '');
@@ -1717,6 +1719,8 @@ export function stripCyoaAndPacingInjections(text) {
     raw = raw.replace(/<high_agency_mode_on>[\s\S]*?<\/high_agency_mode_on>[ \t]*\n?/gi, '');
     raw = raw.replace(/<output_length>[\s\S]*?<\/output_length>[ \t]*\n?/gi, '');
     raw = raw.replace(/<slice_of_life_mode_on>[\s\S]*?<\/slice_of_life_mode_on>[ \t]*\n?/gi, '');
+    raw = raw.replace(/<combat_pacing_mode>[\s\S]*?<\/combat_pacing_mode>[ \t]*\n?/gi, '');
+    raw = raw.replace(/<class_system>[\s\S]*?<\/class_system>[ \t]*\n?/gi, '');
     return raw.replace(/\n{3,}/g, '\n\n').trim();
 }
 

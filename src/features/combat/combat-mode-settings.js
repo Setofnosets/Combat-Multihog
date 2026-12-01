@@ -24,6 +24,7 @@ import {
     bindLewdCombatSettings,
     syncLewdCombatSettingsUi,
 } from '../lewd-combat/lewd-combat-settings.js';
+import { normalizeCombatPacingPreset } from '../tactical-combat/tactical-combat-constants.js';
 
 export { syncLewdCombatSettingsUi };
 
@@ -212,6 +213,10 @@ export function syncCombatModeSettingsUi(deps = depsRef) {
     setCombatStyle(settings, resolved);
     const select = el('rpg_combat_style');
     if (select) select.value = resolved;
+    const pacingPreset = normalizeCombatPacingPreset(settings.combatPacingPreset);
+    settings.combatPacingPreset = pacingPreset;
+    const pacingSelect = el('rpg_combat_pacing_preset');
+    if (pacingSelect) pacingSelect.value = pacingPreset;
     syncPanes(resolved);
     refreshCombatEncountersUi(settings);
     syncLewdCombatSettingsUi(settings);
@@ -240,6 +245,15 @@ export function bindCombatModeSettings(deps) {
             }
             pendingStyle = null;
             applyStyle(settings, next);
+        });
+    }
+    const pacingSelect = el('rpg_combat_pacing_preset');
+    if (pacingSelect && !bound) {
+        pacingSelect.addEventListener('change', () => {
+            const nextPreset = normalizeCombatPacingPreset(pacingSelect.value);
+            settings.combatPacingPreset = nextPreset;
+            pacingSelect.value = nextPreset;
+            try { depsRef?.saveSettings?.(); } catch (_) { /* boot */ }
         });
     }
     if (!bound) bindClearButton(settings);

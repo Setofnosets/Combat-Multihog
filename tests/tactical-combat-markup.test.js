@@ -214,7 +214,7 @@ describe('tactical combat markup', () => {
         state.actionCatalog = state.actionCatalog.map(entry => entry.type === 'attack' ? { ...entry, label: 'Strike' } : entry);
         const html = buildTacticalCombatMarkup(state, { selectedUnitId: 'pc-1' });
         expect(html).toContain('⚔</span>Strike');
-        expect(html).toContain('title="Make one weapon or cantrip attack against a target in range."');
+        expect(html).toContain('title="Make your weapon or cantrip attack sequence (1–3 attacks per APR) against a target in range."');
     });
 
     it('is safe against model-authored HTML in names and descriptions', () => {

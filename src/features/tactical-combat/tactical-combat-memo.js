@@ -63,6 +63,9 @@ function statusLine(unit) {
         }
         return 'Defeated';
     }
+    if (unit?.downed) {
+        return unit.stabilized ? 'Unconscious (Stabilized)' : 'Unconscious (Dying)';
+    }
     if (unit?.fled) return unit.willpowerBroken ? 'Fled (Willpower broken)' : 'Fled';
     if (unit?.willpowerBroken) return 'Willpower broken';
     return formatStatusLine(unit?.statuses || []);
@@ -132,6 +135,16 @@ function formatSpellModifier(value) {
     return `${n >= 0 ? '+' : ''}${n}`;
 }
 
+function formatAttackSchedule(unit) {
+    const schedule = Array.isArray(unit?.attacks) && unit.attacks.length
+        ? unit.attacks.slice(0, 3)
+        : [{ bonus: numberOr(unit?.attackBonus, 0) }];
+    const count = schedule.length;
+    const countLabel = `${count} ${count === 1 ? 'attack' : 'attacks'}`;
+    const bonuses = schedule.map(entry => formatSpellModifier(entry?.bonus ?? unit?.attackBonus ?? 0)).join('/');
+    return `${countLabel}, ${bonuses}`;
+}
+
 function buildUnitBlock(unit) {
     const name = cleanText(unit?.name || 'Combatant').slice(0, 80);
     const hp = Math.max(0, numberOr(unit?.hp, 0));
@@ -139,9 +152,9 @@ function buildUnitBlock(unit) {
     const willpower = Math.max(0, numberOr(unit?.willpower, 0));
     const maxWillpower = Math.max(0, numberOr(unit?.maxWillpower, willpower || 0));
     const ac = Math.max(1, numberOr(unit?.ac, 12));
-    const attackBonus = numberOr(unit?.attackBonus, 0);
     const damage = cleanText(unit?.damage || '1d6');
     const damageType = cleanText(unit?.damageType || '');
+    const weaponName = cleanText(unit?.weaponName || 'Attack');
     const attackSuffix = unit?.attackResource === 'willpower'
         ? ' [Willpower]'
         : unit?.attackResource === 'both' ? ' [HP+Willpower]' : '';
@@ -158,12 +171,35 @@ function buildUnitBlock(unit) {
     const lines = [
         `${name}: ${hp}/${maxHp} HP`,
         `Willpower: ${willpower}/${maxWillpower}`,
-        `Att/def: ${spellPrefix}Attack (1 attack, ${attackBonus >= 0 ? '+' : ''}${attackBonus} / ${damage}${damageType ? ` ${damageType}` : ''}${attackSuffix}) | Armor (AC: ${ac})`,
+        `Att/def: ${spellPrefix}${weaponName} (${formatAttackSchedule(unit)} / ${damage}${damageType ? ` ${damageType}` : ''}${attackSuffix}) | Armor (AC: ${ac})`,
     ];
+    if (unit?.saves && typeof unit.saves === 'object') {
+        const fort = formatSpellModifier(unit.saves.fort ?? 0);
+        const ref = formatSpellModifier(unit.saves.ref ?? 0);
+        const will = formatSpellModifier(unit.saves.will ?? unit.willpowerSave ?? 0);
+        lines.push(`Saves: Fort ${fort}, Ref ${ref}, Will ${will}`);
+    }
+    const affinityParts = [];
+    if (Array.isArray(unit?.resistances) && unit.resistances.length) {
+        affinityParts.push(`Resist: ${unit.resistances.join(', ')}`);
+    }
+    if (Array.isArray(unit?.immunities) && unit.immunities.length) {
+        affinityParts.push(`Immune: ${unit.immunities.join(', ')}`);
+    }
+    if (Array.isArray(unit?.vulnerabilities) && unit.vulnerabilities.length) {
+        affinityParts.push(`Vulnerable: ${unit.vulnerabilities.join(', ')}`);
+    }
+    if (affinityParts.length) lines.push(affinityParts.join(' | '));
     const abilities = abilityLine(unit);
     if (abilities) lines.push(`Abilities: ${abilities}`);
     for (const spellLine of spellLines(unit)) lines.push(spellLine);
-    if (unit?.notes) lines.push(`Other: ${cleanText(unit.notes).slice(0, 300)}`);
+    const otherParts = [];
+    if (unit?.tier && !new RegExp(`\\b${unit.tier}\\b`, 'i').test(String(unit?.notes || ''))) {
+        const tierLabel = unit.tier.charAt(0).toUpperCase() + unit.tier.slice(1);
+        otherParts.push(`${tierLabel} Tier`);
+    }
+    if (unit?.notes) otherParts.push(cleanText(unit.notes).slice(0, 300));
+    if (otherParts.length) lines.push(`Other: ${otherParts.join(' — ').slice(0, 340)}`);
     lines.push(`Status: ${statusLine(unit)}`);
     return lines.join('\n');
 }

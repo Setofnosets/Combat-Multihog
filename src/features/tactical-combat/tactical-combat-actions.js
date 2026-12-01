@@ -192,8 +192,15 @@ export function normalizeCombatAction(raw) {
             if (x == null || y == null) return { action: null, error: 'Item targetCell needs integer x and y.' };
             action.targetCell = { x, y };
         }
+    } else if (type === 'stabilize') {
+        const targetId = String(raw.targetId || raw.target || '').trim();
+        if (!targetId) return { action: null, error: 'Stabilize action is missing targetId.' };
+        action.targetId = targetId;
+    } else if (type === 'switch_row') {
+        const row = String(raw.row || '').trim().toLowerCase();
+        if (row === 'front' || row === 'back') action.row = row;
     }
-    // defend / wait / flee need no extra fields.
+    // dash / defend / wait / flee need no extra fields.
     return { action, error: '' };
 }
 

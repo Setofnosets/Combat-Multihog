@@ -162,8 +162,103 @@ function resolveChatId(collected, ctx, options) {
     return '';
 }
 
+const BENCHED_STAT_LINE_RX = /^(?:willpower|combat|gear|proficiencies|attr|attributes?|saves|skills|key\s+skills|traits|abilities|spells|hd|hit\s+dice|status|other|species|body|lewd|desires|sensitive|sensitivity|limits|notes?|att\/def|resist|immune|vulnerable|tier)\s*:/i;
+
+function asNameList(value) {
+    if (!Array.isArray(value)) return [];
+    return value.map(entry => text(entry)).filter(Boolean);
+}
+
+function stripClassSuffix(rawName) {
+    return text(rawName).replace(/\s*\([^)]*\)\s*$/, '').trim();
+}
+
+function appearsInSceneExcerpt(sceneHaystack, name) {
+    const needle = text(name).toLowerCase();
+    if (!sceneHaystack || !needle) return false;
+    if (needle.length <= 2) {
+        const escaped = needle.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+        return new RegExp(`\\b${escaped}\\b`, 'i').test(sceneHaystack);
+    }
+    return sceneHaystack.includes(needle);
+}
+
+function unitHasBenchedStatus(unit) {
+    if (!unit || typeof unit !== 'object') return false;
+    if (unit.benched === true) return true;
+    const status = String(unit.status ?? unit.notes ?? '');
+    return /\bbenched\b/i.test(status);
+}
+
+/**
+ * Extract character names listed inside `[BENCHED PARTY] ... [/BENCHED PARTY]`
+ * memo blocks (full stat entries, compact status lines, or `[BENCH]` commands).
+ * Pure: reads memo text and returns deduplicated display names.
+ *
+ * @param {string} memo
+ * @returns {string[]}
+ */
+export function parseBenchedPartyNames(memo) {
+    const source = String(memo ?? '');
+    if (!source) return [];
+    const names = [];
+    const seen = new Set();
+    const pushName = (raw) => {
+        const cleaned = stripClassSuffix(
+            String(raw ?? '')
+                .replace(/^[-*+•–—]\s*/, '')
+                .replace(/:\s*$/, '')
+                .trim(),
+        );
+        const key = normalizeLewdName(cleaned);
+        if (!key || seen.has(key)) return;
+        seen.add(key);
+        names.push(cleaned);
+    };
+
+    const blockRx = /\[BENCHED\s+PARTY\]([\s\S]*?)\[\/BENCHED\s+PARTY\]/gi;
+    let match;
+    while ((match = blockRx.exec(source)) !== null) {
+        const body = match[1] || '';
+        for (const rawLine of body.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            if (/^\[UNBENCH\]/i.test(line)) continue;
+            const benchCmd = line.match(/^\[BENCH\]\s*(.+)$/i);
+            if (benchCmd) {
+                const beforeReason = benchCmd[1].split(/\s+[—–-]{1,2}\s+/)[0];
+                pushName(beforeReason);
+                continue;
+            }
+            const stripped = line.replace(/^[-*+•–—]\s*/, '').trim();
+            if (!stripped || BENCHED_STAT_LINE_RX.test(stripped)) continue;
+            const hpHeader = stripped.match(/^(.+?):\s*[+-]?[\d,]+(?:\/[\d,]+)?\s*HP\b/i);
+            if (hpHeader) {
+                pushName(hpHeader[1]);
+                continue;
+            }
+            const statusHeader = stripped.match(/^(.+?)(?:\s*:\s*|\s+[—–-]{1,2}\s+)Status\s*:/i);
+            if (statusHeader) {
+                pushName(statusHeader[1]);
+                continue;
+            }
+            if (!stripped.includes(':')) {
+                const beforeReason = stripped.split(/\s+[—–-]{1,2}\s+/)[0];
+                pushName(beforeReason);
+            }
+        }
+    }
+    return names;
+}
+
 /**
  * Read the roster and profiles for a lewd board.
+ *
+ * Presence hygiene: `[BENCHED PARTY]` companions are never pulled into default
+ * candidates unless explicitly named (and allowed). When scene context
+ * (`sceneExcerpt` or `sceneRoster` / `presentNames`) is present, absent
+ * `[LEWD]`-only or session-card characters are similarly held out of default
+ * candidates so only physically present scene participants surface by default.
  *
  * @param {Record<string, any>} settings
  * @param {object} [ctx] SillyTavern context (`name1`, `name2`, `chat`, …)
@@ -176,8 +271,15 @@ function resolveChatId(collected, ctx, options) {
  *   controlMode: 'auto'|'player-all'|'ai-others',
  *   playerNames: string[],
  *   profiles: Record<string, object>,
+ *   profileSources: string[],
  *   units: object[],
  *   candidates: object[],
+ *   benchedNames: string[],
+ *   absentNames: string[],
+ *   presentNames: string[],
+ *   sceneRoster: string[],
+ *   benchedCandidates: object[],
+ *   absentCandidates: object[],
  *   warnings: string[],
  * }}
  */
@@ -231,14 +333,56 @@ export function collectLewdContext(settings = {}, ctx = {}, options = {}) {
         }
     }
 
+    // Track `[BENCHED PARTY]` members so benched companions are never pulled in
+    // as active scene candidates by accident. Benched wins over duplicate `[PARTY]` rows.
+    const benchedNameByKey = new Map();
+    const registerBenchedName = (rawName) => {
+        const clean = stripClassSuffix(rawName);
+        const key = normalizeLewdName(clean);
+        if (key && !benchedNameByKey.has(key)) benchedNameByKey.set(key, clean);
+    };
+    for (const name of parseBenchedPartyNames(sourceMemo)) registerBenchedName(name);
+    for (const name of asNameList(options.benchedNames)) registerBenchedName(name);
+
+    const activePlayerUnits = [];
+    const benchedUnits = [];
+    playerUnits.forEach((unit, index) => {
+        if (!unit) return;
+        const key = unitKey(unit);
+        const isMainPlayer = index === 0 && (unit.isPlayer === true || (personaKey && key === personaKey));
+        if (!isMainPlayer && (benchedNameByKey.has(key) || unitHasBenchedStatus(unit))) {
+            registerBenchedName(unit.name);
+            benchedUnits.push(unit);
+            return;
+        }
+        activePlayerUnits.push(unit);
+    });
+    playerUnits = activePlayerUnits;
+
+    const allParsedUnits = [...playerUnits, ...allies, ...enemies, ...benchedUnits].filter(Boolean);
     const units = [...playerUnits, ...allies, ...enemies].filter(Boolean);
     const profiles = parseLewdProfiles(sourceMemo, settings, {
-        units,
+        units: allParsedUnits,
         cards: cardMap,
         lorebookText,
     });
 
-    const candidates = [];
+    const explicitKeys = new Set(
+        [...asNameList(options.participantNames), ...asNameList(options.spectatorNames)]
+            .map(normalizeLewdName)
+            .filter(Boolean),
+    );
+    const sceneRosterList = [...asNameList(options.sceneRoster), ...asNameList(options.presentNames)];
+    const sceneRoster = [];
+    const sceneRosterKeys = new Set();
+    for (const name of sceneRosterList) {
+        const key = normalizeLewdName(name);
+        if (!key || sceneRosterKeys.has(key)) continue;
+        sceneRosterKeys.add(key);
+        sceneRoster.push(name);
+    }
+
+    const rawCandidates = [];
     const byKey = new Map();
 
     const addCandidate = (entry) => {
@@ -248,7 +392,7 @@ export function collectLewdContext(settings = {}, ctx = {}, options = {}) {
         const existing = byKey.get(key);
         if (!existing) {
             byKey.set(key, entry);
-            candidates.push(entry);
+            rawCandidates.push(entry);
             return;
         }
         if (!existing.unit && entry.unit) existing.unit = entry.unit;
@@ -272,7 +416,7 @@ export function collectLewdContext(settings = {}, ctx = {}, options = {}) {
 
     // `[LEWD]`/inline profiles are candidates even without a party/combat unit.
     for (const [key, profile] of Object.entries(profiles || {})) {
-        const unit = units.find(candidate => unitKey(candidate) === key) || null;
+        const unit = allParsedUnits.find(candidate => unitKey(candidate) === key) || null;
         addCandidate({
             name: profile.name || unit?.name || key,
             normalizedName: key,
@@ -305,13 +449,35 @@ export function collectLewdContext(settings = {}, ctx = {}, options = {}) {
     addUnits(playerUnits, 'party');
     addUnits(allies, 'combat');
     addUnits(enemies, 'combat');
+    addUnits(benchedUnits, 'benched');
+
+    // Register any remaining `[BENCHED PARTY]` entries so explicit opt-in can
+    // still surface their inferred/card profile while keeping them out of default candidates.
+    for (const [key, name] of benchedNameByKey.entries()) {
+        if (byKey.has(key)) {
+            const existing = byKey.get(key);
+            if (!existing.sources.includes('benched')) existing.sources.push('benched');
+            continue;
+        }
+        const explicit = profiles?.[key] || null;
+        addCandidate({
+            name,
+            normalizedName: key,
+            unit: null,
+            side: 'player',
+            roleSuggestion: explicit?.role || '',
+            profile: explicit || inferProfile({ name }, settings, inferenceSources(name)),
+            inferred: !profileIsExplicit(explicit),
+            sources: ['benched'],
+        });
+    }
 
     // Narrator / session names (`{{user}}` and the active character).
     for (const name of [text(ctx?.name1), text(ctx?.name2)]) {
         if (!name) continue;
         const key = normalizeLewdName(name);
         if (!key) continue;
-        const unit = units.find(candidate => unitKey(candidate) === key) || null;
+        const unit = allParsedUnits.find(candidate => unitKey(candidate) === key) || null;
         const explicit = profiles?.[key] || null;
         addCandidate({
             name: unit?.name || name,
@@ -325,27 +491,84 @@ export function collectLewdContext(settings = {}, ctx = {}, options = {}) {
         });
     }
 
+    // Explicitly supplied scene roster entries are established as present in-scene.
+    for (const name of sceneRoster) {
+        const key = normalizeLewdName(name);
+        if (!key || benchedNameByKey.has(key)) continue;
+        const unit = units.find(candidate => unitKey(candidate) === key) || null;
+        const explicit = profiles?.[key] || null;
+        addCandidate({
+            name: unit?.name || name,
+            normalizedName: key,
+            unit,
+            side: unit?.side || 'player',
+            roleSuggestion: explicit?.role || '',
+            profile: explicit || inferProfile(unit || { name }, settings, inferenceSources(name)),
+            inferred: !profileIsExplicit(explicit),
+            sources: ['scene'],
+        });
+    }
+
     // Names already present in the scene excerpt become scene-sourced too.
     const sceneHaystack = sceneExcerpt.toLowerCase();
+    const hasSceneSignal = Boolean(sceneHaystack.trim()) || sceneRosterKeys.size > 0;
     if (sceneHaystack) {
-        for (const candidate of candidates) {
-            const needle = text(candidate.name).toLowerCase();
-            if (needle && sceneHaystack.includes(needle) && !candidate.sources.includes('scene')) {
+        for (const candidate of rawCandidates) {
+            if (benchedNameByKey.has(candidate.normalizedName)) continue;
+            if (appearsInSceneExcerpt(sceneHaystack, candidate.name) && !candidate.sources.includes('scene')) {
                 candidate.sources.push('scene');
             }
         }
     }
 
-    // Control is resolved once the merged sources/units are final. An explicit
-    // control survives the merge; everything else follows the selected mode.
-    for (const candidate of candidates) {
+    const strictPresence = options.strictPresence === true;
+    const allowBenchedOptIn = options.allowBenched !== false && !strictPresence;
+    const includeBenched = options.includeBenched === true;
+    const includeAbsent = options.includeAbsent === true;
+
+    const candidates = [];
+    const benchedCandidates = [];
+    const absentCandidates = [];
+
+    // Resolve control and presence once the merged sources/units are final.
+    for (const candidate of rawCandidates) {
         candidate.control = candidate.controlExplicit
             ? candidate.control
             : resolveLewdParticipantControl(
                 { ...candidate, control: undefined },
                 { controlMode, playerNames },
             );
+        candidate.benched = benchedNameByKey.has(candidate.normalizedName)
+            || candidate.sources.includes('benched');
+
+        if (candidate.benched) {
+            candidate.present = false;
+            benchedCandidates.push(candidate);
+            if (includeBenched || (allowBenchedOptIn && explicitKeys.has(candidate.normalizedName))) {
+                candidates.push(candidate);
+            }
+            continue;
+        }
+
+        const inActiveScene = candidate.sources.includes('party')
+            || candidate.sources.includes('combat')
+            || candidate.sources.includes('scene')
+            || (personaKey && candidate.normalizedName === personaKey);
+        candidate.present = inActiveScene;
+
+        if (!candidate.present && hasSceneSignal) {
+            absentCandidates.push(candidate);
+            if (includeAbsent || (!strictPresence && explicitKeys.has(candidate.normalizedName))) {
+                candidates.push(candidate);
+            }
+            continue;
+        }
+
+        candidates.push(candidate);
     }
+
+    // Strictly prefer physically present candidates ahead of non-present entries.
+    candidates.sort((a, b) => Number(!!b.present) - Number(!!a.present));
 
     // Diagnostic only: which inference buckets were actually consulted.
     const profileSources = new Set();
@@ -367,6 +590,10 @@ export function collectLewdContext(settings = {}, ctx = {}, options = {}) {
     }
     if (lorebookText) profileSources.add('lorebook');
 
+    const benchedNames = [...benchedNameByKey.values()];
+    const absentNames = absentCandidates.map(entry => entry.name);
+    const presentNames = candidates.filter(entry => entry.present).map(entry => entry.name);
+
     return {
         chatId,
         memo: sourceMemo,
@@ -378,14 +605,43 @@ export function collectLewdContext(settings = {}, ctx = {}, options = {}) {
         profileSources: [...profileSources],
         units,
         candidates,
+        benchedNames,
+        absentNames,
+        presentNames,
+        sceneRoster,
+        benchedCandidates,
+        absentCandidates,
         warnings,
     };
 }
 
-function findCandidate(context, name) {
+function findKnownCandidate(context, name) {
     const key = normalizeLewdName(name);
     if (!key) return null;
-    return (context?.candidates || []).find(candidate => candidate.normalizedName === key) || null;
+    for (const bucket of [context?.candidates, context?.benchedCandidates, context?.absentCandidates]) {
+        const hit = (bucket || []).find(candidate => candidate.normalizedName === key);
+        if (hit) return hit;
+    }
+    return null;
+}
+
+function classifyParticipantPresence(clean, candidate, context, env) {
+    const key = normalizeLewdName(clean);
+    if (candidate?.benched || env.benchedKeySet.has(key)) return 'benched';
+    if (env.hasExplicitRoster) {
+        if (env.rosterKeys.has(key)) return 'present';
+        if (candidate) return 'absent';
+        return 'unestablished';
+    }
+    if (candidate?.present === true) return 'present';
+    if (appearsInSceneExcerpt(env.sceneHaystack, clean)) return 'scene';
+    if (candidate && Array.isArray(candidate.sources) && candidate.sources.includes('lewd')) {
+        return env.hasSceneExcerpt ? 'absent' : 'lewd';
+    }
+    if (candidate) {
+        return env.hasSceneExcerpt ? 'absent' : 'present';
+    }
+    return 'unestablished';
 }
 
 function seedControlFor(name, candidate, controlMode, playerNames, options = {}) {
@@ -414,16 +670,17 @@ function seedControlFor(name, candidate, controlMode, playerNames, options = {})
     return 'ai';
 }
 
-function seedForName(name, context, settings, spectator, options = {}) {
+function seedForName(name, context, settings, spectator, options = {}, candidateOverride = undefined) {
     const clean = text(name);
     if (!clean) return null;
     const controlMode = options.controlMode ?? context?.controlMode ?? settings?.lewdCombatControlMode;
     const playerNames = options.playerNames || context?.playerNames || [];
-    const candidate = findCandidate(context, clean);
+    const candidate = candidateOverride !== undefined ? candidateOverride : findKnownCandidate(context, clean);
     const control = seedControlFor(clean, candidate, controlMode, playerNames, {
         contextControlMode: context?.controlMode,
         playerNamesProvided: options.playerNamesProvided === true,
     });
+    const presenceStatus = options.presenceStatus || (candidate?.present ? 'present' : 'unestablished');
     if (candidate) {
         const unit = candidate.unit || null;
         return {
@@ -432,6 +689,7 @@ function seedForName(name, context, settings, spectator, options = {}) {
             control,
             ai: control === 'ai',
             spectator: !!spectator,
+            presenceStatus,
             stats: unit?.stats || {},
             proficiency: Number(unit?.proficiency) || 0,
             initiativeBonus: unit?.initiativeBonus,
@@ -444,6 +702,7 @@ function seedForName(name, context, settings, spectator, options = {}) {
         control,
         ai: control === 'ai',
         spectator: !!spectator,
+        presenceStatus,
         stats: {},
         proficiency: 0,
         profile: inferProfile({ name: clean }, settings),
@@ -453,45 +712,181 @@ function seedForName(name, context, settings, spectator, options = {}) {
 /**
  * Build engine participant seeds from a collected context.
  *
- * Unknown names are allowed: they become inferred, unit-less participants.
- * Control follows `controlMode`/`playerNames`; unknown names are AI-controlled
- * unless the mode is `player-all` or the name is explicitly a player. The
- * function throws when fewer than two non-spectator participants are selected —
- * that is a programming/selection error the caller must surface, not a board.
+ * Strictly prefers present participants and applies presence hygiene:
+ * - Benched `[BENCHED PARTY]` members are never pulled in automatically; if
+ *   explicitly named, they emit a warning (or are skipped under `strictPresence`
+ *   / `allowBenched: false` / an explicit `sceneRoster`).
+ * - When `sceneRoster` / `presentNames` or `strictPresence` is supplied, or
+ *   when `sceneExcerpt` already establishes >= 2 present participants, phantom
+ *   unestablished names are dropped with warnings instead of fabricated.
+ * - Control follows `controlMode`/`playerNames`; unknown names are AI-controlled
+ *   unless the mode is `player-all` or the name is explicitly a player. The
+ *   function throws when fewer than two non-spectator participants are selected —
+ *   that is a programming/selection error the caller must surface, not a board.
  *
  * @param {object} context
- * @param {{ participantNames?: string[], spectatorNames?: string[], mode?: string, settings?: object, controlMode?: string, playerNames?: string[] }} [options]
+ * @param {{
+ *   participantNames?: string[],
+ *   spectatorNames?: string[],
+ *   sceneRoster?: string[],
+ *   presentNames?: string[],
+ *   strictPresence?: boolean,
+ *   allowBenched?: boolean,
+ *   warnings?: string[],
+ *   mode?: string,
+ *   settings?: object,
+ *   controlMode?: string,
+ *   playerNames?: string[],
+ * }} [options]
  * @returns {object[]}
  */
 export function buildLewdParticipantSeeds(context, options = {}) {
     const settings = options.settings || {};
+    const warnings = Array.isArray(options.warnings) ? options.warnings : [];
     const controlMode = options.controlMode ?? context?.controlMode ?? settings.lewdCombatControlMode;
     const explicitPlayerNames = Array.isArray(options.playerNames) ? options.playerNames : [];
     const contextPlayerNames = Array.isArray(context?.playerNames) ? context.playerNames : [];
     const playerNames = [...new Set([...explicitPlayerNames, ...contextPlayerNames])];
+    const strictPresence = options.strictPresence === true;
+    const allowBenched = options.allowBenched !== false && !strictPresence;
+    const rosterNames = [
+        ...asNameList(options.sceneRoster),
+        ...asNameList(options.presentNames),
+        ...asNameList(context?.sceneRoster),
+    ];
+    const rosterKeys = new Set(rosterNames.map(normalizeLewdName).filter(Boolean));
+    const hasExplicitRoster = rosterKeys.size > 0;
+    const sceneHaystack = String(context?.sceneExcerpt || '').toLowerCase();
+    const hasSceneExcerpt = Boolean(sceneHaystack.trim());
+    const benchedKeySet = new Set(
+        [
+            ...asNameList(context?.benchedNames),
+            ...(context?.benchedCandidates || []).map(entry => entry?.name),
+        ]
+            .map(normalizeLewdName)
+            .filter(Boolean),
+    );
+    const presenceEnv = {
+        rosterKeys,
+        hasExplicitRoster,
+        sceneHaystack,
+        hasSceneExcerpt,
+        benchedKeySet,
+    };
+
     const seedOptions = {
         controlMode,
         playerNames,
         playerNamesProvided: explicitPlayerNames.length > 0,
     };
-    const participants = [];
-    const spectators = [];
+
+    // Pre-classify active participant requests so present participants are
+    // strictly preferred and phantom extras are pruned when >= 2 present exist.
+    const requestedParticipants = [];
+    const seenParticipantKeys = new Set();
+    for (const rawName of options.participantNames || []) {
+        const clean = text(rawName);
+        const key = normalizeLewdName(clean);
+        if (!clean || !key || seenParticipantKeys.has(key)) continue;
+        seenParticipantKeys.add(key);
+        const candidate = findKnownCandidate(context, clean);
+        const status = classifyParticipantPresence(clean, candidate, context, presenceEnv);
+        requestedParticipants.push({ clean, key, candidate, status });
+    }
+
+    const presentParticipantCount = requestedParticipants.filter(
+        entry => entry.status === 'present' || entry.status === 'scene',
+    ).length;
+
+    const presentSeeds = [];
+    const fallbackSeeds = [];
     const seen = new Set();
 
-    for (const name of options.participantNames || []) {
-        const seed = seedForName(name, context, settings, false, seedOptions);
+    for (const entry of requestedParticipants) {
+        const { clean, candidate, status } = entry;
+        if (status === 'benched') {
+            if (!allowBenched || (hasExplicitRoster && presentParticipantCount >= 2)) {
+                warnings.push(`Skipped benched party member "${clean}" — not present in the current scene.`);
+                continue;
+            }
+            if (hasExplicitRoster) {
+                warnings.push(`Skipped benched party member "${clean}" — not present in the established scene roster.`);
+                continue;
+            }
+            warnings.push(`Benched party member "${clean}" was explicitly named despite being in [BENCHED PARTY].`);
+        } else if (status === 'absent') {
+            if (strictPresence || hasExplicitRoster) {
+                warnings.push(`Skipped absent character "${clean}" — not present in the established scene.`);
+                continue;
+            }
+            warnings.push(`Participant "${clean}" is not established as present in the current scene.`);
+        } else if (status === 'unestablished') {
+            if (strictPresence || hasExplicitRoster) {
+                warnings.push(`Ignored unestablished participant "${clean}" — not present in the established scene roster.`);
+                continue;
+            }
+            if (hasSceneExcerpt && presentParticipantCount >= 2) {
+                warnings.push(`Ignored unestablished participant "${clean}" — not present in the active party, combat roster, or current scene.`);
+                continue;
+            }
+            warnings.push(`Unestablished participant "${clean}" is not in the active party, combat roster, or recent scene.`);
+        }
+
+        const seed = seedForName(
+            clean,
+            context,
+            settings,
+            false,
+            { ...seedOptions, presenceStatus: status },
+            candidate,
+        );
         if (!seed) continue;
-        const key = normalizeLewdName(seed.name);
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        participants.push(seed);
+        const seedKey = normalizeLewdName(seed.name);
+        if (!seedKey || seen.has(seedKey)) continue;
+        seen.add(seedKey);
+        if (status === 'present' || status === 'scene' || status === 'lewd') {
+            presentSeeds.push(seed);
+        } else {
+            fallbackSeeds.push(seed);
+        }
     }
-    for (const name of options.spectatorNames || []) {
-        const seed = seedForName(name, context, settings, true, seedOptions);
+
+    const participants = [...presentSeeds, ...fallbackSeeds];
+    const spectators = [];
+
+    for (const rawName of options.spectatorNames || []) {
+        const clean = text(rawName);
+        const key = normalizeLewdName(clean);
+        if (!clean || !key || seen.has(key)) continue;
+        const candidate = findKnownCandidate(context, clean);
+        const status = classifyParticipantPresence(clean, candidate, context, presenceEnv);
+
+        if (status === 'benched') {
+            if (!allowBenched || hasExplicitRoster || hasSceneExcerpt) {
+                warnings.push(`Skipped benched party member "${clean}" as spectator — not present in the current scene.`);
+                continue;
+            }
+            warnings.push(`Benched party member "${clean}" was explicitly named as spectator despite being in [BENCHED PARTY].`);
+        } else if (status === 'absent' || status === 'unestablished') {
+            if (strictPresence || hasExplicitRoster || hasSceneExcerpt) {
+                warnings.push(`Ignored unestablished spectator "${clean}" — not present in the current scene.`);
+                continue;
+            }
+            warnings.push(`Spectator "${clean}" is not established as present in the current scene.`);
+        }
+
+        const seed = seedForName(
+            clean,
+            context,
+            settings,
+            true,
+            { ...seedOptions, presenceStatus: status },
+            candidate,
+        );
         if (!seed) continue;
-        const key = normalizeLewdName(seed.name);
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
+        const seedKey = normalizeLewdName(seed.name);
+        if (!seedKey || seen.has(seedKey)) continue;
+        seen.add(seedKey);
         spectators.push(seed);
     }
 
@@ -682,9 +1077,15 @@ export function createLewdEncounterFromContext(settings = {}, ctx = {}, options 
     const controlMode = resolveLewdControlMode(options.controlMode ?? settings.lewdCombatControlMode);
     const playerNames = Array.isArray(options.playerNames) ? options.playerNames : [];
     const context = collectLewdContext(settings, ctx, { ...options, controlMode, playerNames });
+    const seedWarnings = [];
     const seeds = buildLewdParticipantSeeds(context, {
         participantNames: options.participantNames,
         spectatorNames: options.spectatorNames,
+        sceneRoster: options.sceneRoster,
+        presentNames: options.presentNames,
+        strictPresence: options.strictPresence,
+        allowBenched: options.allowBenched,
+        warnings: seedWarnings,
         mode: options.mode,
         settings,
         controlMode,
@@ -735,7 +1136,7 @@ export function createLewdEncounterFromContext(settings = {}, ctx = {}, options 
         applyInferenceToState(state, inference);
     }
 
-    const warnings = [...context.warnings];
+    const warnings = [...context.warnings, ...seedWarnings];
     if (catalog.diagnostics?.length) {
         warnings.push(...catalog.diagnostics.slice(0, 3));
     }

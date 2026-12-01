@@ -2376,6 +2376,16 @@
                         <div class="rt-tc-settings-note">Only the selected style's board, narrator tool, and system-prompt override are active. Existing saved boards remain available when you switch back.</div>
                     </div>
 
+                    <div class="rt-tc-field">
+                        <label for="rpg_combat_pacing_preset">Encounter pacing &amp; lethality preset</label>
+                        <select id="rpg_combat_pacing_preset" class="text_pole">
+                            <option value="standard">Standard — balanced HP, death saves, and morale checks</option>
+                            <option value="gritty">Gritty — deadlier foes, harsher overkill, sturdier enemy morale</option>
+                            <option value="forgiving">Forgiving — softer enemy scaling, gentler death saves, faster enemy routs</option>
+                        </select>
+                        <div class="rt-tc-settings-note">Applies across Tactical and Traditional encounters (enemy scaling, overkill threshold, morale checks, and hazard lethality).</div>
+                    </div>
+
                     <div class="rt-tc-field" id="rpg_combat_active_encounters" style="display: none;">
                         <label>Open encounters</label>
                         <div id="rpg_combat_active_encounters_list" class="rt-tc-open-encounters"></div>
@@ -3108,6 +3118,66 @@
                     </div>
 
                     <div class="rt-tc-settings-note">Combat results are written to <code>[COMBAT]</code> as <code>END_COMBAT</code> and queued as an authoritative aftermath block for the narrator. Each board is saved per chat under the extension settings.</div>
+                </div>
+            </div>
+
+            <!-- SUB-DRAWER: DYNAMIC CLASS SYSTEM (OPT-IN) -->
+            <div class="inline-drawer">
+                <div class="inline-drawer-toggle inline-drawer-header">
+                    <i class="fa-solid fa-graduation-cap" style="margin-right: 8px; opacity: 0.7;"></i>
+                    <b>Dynamic Class System (Optional)</b>
+                    <div class="inline-drawer-icon fa-solid fa-circle-chevron-down down"></div>
+                </div>
+                <div class="inline-drawer-content">
+                    <div class="rt-tc-settings-intro">
+                        Adds an optional, deterministic progression layer for <code>{{user}}</code>'s class identity: dual-track Mastery (0–100), concrete <code>X/N</code> Ambition checklists, compile-once Class Cards mirrored to your Skills lorebook, living Promotion/Hybrid/Discoverable rosters, and permanent Mastered Capstones with bounded accuracy caps.
+                    </div>
+
+                    <div class="rt-tc-field">
+                        <label class="checkbox_label" for="rpg_class_system_enabled">
+                            <input type="checkbox" id="rpg_class_system_enabled" />
+                            <span>Enable Dynamic Class System</span>
+                        </label>
+                        <div class="rt-tc-settings-note">Off by default. When enabled, code owns <code>[CLASS_SYSTEM]</code> mastery math, ambition checks, swipe rollback, and skill sync while the narrator handles organic story hooks and OOC annotations.</div>
+                    </div>
+
+                    <div class="rt-tc-field">
+                        <label class="checkbox_label" for="rpg_class_system_require_capstone">
+                            <input type="checkbox" id="rpg_class_system_require_capstone" />
+                            <span>Require Capstone Trial at 99/100 Mastery</span>
+                        </label>
+                        <div class="rt-tc-settings-note">When checked, Mastery caps at <code>99/100</code> until <code>{{user}}</code> completes their class's defining Capstone Trial in story (or manually completes it in the Class Codex).</div>
+                    </div>
+
+                    <div class="rt-tc-field">
+                        <label class="checkbox_label" for="rpg_class_system_allow_lewd_classes">
+                            <input type="checkbox" id="rpg_class_system_allow_lewd_classes" />
+                            <span>Allow Adult, Seduction &amp; Transformation Classes</span>
+                        </label>
+                        <div class="rt-tc-settings-note">Completely independent of Lewd Combat. Enables seductive, courtesan, corruption, servitude, and forced-transformation archetypes &amp; hybrids (e.g., <em>Warrior → Maid → Warrior Maid</em>). Compiled seduction skills resolve naturally in Narrated Combat, via <code>Willpower</code> in Tactical &amp; Traditional Combat, and optionally bridge into Lewd Combat if that module is also enabled.</div>
+                    </div>
+
+                    <div class="rt-tc-settings-actions">
+                        <button type="button" id="rpg_class_system_open_codex" class="menu_button interactable"><i class="fa-solid fa-scroll"></i> Open Class Codex</button>
+                    </div>
+
+                    <div class="inline-drawer">
+                        <div class="inline-drawer-toggle inline-drawer-header">
+                            <i class="fa-solid fa-feather-pointed" style="margin-right: 6px; opacity: 0.65;"></i>
+                            <b>Class System GM Prompt</b>
+                            <div class="inline-drawer-icon fa-solid fa-circle-down down"></div>
+                        </div>
+                        <div class="inline-drawer-content">
+                            <div class="rt-tc-settings-note">Leave blank to use the shipped default prompt (includes strict OOC/private class identity rules, the <code>CLASSES</code> OOC command, training time-skip rules, and exact inline annotation syntax).</div>
+                            <div class="rt-tc-field">
+                                <label for="rpg_class_system_gm_prompt">GM system instructions</label>
+                                <textarea id="rpg_class_system_gm_prompt" class="text_pole rt-tc-prompt-input" rows="12" spellcheck="false" placeholder="Leave blank to use shipped default..."></textarea>
+                                <div class="rt-tc-settings-actions">
+                                    <button type="button" id="rpg_class_system_reset_prompt" class="menu_button interactable"><i class="fa-solid fa-rotate-left"></i> Reset to default</button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
                 </div>
             </div>
 

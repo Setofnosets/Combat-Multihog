@@ -13,30 +13,41 @@ import {
     addLog,
     applyAction,
     applySpecialEffects,
+    beginDeployment,
+    beginRound,
     buildOutcomeSummary,
     checkEncounterEnd,
     createStateRng,
+    finishDeployment,
     getActiveUnit,
     getEffectiveAc,
     getEffectiveAttackBonus,
+    getEncounterShapeMeta,
     getPendingAgentUnitIds,
+    getTheaterAreaTargets,
+    getUnitAttackSchedule,
     getUnitById,
+    hasFrontlineScreen,
+    hydrateEncounterState,
+    isBossExtraSlot,
     isFriendlySide,
     isHostileSide,
-    hydrateEncounterState,
     livingUnits,
     makeRng,
     normalizeSeed,
     normalizeUnitSeed,
     prepareSpecialAction,
+    removeUnitDuringDeployment,
     resolveEffectTemplate,
     restoreCombatScopedState,
     retreatEncounter,
     rollInitiative,
-    beginRound,
+    setUnitRowDuringDeployment,
+    toggleUnitBossDuringDeployment,
 } from '../tactical-combat/tactical-combat-engine.js';
 import { describeActionCatalog, getEnabledActions, parseActionCatalog } from '../tactical-combat/tactical-combat-actions.js';
 import { selectEncounterEnemies } from '../tactical-combat/tactical-combat-context.js';
+import { normalizeArea, normalizeCombatPacingPreset } from '../tactical-combat/tactical-combat-constants.js';
 import { registerSkillsFromUnits } from '../skill-registry/skill-registry.js';
 import { markSkillRegistryDirty } from '../skill-registry/skill-registry-store.js';
 import { describeResource, hasUses } from '../tactical-combat/tactical-combat-resources.js';
@@ -77,31 +88,72 @@ export function getTraditionalActionCatalog(settings) {
 }
 
 /**
- * Build the legal target lists for one unit without any range/LOS checks.
+ * Build the legal target lists for one unit in Traditional Theater combat,
+ * enforcing Front/Back Row melee screening and Theater AoE expansion.
  * @param {object} state
  * @param {object} unit
- * @returns {{ attackTargets: string[], skillTargets: Record<string,string[]>, itemTargets: Record<string,string[]> }}
+ * @returns {{ attackTargets: string[], skillTargets: Record<string,string[]>, itemTargets: Record<string,string[]>, aoeTargets: Record<string,Record<string,string[]>>, stabilizeTargets: string[] }}
  */
 export function describeTraditionalUnitOptions(state, unit) {
     const living = livingUnits(state);
+    const attackRange = Number(unit.attackRange) || 1;
+    const isMeleeBasic = attackRange <= 1;
     const attackTargets = living
         .filter(target => target.id !== unit.id && isHostileSide(unit.side, target.side))
+        .filter(target => !isMeleeBasic || (target.row || 'front') !== 'back' || !hasFrontlineScreen(state, target.side))
         .map(target => target.id);
+    const allHostiles = living
+        .filter(target => target.id !== unit.id && isHostileSide(unit.side, target.side))
+        .map(target => target.id);
+    const allFriendlies = (state.units || [])
+        .filter(target => !target.defeated && !target.fled && isFriendlySide(unit.side, target.side));
+    const livingFriendlies = living.filter(target => isFriendlySide(unit.side, target.side));
+    const stabilizeTargets = allFriendlies
+        .filter(target => target.id !== unit.id && target.downed && !target.stabilized)
+        .map(target => target.id);
+
     const skillTargets = {};
+    const aoeTargets = {};
     for (const skill of unit.skills || []) {
         if (skill.passive === true) continue;
         if (!hasUses(skill, unit)) continue;
+        const area = normalizeArea(skill.area ?? skill.aoe);
+        if (area) {
+            const primaries = [];
+            const byPrimary = {};
+            if (area.origin === 'self') {
+                const res = getTheaterAreaTargets(state, unit, skill, unit, { allowEmpty: true });
+                if (res.ok && res.targets.length) {
+                    primaries.push(unit.id);
+                    byPrimary[unit.id] = res.targets.map(t => t.id);
+                }
+            } else {
+                const pool = skill.kind === 'attack'
+                    ? living.filter(t => t.id !== unit.id && isHostileSide(unit.side, t.side))
+                    : (skill.kind === 'heal' ? allFriendlies : livingFriendlies);
+                for (const candidate of pool) {
+                    const res = getTheaterAreaTargets(state, unit, skill, candidate, { allowEmpty: true });
+                    if (!res.ok || !res.targets.length) continue;
+                    primaries.push(candidate.id);
+                    byPrimary[candidate.id] = res.targets.map(t => t.id);
+                }
+            }
+            skillTargets[skill.id] = primaries;
+            if (Object.keys(byPrimary).length) aoeTargets[skill.id] = byPrimary;
+            continue;
+        }
         let ids = [];
         if (String(skill.target || '').toLowerCase() === 'self') {
             ids = [unit.id];
         } else if (skill.kind === 'attack') {
-            ids = attackTargets;
+            const isMeleeSkill = (Number(skill.range) || 1) <= 1 && !skill.spell;
+            ids = isMeleeSkill ? attackTargets : allHostiles;
         } else if (skill.kind === 'special') {
             ids = living.map(target => target.id);
+        } else if (skill.kind === 'heal') {
+            ids = allFriendlies.map(target => target.id);
         } else {
-            ids = living
-                .filter(target => isFriendlySide(unit.side, target.side))
-                .map(target => target.id);
+            ids = livingFriendlies.map(target => target.id);
         }
         skillTargets[skill.id] = ids;
     }
@@ -111,17 +163,17 @@ export function describeTraditionalUnitOptions(state, unit) {
         const targetMode = String(item.target || 'ally').toLowerCase();
         let ids = [];
         if (targetMode === 'enemy') {
-            ids = attackTargets;
+            ids = allHostiles;
         } else if (targetMode === 'any') {
             ids = living.map(target => target.id);
+        } else if (item.kind === 'heal') {
+            ids = allFriendlies.map(target => target.id);
         } else {
-            ids = living
-                .filter(target => isFriendlySide(unit.side, target.side))
-                .map(target => target.id);
+            ids = livingFriendlies.map(target => target.id);
         }
         itemTargets[item.id] = ids;
     }
-    return { attackTargets, skillTargets, itemTargets };
+    return { attackTargets, skillTargets, itemTargets, aoeTargets, stabilizeTargets };
 }
 
 /**
@@ -138,6 +190,15 @@ function buildTraditionalUnitPayload(state, unit, options = {}) {
         originalSide: unit.originalSide || unit.side,
         sideChanged: !!unit.sideChanged,
         classLabel: unit.classLabel,
+        tier: unit.tier || 'soldier',
+        isBoss: !!unit.isBoss,
+        bossMeta: unit.bossMeta ? {
+            legendaryResistances: Number(unit.bossMeta.legendaryResistances) || 0,
+            maxLegendaryResistances: Number(unit.bossMeta.maxLegendaryResistances) || 0,
+            bloodiedTriggered: !!unit.bossMeta.bloodiedTriggered,
+            activeTelegraph: unit.bossMeta.activeTelegraph || null,
+        } : null,
+        row: unit.row || 'front',
         hp: unit.hp,
         maxHp: unit.maxHp,
         willpower: unit.willpower,
@@ -146,11 +207,22 @@ function buildTraditionalUnitPayload(state, unit, options = {}) {
         willpowerBroken: !!unit.willpowerBroken,
         willpowerOutcome: unit.willpowerOutcome || '',
         defeatedBy: unit.defeatCause || '',
+        downed: !!unit.downed,
+        stabilized: !!unit.stabilized,
+        deathSaves: unit.deathSaves || { successes: 0, failures: 0 },
         ac: getEffectiveAc(state, unit),
+        saves: unit.saves,
+        resistances: unit.resistances || [],
+        vulnerabilities: unit.vulnerabilities || [],
+        immunities: unit.immunities || [],
         attackBonus: getEffectiveAttackBonus(state, unit),
+        apr: getUnitAttackSchedule(unit).length,
+        attacks: getUnitAttackSchedule(unit),
+        weaponName: unit.weaponName || '',
         spellAttackBonus: unit.spellAttackBonus ?? null,
         spellSaveDC: unit.spellSaveDC ?? null,
         damage: unit.damage,
+        damageType: unit.damageType || '',
         attackResource: unit.attackResource || 'hp',
         willpowerDamage: unit.willpowerDamage || '',
         attackWillpowerOutcome: unit.attackWillpowerOutcome || 'defeat',
@@ -192,7 +264,9 @@ function buildTraditionalUnitPayload(state, unit, options = {}) {
                 utility: skill.utility === true,
                 resource: skill.resource || 'hp',
                 target: skill.target || '',
+                area: skill.area || null,
                 damage: skill.damage,
+                damageType: skill.damageType || '',
                 willpowerDamage: skill.willpowerDamage || '',
                 willpowerOutcome: skill.willpowerOutcome || 'defeat',
                 heal: skill.heal,
@@ -200,6 +274,8 @@ function buildTraditionalUnitPayload(state, unit, options = {}) {
                 slotKey: skill.slotKey || '',
                 spell: skill.spell === true,
                 save: skill.save || '',
+                saveDC: skill.saveDC ?? null,
+                saveEffect: skill.saveEffect || '',
                 uses: resource.current,
                 maxUses: resource.max,
                 unlimited: resource.unlimited,
@@ -225,6 +301,7 @@ function buildTraditionalUnitPayload(state, unit, options = {}) {
                 kind: item.kind,
                 resource: item.resource || 'hp',
                 target: item.target || 'ally',
+                area: item.area || null,
                 uses: resource.current,
                 maxUses: resource.max,
                 unlimited: resource.unlimited,
@@ -267,9 +344,12 @@ export function buildTraditionalAgentGameState(state, unitIds, catalog = state.a
             unitId: unit.id,
             name: unit.name,
             side: unit.side,
+            row: unit.row || 'front',
             attackTargets: targets.attackTargets,
             skillTargets: targets.skillTargets,
             itemTargets: targets.itemTargets,
+            ...(targets.stabilizeTargets.length ? { stabilizeTargets: targets.stabilizeTargets } : {}),
+            ...(Object.keys(targets.aoeTargets).length ? { aoeTargets: targets.aoeTargets } : {}),
         };
     }).filter(Boolean);
     return {
@@ -283,16 +363,22 @@ export function buildTraditionalAgentGameState(state, unitIds, catalog = state.a
             round: state.round,
             phase: state.phase,
             turnStyle: state.turnStyle,
+            pacingPreset: normalizeCombatPacingPreset(state.rules?.pacingPreset),
+            rosterSource: state.rosterSource || state.encounterSource || 'local',
+            shape: getEncounterShapeMeta(state),
         },
         rules: {
             grid: 'none',
             terrain: 'none',
             movement: 'none',
             allowFlee: state.rules?.allowFlee !== false,
+            pacingPreset: normalizeCombatPacingPreset(state.rules?.pacingPreset),
             victory: 'Defeat every enemy unit.',
-            defeat: 'All player units are defeated.',
-            targeting: 'Any living unit on the opposing side is a legal attack target. Range, cover, and line of sight are ignored.',
-            willpower: 'Willpower is a morale pool. Ordinary attacks target HP only. Skills/items with resource "willpower" or "both" damage it. At 0 Willpower the unit breaks according to willpowerOutcome. Willpower recovers after combat.',
+            defeat: 'All player units are downed or defeated.',
+            rows: 'Combatants occupy Front Row or Back Row. Living Front Row defenders screen Back Row allies from melee attacks. Ranged attacks, spells, and AoE bypass row screening. Use switch_row as a bonus action.',
+            area: 'Area skills hit multiple targets in theater mode: radius 1 cleaves primary + up to 2 others in the same row; radius 2 hits the entire row; radius 3+ or self aura hits the full eligible side.',
+            targeting: 'attackTargets and skillTargets already account for Front Row screening. Range, cover, and line of sight are ignored.',
+            willpower: 'Willpower is a morale pool. Ordinary attacks target HP only. Skills/items with resource "willpower" or "both" damage it. Standard Fort/Ref/Will save spells roll d20 + save vs Spell Save DC. At 0 Willpower the unit breaks according to willpowerOutcome. Willpower recovers after combat.',
             actions: describeActionCatalog(catalog),
             actionTypes: getEnabledActions(catalog).map(entry => entry.type),
         },
@@ -304,7 +390,7 @@ export function buildTraditionalAgentGameState(state, unitIds, catalog = state.a
 }
 
 export function serializeTraditionalAgentGameState(state, unitIds = []) {
-    const ids = unitIds.length ? unitIds : state.units.filter(unit => unit.side !== 'player' && !unit.defeated && !unit.fled).map(unit => unit.id);
+    const ids = unitIds.length ? unitIds : state.units.filter(unit => unit.side !== 'player' && !unit.defeated && !unit.fled && !unit.downed).map(unit => unit.id);
     return JSON.stringify(buildTraditionalAgentGameState(state, ids), null, 2);
 }
 
@@ -319,6 +405,10 @@ export function serializeTraditionalAgentGameState(state, unitIds = []) {
  *   seed?: number,
  *   actionCatalog?: object[],
  *   encounterSource?: string,
+ *   rosterSource?: string,
+ *   pacingPreset?: string,
+ *   moraleEnabled?: boolean,
+ *   downedEnabled?: boolean,
  *   allowFlee?: boolean,
  *   willpowerMaxPercent?: number,
  * }} options
@@ -369,6 +459,7 @@ export function createTraditionalEncounterState(options = {}) {
         title: String(options.title || 'Turn-based encounter').slice(0, 140),
         description: String(options.description || '').slice(0, 4000),
         location: String(options.location || '').slice(0, 200),
+        rosterSource: String(options.rosterSource || options.encounterSource || 'local'),
         turnStyle,
         grid: null,
         terrain: null,
@@ -389,8 +480,11 @@ export function createTraditionalEncounterState(options = {}) {
         rules: {
             allowFlee: options.allowFlee !== false,
             willpowerMaxPercent: Math.max(10, Math.min(60, Number(options.willpowerMaxPercent) || 30)),
+            pacingPreset: normalizeCombatPacingPreset(options.pacingPreset),
+            moraleEnabled: options.moraleEnabled !== false,
+            downedEnabled: options.downedEnabled !== false,
             victory: 'Defeat every enemy unit.',
-            defeat: 'All player units are defeated.',
+            defeat: 'All player units are downed or defeated.',
         },
         actionCatalog: catalog,
         encounterSource: String(options.encounterSource || 'local'),
@@ -402,9 +496,14 @@ export function createTraditionalEncounterState(options = {}) {
     addLog(state, 'start', `${state.title} begins${state.location ? ` at ${state.location}` : ''}. ${state.units.length} combatants enter the fight.`, null);
     if (state.turnStyle === 'initiative') {
         const order = state.initiativeOrder
-            .map(id => getUnitById(state, id))
+            .map(entryId => {
+                const unit = getUnitById(state, entryId);
+                if (!unit) return '';
+                return isBossExtraSlot(entryId)
+                    ? `${unit.name} [Boss Extra] (${Math.floor(unit.initiative / 2)})`
+                    : `${unit.name} (${unit.initiative})`;
+            })
             .filter(Boolean)
-            .map(unit => `${unit.name} (${unit.initiative})`)
             .join(' → ');
         addLog(state, 'initiative', `Initiative: ${order}.`, null);
         const active = getActiveUnit(state);
@@ -440,8 +539,9 @@ export function hydrateTraditionalEncounterState(state) {
 }
 
 /**
- * Interpret one player/agent action against the shared engine. Movement is
- * impossible in this mode and range/LOS are intentionally ignored.
+ * Interpret one player/agent action against the shared engine. Movement and
+ * Dash are impossible in this mode; Front/Back Row screening and Theater AoE
+ * remain enforced while grid range/LOS are ignored.
  * @param {object} state
  * @param {object} action
  * @param {{ rng?: () => number, actorSide?: 'player'|'agent', source?: string, ignoreTurn?: boolean }} [options]
@@ -449,12 +549,13 @@ export function hydrateTraditionalEncounterState(state) {
  */
 export function applyTraditionalAction(state, action, options = {}) {
     if (!state || state.status !== 'active') return { ok: false, error: 'The encounter is over.' };
-    if (String(action?.type || '').toLowerCase() === 'move') {
+    const type = String(action?.type || '').toLowerCase();
+    if (type === 'move' || type === 'dash') {
         return { ok: false, error: 'Movement is not available in traditional combat.' };
     }
     return applyAction(state, action, {
         ...options,
-        ignoreRange: true,
+        ignoreRange: false,
         ignoreLineOfSight: true,
     });
 }
@@ -469,7 +570,7 @@ export function applyTraditionalAction(state, action, options = {}) {
 export function buildTraditionalEncounterFromContext(context, settings, options = {}) {
     const source = String(options.source || settings?.traditionalCombatEncounterSource || 'auto');
     const selection = selectEncounterEnemies(context, settings, { ...options, source });
-    const { enemies, warnings, agentEncounter } = selection;
+    const { enemies, warnings, agentEncounter, rosterSource } = selection;
     const playerUnits = (context.playerUnits || []).map(unit => ({ ...unit, side: 'player', source: unit.source || 'memo' }));
     if (!playerUnits.length) throw new Error('No living player characters are available for combat.');
     const allies = (context.allies || []).map(unit => ({ ...unit, side: 'ally', source: unit.source || 'memo' }));
@@ -493,6 +594,8 @@ export function buildTraditionalEncounterFromContext(context, settings, options 
         units: allUnits,
         turnStyle: settings?.traditionalCombatTurnStyle || TRADITIONAL_DEFAULT_TURN_STYLE,
         willpowerMaxPercent: context.willpowerMaxPercent ?? settings?.tacticalCombatWillpowerMaxPercent,
+        pacingPreset: options.pacingPreset ?? settings?.combatPacingPreset,
+        rosterSource: rosterSource || (agentEncounter?.enemies?.length ? 'architect' : (context.existingCombat && source !== 'agent' ? 'combat' : 'local')),
         seed,
         actionCatalog: options.actionCatalog || getTraditionalActionCatalog(settings).catalog,
         encounterSource: agentEncounter?.enemies?.length
@@ -506,17 +609,24 @@ export function buildTraditionalEncounterFromContext(context, settings, options 
 
 export {
     applySpecialEffects,
+    beginDeployment,
     buildOutcomeSummary,
     checkEncounterEnd,
     createStateRng,
+    finishDeployment,
     getActiveUnit,
+    getEncounterShapeMeta,
     getPendingAgentUnitIds,
     getUnitById,
+    hasFrontlineScreen,
     livingUnits,
     prepareSpecialAction,
+    removeUnitDuringDeployment,
     resolveEffectTemplate,
     restoreCombatScopedState,
     retreatEncounter,
+    setUnitRowDuringDeployment,
+    toggleUnitBossDuringDeployment,
     addLog,
     beginRound,
 };

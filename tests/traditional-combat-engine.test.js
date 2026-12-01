@@ -70,7 +70,7 @@ function makeState(turnStyle = 'phase') {
 }
 
 describe('traditional combat theater engine', () => {
-    it('ignores tactical area metadata and keeps traditional actions single-target', () => {
+    it('resolves theater-mode AoE metadata across eligible allies in self-origin auras', () => {
         const state = makeState();
         const caster = getUnitById(state, 'pc-1');
         const ally = getUnitById(state, 'pc-2');
@@ -85,7 +85,7 @@ describe('traditional combat theater engine', () => {
         }, { actorSide: 'player', rng: () => 0.5 });
         expect(result.ok).toBe(true);
         expect(caster.hp).toBeGreaterThan(5);
-        expect(ally.hp).toBe(5);
+        expect(ally.hp).toBeGreaterThan(5);
     });
 
 
@@ -97,7 +97,7 @@ describe('traditional combat theater engine', () => {
         expect(state.terrain).toBeNull();
         expect(state.units.every(unit => unit.x === 0 && unit.y === 0)).toBe(true);
         const catalog = getTraditionalActionCatalog({ traditionalCombatActionCatalogJson: DEFAULT_TRADITIONAL_ACTION_CATALOG_JSON });
-        expect(catalog.catalog.map(entry => entry.type)).toEqual(['attack', 'skill', 'item', 'defend', 'wait', 'flee']);
+        expect(catalog.catalog.map(entry => entry.type)).toEqual(['attack', 'skill', 'item', 'defend', 'switch_row', 'stabilize', 'wait', 'flee']);
         expect(state.actionCatalog.some(entry => entry.type === 'move')).toBe(false);
     });
 

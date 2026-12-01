@@ -7,6 +7,7 @@
  */
 
 import { parseCombatants, isResolvedCombatantStatusLine, isFledCombatantStatusLine, getCombatMemoState } from '../../state/combat-persistence.js';
+import { parseDungeonMapDocument } from '../../../dungeon-reality.js';
 import { createEncounterState } from './tactical-combat-engine.js';
 import {
     DEFAULT_LOADOUT_CLASSIFIER_CONFIG,
@@ -30,11 +31,16 @@ import { normalizePassiveTrigger } from './tactical-combat-passives.js';
 import { normalizeCombatCondition, normalizeCombatScale } from './tactical-combat-variables.js';
 import { parseStatusConditions } from './tactical-combat-status.js';
 import {
+    TC_DEFAULT_TURN_STYLE,
     TC_DYNAMIC_MAX,
     TC_DYNAMIC_MIN,
+    TC_ENEMY_TIERS,
     TC_TERRAIN_THEME_CONFIG,
     clampInt,
     clampIntOr,
+    getCombatPacingConfig,
+    inferEnemyTierFromStats,
+    normalizeEnemyTier,
     resolveGridDimensions,
 } from './tactical-combat-constants.js';
 import {
@@ -46,6 +52,10 @@ import {
 const HP_HEADER_RX = /^(.{2,140}?):\s*([+-]?[\d,]+|\?+)(?:\s*\/\s*([\d,]+|\?+))?\s*HP\b(.*)$/i;
 const WILLPOWER_LINE_RX = /^(\s*(?:[-*+•]\s*)?)(Willpower|Will)\s*:\s*([+-]?[\d,]+|\?+)(?:\s*\/\s*([\d,]+|\?+))?\s*$/i;
 const ABILITY_RX = /([^,|;()]{2,70}?)\s*\(([^)]*)\)/g;
+const KNOWN_DAMAGE_TYPES = [
+    'slashing', 'piercing', 'bludgeoning', 'fire', 'cold', 'acid', 'lightning',
+    'necrotic', 'radiant', 'force', 'psychic', 'poison', 'thunder', 'physical', 'magic', 'arts',
+];
 
 function cleanText(value) {
     return String(value ?? '').replace(/\s+/g, ' ').trim();
@@ -58,11 +68,85 @@ function parseNumber(value, fallback = 0) {
     return Number.isFinite(n) ? n : fallback;
 }
 
+function parseSaves(lines, stats = {}) {
+    const line = findLine(lines, /^Saves:/i);
+    const fortFallback = Number.isFinite(Number(stats?.conMod)) ? Number(stats.conMod) : 0;
+    const refFallback = Number.isFinite(Number(stats?.dexMod)) ? Number(stats.dexMod) : 0;
+    const willFallback = Number.isFinite(Number(stats?.wisMod)) ? Number(stats.wisMod) : 0;
+    if (!line) return { fort: fortFallback, ref: refFallback, will: willFallback };
+    const fortMatch = line.match(/\b(?:Fort(?:itude)?|CON)\s*([+-]?\d+)/i);
+    const refMatch = line.match(/\b(?:Ref(?:lex)?|DEX)\s*([+-]?\d+)/i);
+    const willMatch = line.match(/\b(?:Will(?:power)?|WIS)\s*([+-]?\d+)/i);
+    return {
+        fort: fortMatch ? clampInt(fortMatch[1], -10, 30) : fortFallback,
+        ref: refMatch ? clampInt(refMatch[1], -10, 30) : refFallback,
+        will: willMatch ? clampInt(willMatch[1], -10, 30) : willFallback,
+    };
+}
+
 function parseWillpowerSave(lines) {
     const line = findLine(lines, /^Saves:/i);
     if (!line) return 0;
     const match = line.match(/\bWill\s*([+-]\d+)/i);
     return match ? clampInt(match[1], -10, 30) : 0;
+}
+
+function extractDamageTypeTokens(text) {
+    const found = new Set();
+    const lower = String(text || '').toLowerCase();
+    for (const type of KNOWN_DAMAGE_TYPES) {
+        if (new RegExp(`\\b${type}\\b`, 'i').test(lower)) found.add(type);
+    }
+    return [...found];
+}
+
+export function parseDamageAffinities(lines) {
+    const resistances = new Set();
+    const vulnerabilities = new Set();
+    const immunities = new Set();
+    for (const rawLine of lines || []) {
+        const line = stripBullet(String(rawLine || '')).trim();
+        if (!line) continue;
+        // Split pipe/semicolon clauses so "Resist: Fire | Immune: Poison" parses cleanly.
+        for (const clause of line.split(/[|;]/)) {
+            const trimmed = clause.trim();
+            if (!trimmed) continue;
+            const explicitResist = trimmed.match(/^(?:Resist(?:ance|ances|ant)?(?:\s+to)?)\s*:\s*(.+)$/i);
+            if (explicitResist) {
+                for (const t of extractDamageTypeTokens(explicitResist[1])) resistances.add(t);
+                continue;
+            }
+            const explicitVuln = trimmed.match(/^(?:Vulnerab(?:le|ility|ilities)(?:\s+to)?)\s*:\s*(.+)$/i);
+            if (explicitVuln) {
+                for (const t of extractDamageTypeTokens(explicitVuln[1])) vulnerabilities.add(t);
+                continue;
+            }
+            const explicitImmune = trimmed.match(/^(?:Immun(?:e|ity|ities)(?:\s+to)?)\s*:\s*(.+)$/i);
+            if (explicitImmune) {
+                for (const t of extractDamageTypeTokens(explicitImmune[1])) immunities.add(t);
+                continue;
+            }
+            // Also scan Traits:/Other: inline patterns like "Fire Resistance", "Immune to Poison", "Vulnerable to Cold".
+            for (const match of trimmed.matchAll(/\b(resist(?:ant|ance)?\s+to|immune\s+to|vulnerable\s+to)\s+([a-z,\s/and]+?)(?=[.)]|$)/gi)) {
+                const kind = match[1].toLowerCase();
+                const types = extractDamageTypeTokens(match[2]);
+                const bucket = kind.startsWith('immune') ? immunities : kind.startsWith('vuln') ? vulnerabilities : resistances;
+                for (const t of types) bucket.add(t);
+            }
+            for (const match of trimmed.matchAll(new RegExp(`\\b(${KNOWN_DAMAGE_TYPES.join('|')})\\s+(resistance|immunity|vulnerability)\\b`, 'gi'))) {
+                const type = match[1].toLowerCase();
+                const kind = match[2].toLowerCase();
+                if (kind === 'immunity') immunities.add(type);
+                else if (kind === 'vulnerability') vulnerabilities.add(type);
+                else resistances.add(type);
+            }
+        }
+    }
+    return {
+        resistances: [...resistances],
+        vulnerabilities: [...vulnerabilities],
+        immunities: [...immunities],
+    };
 }
 
 function parseWillpowerLine(lines) {
@@ -511,32 +595,111 @@ function parseGear(lines) {
     };
 }
 
+function parseBonusSequence(raw) {
+    const matches = String(raw || '').match(/[+-]\d+/g);
+    if (!matches || !matches.length) return [];
+    return matches.slice(0, 3).map(val => clampInt(val, -10, 30));
+}
+
+function stripAbilityModFromDamage(damageExpr) {
+    const match = String(damageExpr || '').trim().match(/^(\d+d\d+)/i);
+    return match ? match[1] : String(damageExpr || '1d6').trim();
+}
+
+export function buildAttackSchedule({
+    bonuses = [],
+    attackBonus = 3,
+    damage = '1d6',
+    damageType = '',
+    dualWielding = false,
+    apr = null,
+    bab = null,
+} = {}) {
+    const cleanBonuses = Array.isArray(bonuses) && bonuses.length
+        ? bonuses.slice(0, 3).map(v => clampInt(v, -10, 30))
+        : [clampInt(attackBonus, -10, 30)];
+
+    if (cleanBonuses.length === 1) {
+        const requestedApr = clampIntOr(apr, 0, 0, 3);
+        const primary = cleanBonuses[0];
+        const hasExtraFromBab = (bab != null ? bab >= 8 : false) || requestedApr >= 2;
+        if (hasExtraFromBab) cleanBonuses.push(clampInt(primary - 5, -10, 30));
+        if ((dualWielding && cleanBonuses.length < 3) || requestedApr >= 3) {
+            cleanBonuses.push(clampInt(primary - 5, -10, 30));
+        }
+    }
+
+    const capped = cleanBonuses.slice(0, 3);
+    const hasOffhand = capped.length === 3 || (dualWielding && capped.length === 2);
+    return capped.map((bonus, idx) => {
+        const isOffhand = hasOffhand && idx === capped.length - 1;
+        return {
+            bonus,
+            damage: isOffhand ? stripAbilityModFromDamage(damage) : String(damage || '1d6'),
+            damageType: String(damageType || ''),
+            offhand: isOffhand,
+        };
+    });
+}
+
 function parseCombatLine(lines) {
-    const combatLine = findLine(lines, /^Combat:/i) || findLine(lines, /^Att\/def:/i);
+    const relevantLines = (lines || []).filter(line =>
+        /^(?:Combat|Att\/def|Attack|AC|Total\s*AC|Base\s*AC|Damage|Spell\s*(?:Atk|Attack|Save\s*DC|DC))\s*:/i.test(String(line || '').trim()),
+    );
+    const combatLine = relevantLines.join(' | ');
     if (!combatLine) return {};
     const babMatch = combatLine.match(/BAB:\s*([+-]?\d+)/i);
-    const meleeMatch = combatLine.match(/Melee\b[^:|]*:\s*([+-]?\d+)/i);
-    const rangedMatch = combatLine.match(/Ranged\b[^:|]*:\s*([+-]?\d+)/i);
+    const meleeMatch = combatLine.match(/Melee\b[^:|]*:\s*([+-]?\d+(?:\s*\/\s*[+-]\d+)*)/i);
+    const rangedMatch = combatLine.match(/Ranged\b[^:|]*:\s*([+-]?\d+(?:\s*\/\s*[+-]\d+)*)/i);
     const totalAcMatch = combatLine.match(/Total AC:\s*(\d+)/i);
     const baseAcMatch = combatLine.match(/Base AC:\s*(\d+)/i);
     const acMatch = combatLine.match(/\bAC:\s*(\d+)/i);
     const spellAtkMatch = combatLine.match(/Spell\s*(?:Atk|Attack)\s*:?\s*([+-]?\d+)/i);
     const spellDcMatch = combatLine.match(/Spell\s*(?:Save\s*)?DC\s*:?\s*(\d+)/i);
-    // Multiattack lines look like "+9/+4 / 1d10+4". Only the first attack bonus
-    // is used because attacks-per-round is not modeled by the engine yet.
-    const attackMatch = combatLine.match(/(?:Att\/def|Att|Attack)[^|]*?([+-]\d+)(?:\s*\/\s*[+-]\d+)*\s*\/\s*(\d+d\d+(?:\s*[+-]\s*\d+)?)/i);
+    const attackMatch = combatLine.match(/(?:Att\/def|Att|Attack)[^|]*?([+-]\d+(?:\s*\/\s*[+-]\d+)*)\s*\/\s*(\d+d\d+(?:\s*[+-]\s*\d+)?)(?:\s+([A-Za-z]+))?/i);
+    const standaloneAttackMatch = !attackMatch
+        ? combatLine.match(/(?:^|\|\s*)Attack\s*:\s*([+-]\d+(?:\s*\/\s*[+-]\d+)*)(?:\s*\(([^)]+)\))?/i)
+        : null;
+    const weaponNameMatch = combatLine.match(/(?:^Att\/def:\s*(?:Spell\s*Atk[^|]*\|\s*)?(?:Spell\s*DC[^|]*\|\s*)?)([^|(:]{2,50}?)\s*\(/i);
     const damageMatch = combatLine.match(/(\d+d\d+(?:\s*[+-]\s*\d+)?)/i);
+    const meleeBonuses = meleeMatch ? parseBonusSequence(meleeMatch[1]) : [];
+    const rangedBonuses = rangedMatch ? parseBonusSequence(rangedMatch[1]) : [];
+    const attackBonuses = attackMatch
+        ? parseBonusSequence(attackMatch[1])
+        : (standaloneAttackMatch ? parseBonusSequence(standaloneAttackMatch[1]) : []);
+    const aprMatch = combatLine.match(/\b([1-3])\s*attacks?\b/i);
+    const dualHint = /\b(twin|dual|two[- ]?weapon|offhand)\b/i.test(combatLine);
+    let weaponName = weaponNameMatch && !/^(?:BAB|Combat|Melee|Ranged|Spell|Base|Total|Armor|Attack)$/i.test(cleanText(weaponNameMatch[1]))
+        ? cleanText(weaponNameMatch[1])
+        : '';
+    if (!weaponName && standaloneAttackMatch?.[2]) {
+        const firstPart = cleanText(standaloneAttackMatch[2].split(',')[0] || '');
+        if (firstPart && !/\d+d\d+/i.test(firstPart)) weaponName = firstPart;
+    }
+    const inlineTypeMatch = (standaloneAttackMatch?.[2] || combatLine).match(
+        /\b(slashing|piercing|bludgeoning|fire|cold|acid|lightning|necrotic|radiant|force|psychic|poison|thunder|arts)\b/i,
+    );
+    const damageType = attackMatch?.[3] && KNOWN_DAMAGE_TYPES.includes(attackMatch[3].toLowerCase())
+        ? attackMatch[3]
+        : (inlineTypeMatch ? inlineTypeMatch[1] : '');
     return {
         bab: babMatch ? clampInt(babMatch[1], -10, 30) : null,
-        melee: meleeMatch ? clampInt(meleeMatch[1], -10, 30) : null,
-        ranged: rangedMatch ? clampInt(rangedMatch[1], -10, 30) : null,
+        melee: meleeBonuses.length ? meleeBonuses[0] : null,
+        ranged: rangedBonuses.length ? rangedBonuses[0] : null,
+        meleeBonuses,
+        rangedBonuses,
+        attackBonuses,
+        apr: aprMatch ? clampInt(aprMatch[1], 1, 3) : null,
+        dualWielding: dualHint,
+        weaponName,
         totalAc: totalAcMatch ? clampInt(totalAcMatch[1], 1, 40) : null,
         baseAc: baseAcMatch ? clampInt(baseAcMatch[1], 1, 40) : null,
         ac: acMatch ? clampInt(acMatch[1], 1, 40) : null,
-        attack: attackMatch ? clampInt(attackMatch[1], -10, 30) : null,
+        attack: attackBonuses.length ? attackBonuses[0] : null,
         spellAttack: spellAtkMatch ? clampInt(spellAtkMatch[1], -10, 30) : null,
         spellSaveDC: spellDcMatch ? clampInt(spellDcMatch[1], 1, 40) : null,
         damage: attackMatch ? cleanText(attackMatch[2]) : (damageMatch ? cleanText(damageMatch[1]) : ''),
+        damageType,
     };
 }
 
@@ -589,8 +752,18 @@ export function parseStatSheet(name, classLabel, lines, side, options = {}) {
     const joined = sourceLines.join('\n');
     const hpLine = sourceLines.find(line => /HP\b/i.test(line) && HP_HEADER_RX.test(stripBullet(line))) || '';
     const hpMatch = hpLine.match(HP_HEADER_RX);
-    const currentHp = hpMatch ? parseNumber(hpMatch[2], 10) : 10;
-    const maxHp = hpMatch ? parseNumber(hpMatch[3], currentHp || 10) : Math.max(10, currentHp);
+    const standaloneHpLine = !hpMatch
+        ? sourceLines.find(line => /^\s*(?:[-*+•]\s*)?HP\s*:\s*([+-]?[\d,]+)(?:\s*\/\s*([\d,]+))?/i.test(line)) || ''
+        : '';
+    const standaloneHpMatch = standaloneHpLine
+        ? standaloneHpLine.match(/^\s*(?:[-*+•]\s*)?HP\s*:\s*([+-]?[\d,]+)(?:\s*\/\s*([\d,]+))?/i)
+        : null;
+    const currentHp = hpMatch
+        ? parseNumber(hpMatch[2], 10)
+        : (standaloneHpMatch ? parseNumber(standaloneHpMatch[1], 10) : 10);
+    const maxHp = hpMatch
+        ? parseNumber(hpMatch[3], currentHp || 10)
+        : (standaloneHpMatch ? parseNumber(standaloneHpMatch[2], currentHp || 10) : Math.max(10, currentHp));
     const statusLine = findLine(sourceLines, /^\s*(?:[-*+•]\s*)?Status\s*:/i);
     const statusText = sourceLines.join('\n');
     const fled = sourceLines.some(line => isFledCombatantStatusLine(line));
@@ -607,6 +780,9 @@ export function parseStatSheet(name, classLabel, lines, side, options = {}) {
     const preferRanged = !!rangedWeapon && (combat.ranged == null || combat.melee == null || (combat.ranged || -99) >= (combat.melee || -99));
     const attackRange = preferRanged ? 6 : 1;
     const listedAttack = preferRanged ? combat.ranged : combat.melee;
+    const listedBonuses = preferRanged
+        ? (combat.rangedBonuses?.length ? combat.rangedBonuses : combat.attackBonuses)
+        : (combat.meleeBonuses?.length ? combat.meleeBonuses : combat.attackBonuses);
     const abilityMod = preferRanged ? stats.dexMod : stats.strMod;
     const attackBonus = listedAttack != null
         ? listedAttack
@@ -617,13 +793,18 @@ export function parseStatSheet(name, classLabel, lines, side, options = {}) {
         ?? combat.ac
         ?? (combat.baseAc != null ? combat.baseAc + gear.armorBonus : 10 + stats.dexMod + gear.armorBonus);
     const damage = anyWeapon?.damage || combat.damage || `1d6${abilityMod >= 0 ? `+${abilityMod}` : abilityMod}`;
+    const damageType = anyWeapon?.description?.match(/\b(slashing|piercing|bludgeoning|fire|cold|acid|lightning|necrotic|radiant|force|psychic|poison|thunder|arts)\b/i)?.[1]
+        || combat.damageType
+        || '';
+    const weaponName = anyWeapon?.name || combat.weaponName || '';
     const level = inferLevel(sourceLines, maxHp || currentHp, {
         levelOverride: options.levelOverride,
         fallbackLevel: options.fallbackLevel,
     });
     const statuses = parseStatusConditions(statusLine);
     const maxHpSafe = Math.max(1, maxHp || currentHp || 10);
-    const willpowerSave = parseWillpowerSave(sourceLines);
+    const saves = parseSaves(sourceLines, stats);
+    const willpowerSave = parseWillpowerSave(sourceLines) || saves.will;
     const explicitWillpower = parseWillpowerLine(sourceLines);
     const maxWillpower = explicitWillpower
         ? explicitWillpower.max
@@ -647,18 +828,46 @@ export function parseStatSheet(name, classLabel, lines, side, options = {}) {
     const spellSlots = buildSpellSlots(skills);
 
     const traits = findLine(sourceLines, /^Traits:/i);
-    const notes = [traits, statusLine].filter(Boolean).join(' ').slice(0, 400);
+    const otherLine = findLine(sourceLines, /^Other:/i);
+    const tierLine = findLine(sourceLines, /^Tier:/i);
+    const notes = [traits, otherLine, statusLine].filter(Boolean).join(' ').slice(0, 400);
+    const affinities = parseDamageAffinities(sourceLines);
+    const dualWielding = combat.dualWielding || /\bdual[- ]?wield/i.test(`${otherLine} ${traits}`);
+    const attacks = buildAttackSchedule({
+        bonuses: listedBonuses,
+        attackBonus: clampInt(attackBonus, -10, 30),
+        damage,
+        damageType,
+        dualWielding,
+        apr: combat.apr,
+        bab: combat.bab,
+    });
+    const parsedTier = normalizeEnemyTier(tierLine.replace(/^Tier:\s*/i, ''))
+        || normalizeEnemyTier(otherLine)
+        || normalizeEnemyTier(classLabel)
+        || (side === 'enemy' ? inferEnemyTierFromStats({ maxHp: maxHpSafe, attackBonus }) : '');
+    const isBoss = side === 'enemy' && (parsedTier === 'boss' || parsedTier === 'legendary');
+    const isCaster = combat.spellAttack != null || combat.spellSaveDC != null
+        || /\b(wizard|sorcerer|warlock|cleric|druid|bard|mage|priest|shaman|oracle|caster|acolyte)\b/i.test(`${classLabel} ${otherLine}`);
+    const defaultRow = (attackRange > 1 || (isCaster && maxHpSafe < 45)) ? 'back' : 'front';
 
     return {
         name: cleanText(name || options.fallbackName || classLabel || 'Combatant').slice(0, 80),
         classLabel: cleanText(classLabel).slice(0, 80),
         side,
+        tier: parsedTier,
+        isBoss,
+        row: defaultRow,
         maxHp: maxHpSafe,
         hp: Math.max(0, Math.min(maxHpSafe, currentHp)),
         willpower,
         maxWillpower,
+        saves,
         willpowerSave,
         willpowerImmune: maxWillpower === 0,
+        resistances: affinities.resistances,
+        vulnerabilities: affinities.vulnerabilities,
+        immunities: affinities.immunities,
         attackResource,
         willpowerDamage: attackResource === 'both' ? damage : '',
         attackWillpowerOutcome,
@@ -667,8 +876,11 @@ export function parseStatSheet(name, classLabel, lines, side, options = {}) {
         ac: clampInt(ac, 1, 40) || 12,
         attackBonus: clampInt(attackBonus, -10, 30),
         attackRange,
+        weaponName,
+        attacks,
+        apr: attacks.length,
         damage,
-        damageType: anyWeapon?.description?.match(/\b(slashing|piercing|bludgeoning|fire|cold|acid|lightning|necrotic|radiant|force|psychic|poison)\b/i)?.[1] || '',
+        damageType,
         initiativeBonus: stats.dexMod,
         speed: options.defaultSpeed,
         stats,
@@ -989,20 +1201,30 @@ function defaultPotion() {
  * @returns {object}
  */
 export function buildFallbackPlayer(ctx = {}, movement = 6, willpowerMaxPercent = 30) {
-    const maxWillpower = deriveMaxWillpower(26, 1, 0, willpowerMaxPercent);
+    const maxWillpower = deriveMaxWillpower(12, 1, 1, willpowerMaxPercent);
     return {
         name: cleanText(ctx.name1 || 'Adventurer').slice(0, 80),
         classLabel: 'Adventurer',
         side: 'player',
+        row: 'front',
         isPlayerCharacter: true,
-        maxHp: 26,
-        hp: 26,
+        maxHp: 12,
+        hp: 12,
         willpower: maxWillpower,
         maxWillpower,
-        ac: 14,
-        attackBonus: 4,
+        saves: { fort: 2, ref: 3, will: 1 },
+        willpowerSave: 1,
+        resistances: [],
+        vulnerabilities: [],
+        immunities: [],
+        ac: 13,
+        attackBonus: 3,
         attackRange: 1,
-        damage: '1d8+2',
+        weaponName: 'Longsword',
+        attacks: [{ bonus: 3, damage: '1d8+1', damageType: 'Slashing', offhand: false }],
+        apr: 1,
+        damage: '1d8+1',
+        damageType: 'Slashing',
         initiativeBonus: 2,
         speed: movement,
         stats: { str: 12, dex: 14, con: 12, int: 10, wis: 12, cha: 10, strMod: 1, dexMod: 2, conMod: 1, intMod: 0, wisMod: 1, chaMod: 0 },
@@ -1076,19 +1298,273 @@ function latestUserDeclaration(ctx = {}) {
     return '';
 }
 
-function sanitizeEnemyNames(value) {
+/**
+ * Sanitize explicit enemyNames while preserving duplicate entries so
+ * `["Goblin", "Goblin"]` stays a 2-enemy roster rather than collapsing to 1.
+ * @param {unknown} value
+ * @returns {string[]}
+ */
+export function sanitizeEnemyNames(value) {
     const list = Array.isArray(value) ? value : (value == null ? [] : [value]);
-    const seen = new Set();
     const names = [];
     for (const entry of list) {
         const name = cleanText(entry).slice(0, 80);
-        const key = name.toLowerCase();
-        if (!name || seen.has(key)) continue;
-        seen.add(key);
+        if (!name) continue;
         names.push(name);
-        if (names.length >= 6) break;
+        if (names.length >= 8) break;
     }
     return names;
+}
+
+function disambiguateDuplicateNames(names) {
+    const counts = new Map();
+    for (const name of names) {
+        const key = name.toLowerCase();
+        counts.set(key, (counts.get(key) || 0) + 1);
+    }
+    const seen = new Map();
+    return names.map(name => {
+        const key = name.toLowerCase();
+        if ((counts.get(key) || 0) <= 1) return name;
+        const next = (seen.get(key) || 0) + 1;
+        seen.set(key, next);
+        return `${name} ${next}`;
+    });
+}
+
+function extractCombatProfileBody(content) {
+    const text = String(content || '');
+    const match = text.match(/Combat\s+Profile\s*:\s*([\s\S]*?)(?=\n(?:Species|Personality|Brief Background|Habits|Strengths|Flaws|Worn Equipment|Relationship|Friendship|Affection|\[\/CORE\])|$)/i);
+    return match ? match[1].trim() : '';
+}
+
+/**
+ * Hydrate canonical NPC lorebook `Combat Profile:` stat blocks matching the
+ * requested enemy names (or supplied lorebook/NPC entries).
+ * @param {Record<string, any>} settings
+ * @param {string[]} enemyNames
+ * @param {{ lorebookEntries?: object[], combatProfiles?: Record<string, string|object>, classifier?: object, willpowerMaxPercent?: number, spellCompendium?: object }} [options]
+ * @returns {object[]}
+ */
+export function extractLorebookCombatProfiles(settings, enemyNames = [], options = {}) {
+    const targets = (enemyNames || []).map(name => cleanText(name).toLowerCase()).filter(Boolean);
+    const pool = [];
+    if (Array.isArray(options.lorebookEntries)) pool.push(...options.lorebookEntries);
+    if (Array.isArray(settings?.npcLibrary)) pool.push(...settings.npcLibrary);
+    if (options.combatProfiles && typeof options.combatProfiles === 'object') {
+        for (const [name, raw] of Object.entries(options.combatProfiles)) {
+            if (typeof raw === 'string') {
+                pool.push({ name, content: `Combat Profile: ${raw}` });
+            } else if (raw && typeof raw === 'object') {
+                pool.push({ name: raw.name || name, ...raw });
+            }
+        }
+    }
+    if (!pool.length) return [];
+
+    const matches = [];
+    const matchEntry = (entry, targetName) => {
+        const names = [
+            entry?.name,
+            entry?.comment,
+            ...(Array.isArray(entry?.keys) ? entry.keys : (Array.isArray(entry?.key) ? entry.key : [])),
+        ].map(v => cleanText(v).toLowerCase()).filter(Boolean);
+        return names.some(n => n === targetName || n.includes(targetName) || targetName.includes(n));
+    };
+
+    const parseEntry = (entry, fallbackName = '') => {
+        if (entry?.maxHp != null && entry?.ac != null && entry?.damage) {
+            return { ...entry, side: 'enemy', source: 'lorebook' };
+        }
+        const profileText = entry?.combatProfile || extractCombatProfileBody(entry?.content || '');
+        if (!profileText) return null;
+        const lines = profileText.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+        if (!lines.length) return null;
+        const firstLine = lines[0] || '';
+        const isStatLine = /^(?:tier|hp|hit\s*points|ac|armor|attack|atk|damage|saves?|resist(?:ance)?s?|immune|immunities|vulnerable|vulnerabilities|speed|willpower|wp|skills?|abilities|spells?|traits?|role|notes?|row)\s*:/i.test(firstLine);
+        const parsedHeader = isStatLine ? { name: '', classLabel: '' } : parseNameClass(firstLine);
+        const unit = parseStatSheet(
+            parsedHeader.name || entry?.name || entry?.comment || fallbackName,
+            parsedHeader.classLabel,
+            lines,
+            'enemy',
+            {
+                classifier: options.classifier,
+                willpowerMaxPercent: options.willpowerMaxPercent,
+                spellCompendium: options.spellCompendium,
+            },
+        );
+        if (!unit) return null;
+        unit.source = 'lorebook';
+        return unit;
+    };
+
+    if (targets.length) {
+        const usedKeys = new Set();
+        for (const target of targets) {
+            const entry = pool.find(candidate => matchEntry(candidate, target));
+            if (!entry) continue;
+            const unit = parseEntry(entry, target);
+            if (!unit) continue;
+            const dedupe = `${unit.name.toLowerCase()}:${matches.length}`;
+            if (usedKeys.has(dedupe)) continue;
+            usedKeys.add(dedupe);
+            matches.push(unit);
+        }
+    }
+    return matches;
+}
+
+/**
+ * Extract living creatures from active DUNGEON_REALITY map data matching the
+ * current location, so Tactical/Traditional combat respects objective room canon.
+ * @param {Record<string, any>} settings
+ * @param {string} location
+ * @param {{ chatId?: string, dungeonReality?: object|object[] }} [options]
+ * @returns {string[]}
+ */
+export function extractDungeonRealityCreatures(settings, location = '', options = {}) {
+    const names = [];
+    const locParts = String(location || '').split(',').map(p => cleanText(p).toLowerCase()).filter(Boolean);
+    const leafLocation = locParts[locParts.length - 1] || '';
+
+    const scanAssets = (assets) => {
+        for (const asset of Array.isArray(assets) ? assets : []) {
+            if (!asset || typeof asset !== 'object') continue;
+            const type = String(asset.type || asset.kind || asset.category || '').toUpperCase();
+            if (type !== 'CREATURE' && type !== 'GROUP' && type !== 'ENEMY' && type !== 'MONSTER' && type !== 'NPC') continue;
+            const status = String(asset.status || asset.state || '').toLowerCase();
+            if (/\b(dead|defeated|slain|removed|gone|fled|fleeing|cleared|destroyed|left|disabled|deactivated|dismissed)\b/.test(status)) continue;
+            if (type === 'NPC' && !/\b(hostile|enemy|aggressive|ambush|guard)\b/i.test(`${asset.status || ''} ${asset.state || ''} ${asset.notes || ''} ${asset.description || ''} ${asset.detail || ''}`)) continue;
+            const label = cleanText(asset.name || asset.label || '').slice(0, 80);
+            if (!label) continue;
+            const count = clampIntOr(asset.count ?? asset.quantity, 1, 1, 6);
+            for (let i = 0; i < count && names.length < 8; i += 1) names.push(label);
+        }
+    };
+
+    const scanDungeonSites = (sitesObj) => {
+        if (!sitesObj || typeof sitesObj !== 'object' || !leafLocation) return;
+        for (const site of Object.values(sitesObj)) {
+            if (!site || typeof site !== 'object') continue;
+            const chunks = Array.isArray(site.mapChunks) ? site.mapChunks : [];
+            const docs = [];
+            if (site.document && typeof site.document === 'object') {
+                docs.push(site.document);
+            } else if (chunks.length) {
+                try {
+                    const parsed = parseDungeonMapDocument(chunks[chunks.length - 1], site.siteRoot || '');
+                    if (parsed?.document) docs.push(parsed.document);
+                } catch (_) { /* ignore malformed chunk */ }
+            }
+            for (const doc of docs) {
+                const areas = Array.isArray(doc.areas) ? doc.areas : [];
+                const matchingAreaIds = new Set();
+                for (const area of areas) {
+                    const areaName = cleanText(area?.name || area?.label || area?.id || '').toLowerCase();
+                    if (!areaName) continue;
+                    if (areaName === leafLocation || leafLocation.includes(areaName) || areaName.includes(leafLocation)) {
+                        if (area.id) matchingAreaIds.add(String(area.id).toLowerCase());
+                        matchingAreaIds.add(areaName);
+                    }
+                }
+                const assets = Array.isArray(doc.assets) ? doc.assets : [];
+                const roomAssets = assets.filter(asset => {
+                    const assetLoc = cleanText(asset?.location || '').toLowerCase();
+                    if (!assetLoc) return false;
+                    if (matchingAreaIds.has(assetLoc)) return true;
+                    return assetLoc === leafLocation || leafLocation.includes(assetLoc) || assetLoc.includes(leafLocation);
+                });
+                scanAssets(roomAssets);
+            }
+        }
+    };
+
+    if (Array.isArray(options.dungeonReality)) {
+        scanAssets(options.dungeonReality);
+        return names;
+    }
+    if (options.dungeonReality && typeof options.dungeonReality === 'object') {
+        if (Array.isArray(options.dungeonReality.creatures)) {
+            for (const c of options.dungeonReality.creatures) {
+                if (typeof c === 'string') names.push(cleanText(c).slice(0, 80));
+                else scanAssets([c]);
+            }
+            return names.filter(Boolean).slice(0, 8);
+        }
+        if (Array.isArray(options.dungeonReality.assets)) {
+            scanAssets(options.dungeonReality.assets);
+            return names;
+        }
+        if (options.dungeonReality.sites && typeof options.dungeonReality.sites === 'object') {
+            scanDungeonSites(options.dungeonReality.sites);
+            if (names.length) return names.slice(0, 8);
+        }
+    }
+
+    const chatId = String(options.chatId || '');
+    const liveSites = settings?.chatStates?.[chatId]?.dungeonReality?.sites
+        || settings?.dungeonReality?.sites
+        || null;
+    if (liveSites) {
+        scanDungeonSites(liveSites);
+        if (names.length) return names.slice(0, 8);
+    }
+
+    const maps = settings?.chatStates?.[chatId]?.dungeonMaps
+        || settings?.dungeonMaps
+        || null;
+    if (!maps || typeof maps !== 'object' || !leafLocation) return names;
+    const mapList = Array.isArray(maps) ? maps : Object.values(maps);
+    for (const map of mapList) {
+        const nodes = map?.nodes || map?.cells || map?.areas || map?.rooms;
+        if (!nodes || typeof nodes !== 'object') continue;
+        const nodeList = Array.isArray(nodes) ? nodes : Object.values(nodes);
+        for (const node of nodeList) {
+            const nodeName = cleanText(node?.name || node?.label || node?.id || '').toLowerCase();
+            if (!nodeName || (nodeName !== leafLocation && !leafLocation.includes(nodeName) && !nodeName.includes(leafLocation))) continue;
+            scanAssets(node?.assets || node?.entities || node?.creatures);
+        }
+    }
+    return names.slice(0, 8);
+}
+
+/**
+ * Best-effort async loader for active campaign NPC lorebook entries so live
+ * Tactical & Traditional encounters automatically hydrate canonical NPC
+ * `Combat Profile:` stat blocks. Fail-safe (returns `[]` when offline or in tests).
+ *
+ * @param {Record<string, any>} settings
+ * @param {Record<string, any>} [ctx]
+ * @param {{ chatId?: string, prefix?: string }} [options]
+ * @returns {Promise<object[]>}
+ */
+export async function loadActiveNpcLorebookEntries(settings, ctx = null, options = {}) {
+    if (!ctx || typeof ctx.loadWorldInfo !== 'function') return [];
+    const chatId = String(options.chatId || ctx?.chatId || '');
+    const prefix = String(
+        options.prefix
+        || settings?.chatStates?.[chatId]?.routerCampaignPrefix
+        || settings?.routerCampaignPrefix
+        || '',
+    ).trim();
+    const candidateBooks = [];
+    if (prefix) candidateBooks.push(`${prefix}_NPCs`);
+    else candidateBooks.push('NPCs');
+    const entries = [];
+    for (const bookName of candidateBooks) {
+        try {
+            const book = await ctx.loadWorldInfo(bookName);
+            const rawEntries = book?.entries && typeof book.entries === 'object'
+                ? Object.values(book.entries)
+                : [];
+            for (const entry of rawEntries) {
+                if (!entry || entry.disable === true) continue;
+                entries.push(entry);
+            }
+        } catch (_) { /* lorebook missing or unavailable */ }
+    }
+    return entries;
 }
 
 export function inferTerrainTheme(location = '', scene = '') {
@@ -1184,9 +1660,6 @@ export function collectEncounterContext(settings, ctx = (typeof SillyTavern !== 
         ...parseStandaloneSpells(memo, standaloneNames, { classifier, spellCompendium }),
     ];
     const playerUnits = characterUnits.length ? characterUnits : [buildFallbackPlayer(ctx, movement, willpowerMaxPercent)];
-    // Standalone [ABILITIES]/[SPELLS]/[INVENTORY] blocks belong to the player
-    // character. Never attach them to an arbitrary first party member when the
-    // [CHARACTER] sheet is missing or unparseable.
     const pcUnit = playerUnits.find(unit => unit.isPlayerCharacter === true) || null;
     const partySkillNames = new Set(
         playerUnits
@@ -1208,9 +1681,6 @@ export function collectEncounterContext(settings, ctx = (typeof SillyTavern !== 
         for (const skill of standaloneSkills) {
             const key = String(skill?.name || '').toLowerCase();
             if (!key || byName.has(key)) continue;
-            // A companion's exclusive spell occasionally leaks into the
-            // standalone block because the tracker prompt is not owner-aware.
-            // Keep it off the player character; [PARTY] already owns it.
             if (partySkillNames.has(key) && !pcOwnSkillNames.has(key)) {
                 skipped.push(skill.name);
                 continue;
@@ -1227,8 +1697,6 @@ export function collectEncounterContext(settings, ctx = (typeof SillyTavern !== 
             if (item?.id && !itemById.has(item.id)) itemById.set(item.id, item);
         }
         pcUnit.items = [...itemById.values()];
-        // Preserve gear parsed from the character sheet, then let the dedicated
-        // [INVENTORY] block win on duplicate names.
         const inventoryByName = new Map();
         for (const entry of [...(pcUnit.inventory || []), ...inventory]) {
             const key = String(entry?.name || '').trim().toLowerCase();
@@ -1259,19 +1727,46 @@ export function collectEncounterContext(settings, ctx = (typeof SillyTavern !== 
         ensureSpellSlots(unit);
     }
 
-    const location = locationFromChat(ctx, memo);
+    const chatId = String(ctx?.chatId || ctx?.getCurrentChatId?.() || '');
+    const location = String(options.location || '').trim() || locationFromChat(ctx, memo);
     const scene = sceneExcerpt(ctx, memo);
     const existingCombat = enemies.length > 0 || allies.length > 0;
     const playerDeclaration = String(options.playerDeclaration || latestUserDeclaration(ctx) || '').trim().slice(0, 1200);
     const enemyNames = sanitizeEnemyNames(options.enemyNames);
+    const sceneCreatures = extractDungeonRealityCreatures(settings, location, {
+        chatId,
+        dungeonReality: options.dungeonReality,
+    });
+    const profileLookupNames = enemyNames.length ? enemyNames : sceneCreatures;
+    const knownEnemyProfiles = extractLorebookCombatProfiles(settings, profileLookupNames, {
+        lorebookEntries: options.lorebookEntries,
+        combatProfiles: options.combatProfiles,
+        classifier,
+        willpowerMaxPercent,
+        spellCompendium,
+    });
+    const avgPartyLevel = Math.max(
+        1,
+        Math.round(playerUnits.reduce((sum, u) => sum + (Number(u.level) || 1), 0) / Math.max(1, playerUnits.length)),
+    );
+    const rosterLocked = options.rosterLocked === true
+        || (options.rosterLocked !== false && (enemyNames.length > 0 || (existingCombat && enemies.length > 0)));
+    const engagementRange = String(options.engagementRange || '').trim().toLowerCase();
+    const pacingPreset = String(options.pacingPreset || settings?.combatPacingPreset || 'standard');
 
     return {
-        chatId: String(ctx?.chatId || ctx?.getCurrentChatId?.() || ''),
+        chatId,
         memo,
         location,
         sceneExcerpt: scene,
         playerDeclaration,
         enemyNames,
+        rosterLocked,
+        engagementRange,
+        pacingPreset,
+        sceneCreatures,
+        knownEnemyProfiles,
+        avgPartyLevel,
         freshStart: options.freshStart === true,
         playerUnits,
         enemies,
@@ -1293,9 +1788,22 @@ export function collectEncounterContext(settings, ctx = (typeof SillyTavern !== 
     };
 }
 
+function pickFallbackTierForLevel(avgLevel, isSoloBoss = false) {
+    if (isSoloBoss) {
+        if (avgLevel >= 11) return 'legendary';
+        if (avgLevel >= 4) return 'boss';
+        return 'elite';
+    }
+    if (avgLevel >= 12) return 'boss';
+    if (avgLevel >= 7) return 'elite';
+    if (avgLevel >= 3) return 'soldier';
+    return 'minion';
+}
+
 /**
- * Local, deterministic opposition used when the agent is unavailable or the
- * setting is "existing only" with no active [COMBAT] block.
+ * Local, deterministic opposition used when the agent is unavailable or no
+ * active [COMBAT] block exists. Strictly respects exact named/room headcount
+ * (never pads a 1-enemy boss into 2+ enemies or invents fake variants).
  * @param {object} context
  * @param {number} seed
  * @returns {object[]}
@@ -1310,43 +1818,103 @@ export function buildFallbackEnemies(context, seed = 1) {
         interior: ['Drunken Brawler', 'Mercenary', 'House Guard', 'Duellist'],
         plain: ['Raider', 'Scout', 'Marauder', 'Outrider'],
     }[theme] || ['Raider', 'Scout', 'Marauder', 'Outrider'];
+
     const named = sanitizeEnemyNames(context?.enemyNames);
-    const roster = named.length ? named : themeRoster;
+    const roomCreatures = !named.length ? sanitizeEnemyNames(context?.sceneCreatures) : [];
+    const establishedNames = named.length ? named : roomCreatures;
     const partySize = Math.max(1, Number(context?.partySize) || 1);
-    const count = named.length
-        ? Math.max(2, Math.min(6, named.length > 1 ? named.length : Math.max(2, Math.min(partySize, 4))))
-        : Math.max(2, Math.min(6, partySize));
-    const singleBase = named.length === 1 ? named[0] : '';
-    const variants = ['', ' Archer', ' Bruiser', ' Skirmisher', ' Shaman', ' Veteran'];
+    const avgLevel = Math.max(1, Number(context?.avgPartyLevel) || 1);
+    const pacing = getCombatPacingConfig(context?.pacingPreset);
+    const knownProfiles = Array.isArray(context?.knownEnemyProfiles) ? context.knownEnemyProfiles : [];
+
+    // Strict headcount when established (1+ allowed, zero phantom padding!);
+    // for genuinely unestablished skirmishes, pick a sensible group size matching partySize.
+    const rawNames = establishedNames.length
+        ? disambiguateDuplicateNames(establishedNames)
+        : Array.from({ length: Math.max(1, Math.min(6, partySize)) }, (_, i) => themeRoster[i % themeRoster.length]);
+
+    const soloEncounter = rawNames.length === 1;
     const enemies = [];
-    for (let i = 0; i < count; i += 1) {
-        let name = roster[i % roster.length];
-        if (singleBase && i > 0 && !/\b(archer|brute|shaman|scout|guard|leader|boss|veteran)\b/i.test(singleBase)) {
-            name = `${singleBase}${variants[Math.min(i, variants.length - 1)]}`;
+    for (let i = 0; i < rawNames.length; i += 1) {
+        const name = rawNames[i];
+        const profileMatch = knownProfiles.find(profile => {
+            const pName = String(profile?.name || '').toLowerCase();
+            const cName = name.toLowerCase();
+            return pName && (pName === cName || cName.startsWith(`${pName} `));
+        });
+        if (profileMatch) {
+            enemies.push({
+                ...profileMatch,
+                name,
+                side: 'enemy',
+                source: 'lorebook',
+                _seed: seed + i,
+            });
+            continue;
         }
-        const boss = i === 0;
+
+        const explicitTier = normalizeEnemyTier(name);
+        const soloBoss = soloEncounter && (partySize >= 2 || explicitTier === 'boss' || explicitTier === 'legendary');
+        const tierId = explicitTier || pickFallbackTierForLevel(avgLevel, soloBoss);
+        const band = TC_ENEMY_TIERS[tierId] || TC_ENEMY_TIERS.soldier;
+        const hpRange = soloEncounter && partySize >= 2 ? band.soloHp : band.hp;
+        const baseHp = Math.round((hpRange[0] + hpRange[1]) / 2);
+        const maxHp = Math.max(
+            6,
+            Math.round(baseHp * (establishedNames.length ? 1 : pacing.genericHpMultiplier)),
+        );
+        const ac = Math.round((band.ac[0] + band.ac[1]) / 2);
+        const attackBonus = Math.round((band.attackBonus[0] + band.attackBonus[1]) / 2);
+        const saveMid = Math.round((band.saves[0] + band.saves[1]) / 2);
+        const spellDc = Math.round((band.spellDc[0] + band.spellDc[1]) / 2);
         const namedRanged = /\b(archer|bow|slinger|skirmisher|mage|wizard|sorcerer|shaman|caster)\b/i.test(name);
-        const ranged = namedRanged || (i === 1 && count >= 3);
-        const maxHp = 10 + partySize * 3 + i * 2 + (boss ? 6 : 0);
-        const attackBonus = 3 + Math.floor(partySize / 2) + (boss ? 1 : 0);
-        const damageBonus = 1 + Math.floor(partySize / 2);
+        const ranged = namedRanged || (!establishedNames.length && i === 1 && rawNames.length >= 3);
+        const damageBonus = Math.max(1, Math.floor(attackBonus / 2));
+        const damage = tierId === 'legendary'
+            ? `2d10+${damageBonus}`
+            : tierId === 'boss'
+                ? `2d8+${damageBonus}`
+                : tierId === 'elite'
+                    ? `1d10+${damageBonus}`
+                    : ranged ? `1d8+${damageBonus}` : `1d6+${damageBonus}`;
+        const attacks = buildAttackSchedule({
+            attackBonus,
+            damage,
+            damageType: ranged ? 'Piercing' : 'Slashing',
+            apr: band.apr,
+        });
+        const isBoss = tierId === 'boss' || tierId === 'legendary';
         enemies.push({
             name,
-            classLabel: boss ? 'Leader' : ranged ? 'Skirmisher' : 'Fighter',
+            classLabel: isBoss ? band.label : ranged ? 'Skirmisher' : 'Fighter',
             side: 'enemy',
+            tier: tierId,
+            isBoss,
+            row: ranged ? 'back' : 'front',
             maxHp,
             hp: maxHp,
-            willpower: deriveMaxWillpower(maxHp, 0, 0, context?.willpowerMaxPercent),
-            maxWillpower: deriveMaxWillpower(maxHp, 0, 0, context?.willpowerMaxPercent),
-            ac: 12 + Math.floor(partySize / 2) + (boss ? 1 : 0),
+            saves: { fort: saveMid, ref: saveMid, will: saveMid },
+            willpowerSave: saveMid,
+            willpower: deriveMaxWillpower(maxHp, 0, saveMid, context?.willpowerMaxPercent),
+            maxWillpower: deriveMaxWillpower(maxHp, 0, saveMid, context?.willpowerMaxPercent),
+            resistances: [],
+            vulnerabilities: [],
+            immunities: [],
+            ac,
             attackBonus,
+            spellSaveDC: spellDc,
             attackRange: ranged ? 6 : 1,
-            damage: ranged ? `1d8+${damageBonus}` : `1d6+${damageBonus}`,
-            initiativeBonus: 1 + i,
-            level: Math.max(1, Math.floor(partySize / 2)),
-            notes: `A ${name.toLowerCase()} drawn into the fight.`,
-            skills: fallbackSkills('enemy', boss ? 'Fighter' : ranged ? 'Ranger' : 'Fighter'),
+            weaponName: ranged ? 'Shortbow' : 'Weapon',
+            attacks,
+            apr: attacks.length,
+            damage,
+            damageType: ranged ? 'Piercing' : 'Slashing',
+            initiativeBonus: 1 + (i % 3),
+            level: avgLevel,
+            notes: `${band.label} Tier — drawn into the fight.`,
+            skills: fallbackSkills('enemy', isBoss ? 'Fighter' : ranged ? 'Ranger' : 'Fighter'),
             color: '#e05252',
+            source: 'local',
             _seed: seed + i,
         });
     }
@@ -1382,7 +1950,7 @@ export function resolveEncounterGrid(settings, unitCount, agentEncounter = null)
  * @param {object} context
  * @param {Record<string, any>} settings
  * @param {{ agentEncounter?: object|null, source?: string, seed?: number }} [options]
- * @returns {{ enemies: object[], warnings: string[], sourceSetting: string, agentEncounter: object|null }}
+ * @returns {{ enemies: object[], warnings: string[], sourceSetting: string, agentEncounter: object|null, rosterSource: string }}
  */
 export function selectEncounterEnemies(context, settings, options = {}) {
     const sourceSetting = String(options.source || settings?.tacticalCombatEncounterSource || 'auto');
@@ -1390,40 +1958,47 @@ export function selectEncounterEnemies(context, settings, options = {}) {
     const agentEncounter = options.agentEncounter || null;
 
     let enemies = [];
+    let rosterSource = 'local';
     if (sourceSetting === 'existing') {
         enemies = [...(context.enemies || [])];
+        rosterSource = 'existing';
         if (!enemies.length) {
             throw new Error('No active [COMBAT] enemies were found. Start or import an encounter first, or switch Encounter source to Auto/Agent.');
         }
     } else if (sourceSetting === 'agent') {
-        enemies = agentEncounter?.enemies?.length
-            ? agentEncounter.enemies.map(enemy => ({ ...enemy, side: 'enemy', source: 'agent' }))
-            : buildFallbackEnemies(context, options.seed || 1);
-        if (!agentEncounter?.enemies?.length) warnings.push('The combat agent did not return enemies; a local skirmish was generated instead.');
+        if (agentEncounter?.enemies?.length) {
+            enemies = agentEncounter.enemies.map(enemy => ({ ...enemy, side: 'enemy', source: enemy.source || 'agent' }));
+            rosterSource = 'agent';
+        } else {
+            enemies = buildFallbackEnemies(context, options.seed || 1);
+            rosterSource = enemies.every(e => e.source === 'lorebook') ? 'lorebook' : 'local';
+            warnings.push('The combat agent did not return enemies; a local skirmish was generated instead.');
+        }
     } else if (context.existingCombat && context.enemies.length) {
         enemies = [...context.enemies];
+        rosterSource = 'existing';
     } else if (agentEncounter?.enemies?.length) {
-        enemies = agentEncounter.enemies.map(enemy => ({ ...enemy, side: 'enemy', source: 'agent' }));
+        enemies = agentEncounter.enemies.map(enemy => ({ ...enemy, side: 'enemy', source: enemy.source || 'agent' }));
+        rosterSource = 'agent';
+    } else if (
+        Array.isArray(context.knownEnemyProfiles)
+        && context.knownEnemyProfiles.length > 0
+        && (!context.enemyNames?.length || context.knownEnemyProfiles.length === context.enemyNames.length)
+    ) {
+        enemies = context.knownEnemyProfiles.map(enemy => ({ ...enemy, side: 'enemy', source: 'lorebook' }));
+        rosterSource = 'lorebook';
     } else {
         enemies = buildFallbackEnemies(context, options.seed || 1);
+        rosterSource = enemies.length && enemies.every(e => e.source === 'lorebook') ? 'lorebook' : 'local';
         if (agentEncounter != null) warnings.push('The combat agent did not return enemies; a local skirmish was generated instead.');
     }
 
-    return { enemies, warnings, sourceSetting, agentEncounter };
+    return { enemies, warnings, sourceSetting, agentEncounter, rosterSource };
 }
 
 /**
  * Build the compile set for an encounter that may use an agent-authored enemy
- * roster. `selectEncounterEnemies` replaces the context enemies with
- * `agentEncounter.enemies` for `source: 'agent'` (and for `auto` when there is
- * no existing [COMBAT] block), so `hasPendingPassiveRecipes` /
- * `resolvePendingPassives` would never see agent-authored passives. This helper
- * returns a shallow context copy whose `enemies` are exactly the units the
- * builder will use, sharing the original skill objects so a compiled recipe
- * mutates the encounter payload in place.
- *
- * It never throws and returns the original context unchanged when the agent
- * roster is not used (existing-combat `auto` / `existing`) or empty.
+ * roster.
  * @param {object} context
  * @param {object|null} agentEncounter
  * @param {{ source?: string }} [options]
@@ -1435,15 +2010,13 @@ export function mergeAgentEncounterPassives(context, agentEncounter, options = {
     if (!agentEnemies.length) return context;
     const source = String(options.source || '');
     if (source === 'existing') return context;
-    // Mirror selectEncounterEnemies: the agent roster only wins for an explicit
-    // agent source, or for auto when no usable [COMBAT] opposition exists.
     const existingWins = context.existingCombat
         && Array.isArray(context.enemies)
         && context.enemies.length > 0;
     if (source !== 'agent' && existingWins) return context;
     const enemies = agentEnemies
         .filter(enemy => enemy && typeof enemy === 'object')
-        .map(enemy => ({ ...enemy, side: 'enemy', source: 'agent' }));
+        .map(enemy => ({ ...enemy, side: 'enemy', source: enemy.source || 'agent' }));
     if (!enemies.length) return context;
     return { ...context, enemies };
 }
@@ -1457,7 +2030,7 @@ export function mergeAgentEncounterPassives(context, agentEncounter, options = {
  */
 export function buildEncounterFromContext(context, settings, options = {}) {
     const selection = selectEncounterEnemies(context, settings, options);
-    const { enemies, warnings, sourceSetting, agentEncounter } = selection;
+    const { enemies, warnings, agentEncounter, rosterSource } = selection;
     const playerUnits = (context.playerUnits || []).map(unit => ({ ...unit, side: 'player', source: unit.source || 'memo' }));
     if (!playerUnits.length) throw new Error('No living player characters are available for combat.');
     const allies = (context.allies || []).map(unit => ({ ...unit, side: 'ally', source: unit.source || 'memo' }));
@@ -1471,7 +2044,7 @@ export function buildEncounterFromContext(context, settings, options = {}) {
     const grid = resolveEncounterGrid(settings, allUnits.length, agentEncounter);
     const theme = agentEncounter?.terrainTheme && TC_TERRAIN_THEME_CONFIG[agentEncounter.terrainTheme]
         ? agentEncounter.terrainTheme
-        : (agentEncounter?.enemies?.length ? context.theme : context.theme);
+        : context.theme;
     const seed = Number(options.seed) || (Date.now() & 0x7fffffff);
     const title = String(agentEncounter?.title || (context.location ? `Skirmish at ${context.location}` : 'Tactical Skirmish')).slice(0, 140);
     const description = String(
@@ -1488,15 +2061,15 @@ export function buildEncounterFromContext(context, settings, options = {}) {
         grid,
         terrainRows: agentEncounter?.terrain || null,
         units: allUnits,
-        turnStyle: settings?.tacticalCombatTurnStyle,
+        turnStyle: settings?.tacticalCombatTurnStyle || TC_DEFAULT_TURN_STYLE,
         movement: context.movement,
         willpowerMaxPercent: context.willpowerMaxPercent,
         density: settings?.tacticalCombatTerrainDensity,
+        engagementRange: context.engagementRange || agentEncounter?.engagementRange || '',
+        pacingPreset: context.pacingPreset || settings?.combatPacingPreset || 'standard',
         seed,
         actionCatalog: options.actionCatalog,
-        encounterSource: agentEncounter?.enemies?.length
-            ? 'agent'
-            : (context.existingCombat && sourceSetting !== 'agent' ? 'existing' : 'local'),
+        encounterSource: rosterSource,
         allowFlee: true,
     });
 

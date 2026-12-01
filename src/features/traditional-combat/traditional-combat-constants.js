@@ -25,20 +25,20 @@ export const TRADITIONAL_DEFAULT_TURN_STYLE = 'initiative';
 export const TRADITIONAL_DEFAULT_MAX_TOKENS = 6000;
 export const TRADITIONAL_DEFAULT_MAX_SPECIAL_RESOLUTIONS = 2;
 
-export const TRADITIONAL_ACTION_TYPES = ['attack', 'skill', 'item', 'defend', 'wait', 'flee'];
+export const TRADITIONAL_ACTION_TYPES = ['attack', 'skill', 'item', 'defend', 'switch_row', 'stabilize', 'wait', 'flee'];
 
 export const DEFAULT_TRADITIONAL_ACTION_CATALOG = [
     {
         type: 'attack',
         label: 'Attack',
         enabled: true,
-        description: 'Make one weapon or cantrip attack against a single enemy.',
+        description: 'Make your weapon or cantrip attack sequence (1–3 attacks per APR) against a legal enemy.',
     },
     {
         type: 'skill',
         label: 'Skill',
         enabled: true,
-        description: 'Spend a listed ability or spell on a legal target.',
+        description: 'Spend a listed ability or spell on a legal target (or area).',
     },
     {
         type: 'item',
@@ -50,7 +50,19 @@ export const DEFAULT_TRADITIONAL_ACTION_CATALOG = [
         type: 'defend',
         label: 'Defend',
         enabled: true,
-        description: '+4 AC until the start of your next turn. Consumes your main action.',
+        description: 'Impose Disadvantage on incoming attacks and gain +2 Reflex saves until your next turn. Consumes your main action.',
+    },
+    {
+        type: 'switch_row',
+        label: 'Switch Row',
+        enabled: true,
+        description: 'Shift between Front Row and Back Row as a bonus action.',
+    },
+    {
+        type: 'stabilize',
+        label: 'Stabilize',
+        enabled: true,
+        description: 'Stabilize a downed ally so they stop rolling death saves. Consumes your main action.',
     },
     {
         type: 'wait',

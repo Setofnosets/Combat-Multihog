@@ -12,16 +12,21 @@ import {
     applyOpeningAction,
     applySpecialEffects,
     applySurprise,
+    beginDeployment,
     buildOutcomeSummary,
     completeAgentTurn,
     createStateRng,
     endTurn,
+    finishDeployment,
     getActiveUnit,
     getPendingAgentUnitIds,
     getUnitById,
     prepareSpecialAction,
+    removeUnitDuringDeployment,
     restoreCombatScopedState,
     retreatEncounter,
+    setUnitRowDuringDeployment,
+    toggleUnitBossDuringDeployment,
 } from '../tactical-combat/tactical-combat-engine.js';
 import {
     applyPassiveRecipesToState,
@@ -36,7 +41,7 @@ import {
 } from '../tactical-combat/tactical-combat-agent.js';
 import { flushSkillRegistry } from '../skill-registry/skill-registry-store.js';
 import { backfillSkillRegistry } from '../skill-registry/skill-registry-discovery.js';
-import { collectEncounterContext, mergeAgentEncounterPassives } from '../tactical-combat/tactical-combat-context.js';
+import { collectEncounterContext, loadActiveNpcLorebookEntries, mergeAgentEncounterPassives } from '../tactical-combat/tactical-combat-context.js';
 import {
     clearPendingNarration,
     getEncounterForChat,
@@ -165,6 +170,7 @@ function targetInfo(state, unit) {
     const options = describeTraditionalUnitOptions(state, unit);
     let ids = [];
     if (ui.view.mode === 'attack') ids = options.attackTargets;
+    else if (ui.view.mode === 'stabilize') ids = options.stabilizeTargets || [];
     else if (ui.view.mode === 'skill' && ui.view.selectedSkillId) ids = options.skillTargets[ui.view.selectedSkillId] || [];
     else if (ui.view.mode === 'item' && ui.view.selectedItemId) ids = options.itemTargets[ui.view.selectedItemId] || [];
     const previewsEnabled = getSettings()?.combatShowActionPreviews !== false;
@@ -408,6 +414,9 @@ function applyPlayerAction(action, { autoEndUnit = false } = {}) {
         render();
         return;
     }
+    if (action?.type === 'skill') {
+        state.classSkillUses = (Number(state.classSkillUses) || 0) + 1;
+    }
     if (autoEndUnit && state.status === 'active') {
         const unit = getUnitById(state, action.unitId);
         if (unit) unit.doneForRound = true;
@@ -500,6 +509,10 @@ function resolveTarget(targetId) {
     if (!state || !unit || ui.view.busy) return;
     if (ui.view.mode === 'attack') {
         applyPlayerAction({ type: 'attack', unitId: unit.id, targetId });
+        return;
+    }
+    if (ui.view.mode === 'stabilize') {
+        applyPlayerAction({ type: 'stabilize', unitId: unit.id, targetId });
         return;
     }
     if (ui.view.mode === 'skill') {
@@ -773,13 +786,32 @@ async function runCombatFinalization(state, settings, options = {}) {
     if (!latest || latest.id !== state.id) return true;
     syncCombatResultToMemo(latest, settings);
     queueCombatOutcome(latest, settings, { persist: false, refresh: true });
+    const shouldDispatchFinished = !latest.finalization?.classMasteryDispatched
+        && latest.status !== 'active'
+        && latest.status !== 'cancelled';
     latest.finalization = {
         ...(latest.finalization || {}),
         finalizing: false,
         stage: 'queued',
         finalizedAt: Date.now(),
+        classMasteryDispatched: latest.finalization?.classMasteryDispatched || shouldDispatchFinished,
     };
     persist(latest);
+    if (shouldDispatchFinished && typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+        try {
+            window.dispatchEvent(new CustomEvent('rt_combat_encounter_finished', {
+                detail: {
+                    mode: 'traditional',
+                    chatId,
+                    state: latest,
+                    outcome: latest.status,
+                    enemies: (latest.units || []).filter(u => u.side === 'enemy'),
+                    classSkillUses: Number(latest.classSkillUses || 0),
+                    title: latest.title || '',
+                },
+            }));
+        } catch (_) { /* no-op */ }
+    }
     render();
 
     if (settings.traditionalCombatAutoNarrate !== false && options.autoNarrate !== false) {
@@ -823,6 +855,10 @@ function collectStartContext(settings, options = {}) {
         try { return SillyTavern.getContext(); } catch (_) { return {}; }
     })(), {
         enemyNames: options.enemyNames,
+        rosterLocked: options.rosterLocked,
+        pacingPreset: options.pacingPreset || settings?.combatPacingPreset,
+        dungeonReality: options.dungeonReality,
+        lorebookEntries: options.lorebookEntries,
         playerDeclaration: options.playerDeclaration,
         freshStart: options.freshStart === true,
     });
@@ -1015,6 +1051,11 @@ function applyEncounterOptionsToState(state, settings, options = {}) {
         }
     }
     seedCombatMemo(state, settings);
+    if (state.status === 'active'
+        && settings.tacticalCombatDeploymentPhase !== false
+        && !state.opening) {
+        beginDeployment(state);
+    }
     return openingNeedsAgent;
 }
 
@@ -1152,7 +1193,12 @@ async function runDeferredArchitect(provisional, settings, options = {}) {
     persist(provisional);
     render();
     try {
-        const context = collectStartContext(settings, options);
+        const lorebookEntries = Array.isArray(options.lorebookEntries)
+            ? options.lorebookEntries
+            : await loadActiveNpcLorebookEntries(settings, (() => {
+                try { return SillyTavern.getContext(); } catch (_) { return null; }
+            })(), { chatId });
+        const context = collectStartContext(settings, { ...options, lorebookEntries });
         const passiveWarnings = [];
         if (hasPendingSkillIntents(context)) {
             setBusy(true, 'Classifying abilities…', true);
@@ -1368,7 +1414,12 @@ async function startEncounterFlow(options = {}) {
     const source = String(options.source || settings.traditionalCombatEncounterSource || 'auto');
     let context;
     try {
-        context = collectStartContext(settings, { ...options, source, freshStart });
+        const lorebookEntries = Array.isArray(options.lorebookEntries)
+            ? options.lorebookEntries
+            : await loadActiveNpcLorebookEntries(settings, (() => {
+                try { return SillyTavern.getContext(); } catch (_) { return null; }
+            })(), { chatId: activeChatId });
+        context = collectStartContext(settings, { ...options, lorebookEntries, source, freshStart });
     } catch (error) {
         if (ui.abortController === controller) ui.abortController = null;
         ui.starting = false;
@@ -1638,6 +1689,68 @@ function handleOverlayAction(action, element) {
         case 'mode-attack':
             handleMode('attack');
             break;
+        case 'mode-stabilize':
+            handleMode('stabilize');
+            break;
+        case 'switch-row': {
+            const state = getState();
+            const unit = selectedPlayer(state);
+            if (unit) applyPlayerAction({ type: 'switch_row', unitId: unit.id });
+            break;
+        }
+        case 'deploy-remove': {
+            const state = getState();
+            const unitId = element?.dataset?.unitId || '';
+            if (state?.deployment?.active && unitId) {
+                const res = removeUnitDuringDeployment(state, unitId);
+                if (!res.ok) toast('warning', res.error || 'Could not remove that enemy.');
+                else {
+                    persist(state);
+                    render();
+                }
+            }
+            break;
+        }
+        case 'deploy-boss': {
+            const state = getState();
+            const unitId = element?.dataset?.unitId || '';
+            if (state?.deployment?.active && unitId) {
+                const res = toggleUnitBossDuringDeployment(state, unitId);
+                if (!res.ok) toast('warning', res.error || 'Could not toggle Boss status.');
+                else {
+                    persist(state);
+                    render();
+                }
+            }
+            break;
+        }
+        case 'deploy-row': {
+            const state = getState();
+            const unitId = element?.dataset?.unitId || '';
+            const row = element?.dataset?.row || 'front';
+            if (state?.deployment?.active && unitId) {
+                const res = setUnitRowDuringDeployment(state, unitId, row);
+                if (!res.ok) toast('warning', res.error || 'Could not update row.');
+                else {
+                    persist(state);
+                    render();
+                }
+            }
+            break;
+        }
+        case 'finish-deployment': {
+            const state = getState();
+            const settings = getSettings();
+            if (state?.deployment?.active && !ui.view.busy && finishDeployment(state)) {
+                persist(state);
+                render();
+                if (state.status !== 'active') finishEncounter(state, settings);
+                else if (state.phase === 'enemy' && getPendingAgentUnitIds(state).length) {
+                    toast('info', 'Setup complete. The enemy acts first.');
+                }
+            }
+            break;
+        }
         case 'mode-skill':
             handleMode('skill');
             break;
@@ -1834,6 +1947,7 @@ export async function startTraditionalCombatFromNarrator(args = {}, options = {}
         openingSkill: args.openingSkill,
         surprise: args.surprise,
         enemyNames: args.enemyNames,
+        rosterLocked: args.rosterLocked,
         silentNew: true,
         source: options.source || settings.traditionalCombatEncounterSource || 'auto',
         fromNarrator: true,
