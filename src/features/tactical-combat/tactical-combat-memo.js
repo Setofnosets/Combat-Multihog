@@ -402,7 +402,7 @@ export function clearStaleCombatMemo(previousState, settings) {
  * @param {object} unit
  * @returns {string}
  */
-function terminalStatusFor(unit) {
+function terminalStatusFor(unit, encounterStatus = '') {
     if (!unit) return '';
     if (unit.switchedSides) return 'Switched sides (defected)';
     if (unit.surrendered) {
@@ -415,6 +415,10 @@ function terminalStatusFor(unit) {
             return 'Defeated (Willpower broken)';
         }
         return 'Defeated';
+    }
+    if (unit.downed) {
+        if (encounterStatus === 'defeat') return 'Defeated';
+        return unit.stabilized ? 'Unconscious (Stabilized)' : 'Unconscious (Dying)';
     }
     if (unit.fled) {
         return unit.willpowerBroken ? 'Fled (Willpower broken)' : 'Fled';
@@ -473,9 +477,9 @@ function mergeConditionLine(line, unit) {
     return `${prefix}${rendered.length ? rendered.join(', ') : 'Healthy'}`;
 }
 
-function patchStatusLine(line, unit) {
+function patchStatusLine(line, unit, encounterStatus = '') {
     if (!unit) return line;
-    const terminal = terminalStatusFor(unit);
+    const terminal = terminalStatusFor(unit, encounterStatus);
     if (terminal) {
         const text = String(line || '');
         const standalone = text.match(/^(\s*(?:[-*+•]\s*)?Status\s*:\s*).*$/i);
@@ -487,9 +491,9 @@ function patchStatusLine(line, unit) {
     return mergeConditionLine(line, unit);
 }
 
-function patchResourceLine(line, unit) {
+function patchResourceLine(line, unit, encounterStatus = '') {
     if (!unit) return line;
-    if (/(?:^|\|)\s*(?:[-*+•]\s*)?Status\s*:/i.test(line)) return patchStatusLine(line, unit);
+    if (/(?:^|\|)\s*(?:[-*+•]\s*)?Status\s*:/i.test(line)) return patchStatusLine(line, unit, encounterStatus);
     if (/^\s*Abilities\s*:/i.test(line)) return patchAbilityLine(line, unit.skills || []);
     if (/^\s*(?:[-*+•]\s*)?(?:Spells\s*:\s*)?(?:Cantrips\s*:|Level\s+\d+)/i.test(line)) {
         ensureSpellSlots(unit);
@@ -502,13 +506,14 @@ function patchResourceLine(line, unit) {
  * Patch spell/ability/status lines inside a [CHARACTER] or [PARTY] block.
  * Entries are delimited by HP headers, which is how the tracker writes stat
  * blocks. Lines before the first header are preserved verbatim. A missing
- * Status line is added when the unit ended the fight defeated, fled, broke
- * Willpower, or still has a persistent condition.
+ * Status line is added when the unit ended the fight defeated, downed, fled,
+ * broke Willpower, or still has a persistent condition.
  * @param {string} content
  * @param {object[]} units
+ * @param {string} [encounterStatus]
  * @returns {string}
  */
-function patchResourceEntries(content, units) {
+function patchResourceEntries(content, units, encounterStatus = '') {
     const lines = String(content || '').split(/\r?\n/);
     const used = new Set();
     const output = [];
@@ -520,9 +525,9 @@ function patchResourceEntries(content, units) {
             block = [];
             return;
         }
-        const patched = block.map(line => patchResourceLine(line, current));
+        const patched = block.map(line => patchResourceLine(line, current, encounterStatus));
         if (!patched.some(line => /(?:^|\|)\s*(?:[-*+•]\s*)?Status\s*:/i.test(line))) {
-            const terminal = terminalStatusFor(current);
+            const terminal = terminalStatusFor(current, encounterStatus);
             const conditions = persistentStatuses(current).length
                 ? formatStatusLine(persistentStatuses(current))
                 : '';
@@ -559,13 +564,14 @@ function patchResourceEntries(content, units) {
  * @param {string} memo
  * @param {string} tag
  * @param {object[]} units
+ * @param {string} [encounterStatus]
  * @returns {string}
  */
-function patchNamedResources(memo, tag, units) {
+function patchNamedResources(memo, tag, units, encounterStatus = '') {
     const escaped = String(tag).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const rx = new RegExp(`(\\[${escaped}\\])([\\s\\S]*?)(\\[\\/${escaped}\\])`, 'i');
     return String(memo || '').replace(rx, (full, open, content, close) => {
-        return `${open}${patchResourceEntries(content, units)}${close}`;
+        return `${open}${patchResourceEntries(content, units, encounterStatus)}${close}`;
     });
 }
 
@@ -631,9 +637,10 @@ export function patchCombatResourcesInMemo(memo, state) {
     );
     if (!playerUnits.length) return String(memo || '');
     const pc = playerUnits.find(unit => unit.isPlayerCharacter) || null;
+    const encounterStatus = String(state?.status || state?.outcome?.status || '').toLowerCase();
     let result = String(memo || '');
-    result = patchNamedResources(result, 'CHARACTER', playerUnits);
-    result = patchNamedResources(result, 'PARTY', playerUnits);
+    result = patchNamedResources(result, 'CHARACTER', playerUnits, encounterStatus);
+    result = patchNamedResources(result, 'PARTY', playerUnits, encounterStatus);
     // Standalone [SPELLS]/[ABILITIES]/[INVENTORY] blocks belong to the player
     // character only. Without a parsed [CHARACTER] sheet, do not attach them to
     // an arbitrary party companion.
@@ -709,7 +716,7 @@ export function buildCombatTrackerReport(state, options = {}) {
     for (const unit of state.units || []) {
         const side = unit.side === 'player' ? 'Player' : unit.side === 'ally' ? 'Ally' : 'Enemy';
         const flags = [
-            unit.defeated && unit.defeatCause !== 'surrender' ? 'defeated' : '',
+            (unit.defeated && unit.defeatCause !== 'surrender') || (state.status === 'defeat' && unit.downed) ? 'defeated' : '',
             unit.fled ? 'fled' : '',
             unit.surrendered ? 'surrendered' : '',
             unit.observing ? 'non-combatant observer' : '',
@@ -798,8 +805,8 @@ export function buildCombatTrackerReport(state, options = {}) {
         lines.push('', 'Willpower is restored to max for all survivors after combat. Do not persist current Willpower loss.');
     }
     lines.push(
-        'Combat is OVER. This tracker pass is the post-combat aftermath: apply this report to [CHARACTER]/[PARTY] and record only the macro-level result. Do not re-adjudicate the fight.',
-        'Output [COMBAT]END_COMBAT[/COMBAT] (or omit [COMBAT] entirely). Never re-open [COMBAT] for defeated, fled, surrendered, withdrawn, or otherwise resolved enemies mentioned in the aftermath prose.',
+        'Combat is OVER — even if enemies remain standing (defeat, retreat, surrender, or defection). This tracker pass is the post-combat aftermath: apply this report to [CHARACTER]/[PARTY] and record only the macro-level result. Do not re-adjudicate the fight.',
+        'Output [COMBAT]END_COMBAT[/COMBAT] (or omit [COMBAT] entirely). Never output COMBAT STATE: ACTIVE or HOSTILE, and never re-open [COMBAT] for defeated, fled, surrendered, withdrawn, or surviving enemies from this concluded encounter.',
     );
     return lines.join('\n');
 }

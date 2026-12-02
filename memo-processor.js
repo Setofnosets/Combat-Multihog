@@ -9,9 +9,10 @@
  * Imported by: index.js, renderer.js, quests.js
  */
 
-import { getSettings } from './state-manager.js';
+import { getActiveChatId, getSettings } from './state-manager.js';
 import { DEFAULT_STOCK_PROMPTS, resolveTimePromptKey } from './constants.js';
 import {
+    clampCombatBlockState,
     getCombatMemoState,
     hasActiveEnemyCombatant,
     isResolvedCombatantStatusLine,
@@ -24,10 +25,10 @@ import { getClaimedScriptTags } from './src/features/scripting/script-store.js';
 
 const COMBAT_BLOCK_RX = /\[COMBAT\]([\s\S]*?)\[\/COMBAT\]/i;
 
-const DEFEATED_COMBATANTS_PROMPT_RULE = '- DEFEATED COMBATANTS: While a fight is active, mark defeated enemies as Status: Defeated and do not omit them from the memo. When every enemy is defeated, routed, surrendered, or otherwise out of the fight, close the encounter with END_COMBAT in that same pass; never leave an empty combat block.';
+const DEFEATED_COMBATANTS_PROMPT_RULE = '- DEFEATED COMBATANTS: While a fight is active, mark defeated enemies as Status: Defeated and do not omit them from the memo. When every enemy is defeated, routed, surrendered, or otherwise out of the fight — or when the party is defeated, surrenders, or retreats — close the encounter with END_COMBAT in that same pass; never leave an empty or stale active combat block.';
 const COMBAT_SIDES_PROMPT_RULE = '- COMBAT SIDES: Group combatants under ENEMIES: and NON-PARTY ALLIES: headers, with enemies first. NON-PARTY ALLIES are allied combatants who are NOT listed in [PARTY]. Never put any [PARTY] member in [COMBAT]. Include both headers when non-party allies are present; otherwise include ENEMIES: only.';
-const COMBAT_STATE_PROMPT_RULE = '- COMBAT STATE: Begin every [COMBAT] block with `COMBAT STATE: DORMANT`, `HOSTILE`, or `ACTIVE`. Use DORMANT only for an unresolved encounter whose combatants are still physically present. Use HOSTILE when a hostile action has actually been declared, and ACTIVE while the tactical board owns the fight. Do not use a DORMANT block as a history list for absent, departed, or resolved enemies. Follow the two-beat rule: enemies first introduced in the current scene are DORMANT during their prelude; never mark HOSTILE in the same pass that new enemies first appear unless the player\'s immediately preceding message already declared an attack, hostile spell, charge, or ambush.';
-const COMBAT_RESOLUTION_PROMPT_RULE = '- COMBAT RESOLUTION: Close [COMBAT] with `[COMBAT]END_COMBAT[/COMBAT]` in the same pass that a fight ends, or that a DORMANT encounter ends without combat (successful parley, intimidation, bribe, surrender, withdrawal, or the combatants leave the scene). When every enemy is defeated or otherwise out of the fight, close it in that same pass. Never leave a dormant or empty [COMBAT] block in the memo.';
+const COMBAT_STATE_PROMPT_RULE = '- COMBAT STATE: Begin every [COMBAT] block with `COMBAT STATE: DORMANT` or `HOSTILE`. Never write `COMBAT STATE: ACTIVE` yourself — `ACTIVE` is written exclusively by an active tactical/traditional combat board. Use DORMANT only for an unresolved encounter or post-defeat/post-surrender scene whose combatants are still physically present without active fighting. Use HOSTILE only when a hostile action has actually been declared by a fighting-capable party or enemy. Do not use a DORMANT block as a history list for absent, departed, or resolved enemies. Follow the two-beat rule: enemies first introduced in the current scene are DORMANT during their prelude; never mark HOSTILE in the same pass that new enemies first appear unless the player\'s immediately preceding message already declared an attack, hostile spell, charge, or ambush.';
+const COMBAT_RESOLUTION_PROMPT_RULE = '- COMBAT RESOLUTION: Close [COMBAT] with `[COMBAT]END_COMBAT[/COMBAT]` in the same pass that a fight ends (victory, party defeat at 0 HP, rout, surrender, defection, truce, or withdrawal) or that a DORMANT encounter ends without combat (successful parley, intimidation, bribe, surrender, withdrawal, or the combatants leave the scene). After party defeat or surrender, if surviving enemies remain physically present in the scene, either close [COMBAT] with END_COMBAT or list only those surviving enemies as `COMBAT STATE: DORMANT` — never `HOSTILE` or `ACTIVE`. Never leave an empty [COMBAT] block in the memo.';
 
 // ── String utilities ──────────────────────────────────────────────────────────
 
@@ -487,8 +488,18 @@ function shouldCloseResolvedCombat(priorBody, incomingContent) {
  * matching section in the current memo. New sections are appended.
  * If the AI output contains no bracket tags at all, the current memo is preserved.
  */
-export function mergeMemo(currentMemo, aiOutput) {
+export function mergeMemo(currentMemo, aiOutput, options = {}) {
     const settings = getSettings();
+    const activeChatId = String(options?.chatId || getActiveChatId?.() || '');
+    const boardActive = Boolean(
+        activeChatId && (
+            settings?.tacticalCombatByChat?.[activeChatId]?.status === 'active'
+            || settings?.traditionalCombatByChat?.[activeChatId]?.status === 'active'
+        ),
+    );
+    const allowActiveCombatState = options?.allowActiveCombatState ?? boardActive;
+    const clampCombatToDormant = options?.clampCombatToDormant === true;
+    const excludedCombatEnemies = Array.isArray(options?.excludedCombatEnemies) ? options.excludedCombatEnemies : [];
     const benchCommands = benchCommandsEnabled()
         ? extractBenchCommands(aiOutput)
         : { benches: [], unbenches: [] };
@@ -564,9 +575,14 @@ export function mergeMemo(currentMemo, aiOutput) {
             if (isRemoval) {
                 settings.combatDefeatedUi = [];
             } else {
+                const normalizedCombat = clampCombatBlockState(newContent, {
+                    allowActiveState: allowActiveCombatState,
+                    clampToDormant: clampCombatToDormant,
+                    excludedEnemyNames: excludedCombatEnemies,
+                });
                 const priorMatch = memo.match(COMBAT_BLOCK_RX);
                 const priorBody = priorMatch?.[1] || '';
-                if (shouldCloseResolvedCombat(priorBody, newContent)) {
+                if (shouldCloseResolvedCombat(priorBody, normalizedCombat)) {
                     settings.combatDefeatedUi = [];
                     memo = memo.replace(existingPattern, '').replace(/\n{3,}/g, '\n\n').trim();
                     if (settings.debugMode) console.log('[RPG Tracker] mergeMemo: [COMBAT] resolved — block closed.');
@@ -574,7 +590,7 @@ export function mergeMemo(currentMemo, aiOutput) {
                 }
                 const hadActiveCombat = !!priorMatch;
                 const priorArchive = hadActiveCombat ? settings.combatDefeatedUi : [];
-                const partitioned = partitionResolvedCombatants(newContent, priorArchive);
+                const partitioned = partitionResolvedCombatants(normalizedCombat, priorArchive);
                 mergedContent = partitioned.activeContent;
                 settings.combatDefeatedUi = partitioned.defeatedCombatants;
                 // A partial tracker response must never leave a header-only

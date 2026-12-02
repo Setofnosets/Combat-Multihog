@@ -142,13 +142,13 @@ Use COMBAT STATE: DORMANT only while an encounter is still unresolved and its co
 
 TWO-BEAT ENCOUNTER RULE: when enemies first appear or a confrontation begins, record them as DORMANT and leave room for the prelude/standoff. Only switch the block to HOSTILE in a later pass when the player's action or the scene actually starts the fight. Never introduce new enemies and mark HOSTILE (or call the combat board) in the same turn unless the player's immediately preceding message already declared an attack, hostile spell, charge, or ambush.
 
-Set COMBAT STATE: HOSTILE and COMBAT ROUND 1 in the same pass in which an attack, hostile spell/ability, charge, or ambush is actually declared, or an enemy attacks. Never mark HOSTILE solely because enemies exist or because the party is tense. The tactical board writes COMBAT STATE: ACTIVE when it takes over the encounter; if a tactical-board [COMBAT] block is present, it is authoritative: preserve its roster and stats while the board is active.
+Set COMBAT STATE: HOSTILE and COMBAT ROUND 1 in the same pass in which an attack, hostile spell/ability, charge, or ambush is actually declared, or an enemy attacks (while a fighting-capable party member can fight). Never mark HOSTILE solely because enemies exist or because the party is tense. Never write COMBAT STATE: ACTIVE yourself — ACTIVE is written exclusively by an active tactical/traditional combat board. If a tactical-board [COMBAT] block is present while the board is running, preserve its roster and stats.
 
 Group combatants under ENEMIES: and NON-PARTY ALLIES: headers, with ENEMIES first. NON-PARTY ALLIES means exactly that: allied combatants who are NOT listed in [PARTY]. Never put any [PARTY] member in [COMBAT]. Always include both headers when non-party allies are present. If there are no non-party allies, include ENEMIES: only.
 
 Output fields in this exact order for every combatant. Choose MARTIAL or CASTER Att/def + Spells rules below — never mix styles on the same combatant.
 
-COMBAT STATE: DORMANT|HOSTILE|ACTIVE
+COMBAT STATE: DORMANT|HOSTILE
 COMBAT ROUND X
 ENEMIES:
 Name: current/max HP
@@ -224,9 +224,9 @@ Rules:
   Boss: HP 75–135 (solo 110–190) | AC 16–19 | Attack +9–12 (2 attacks standard) | Spell DC 17–20 | Saves +5–8 (thematic high, one weak)
   Legendary: HP 160–350+ (solo 220–500+) | AC 19–22 | Attack +13–17 (2–3 attacks) | Spell DC 21–24 | Saves +8–12 (two high, one moderate)
 - Firearms (new combatant damage — including enemies you invent when the GM didn't supply stats): ~2–3× typical D&D/PF firearm dice for lethality. Reasonable pistol baseline: 2d8+1 (not 1d8+2); rifle/shotgun higher. Attack bonuses stay normal — only damage scales. Never convert mid-fight.
-- DEFEATED COMBATANTS: While a fight is active, mark defeated enemies as Status: Defeated and do not omit them from the memo. When every enemy is defeated, routed, surrendered, or otherwise out of the fight, close the encounter with END_COMBAT in that same pass; never leave an empty combat block.
+- DEFEATED COMBATANTS: While a fight is active, mark defeated enemies as Status: Defeated and do not omit them from the memo. When every enemy is defeated, routed, surrendered, or otherwise out of the fight — or when the party is defeated, surrenders, or retreats — close the encounter with END_COMBAT in that same pass; never leave an empty or stale active combat block.
 
-COMBAT RESOLUTION: You MUST output \`[COMBAT]END_COMBAT[/COMBAT]\` in the same pass that a fight ends (victory, defeat, rout, surrender, truce, or withdrawal) or a DORMANT encounter ends without combat. Do not put members of [PARTY] into [COMBAT]
+COMBAT RESOLUTION: You MUST output \`[COMBAT]END_COMBAT[/COMBAT]\` in the same pass that a fight ends (victory, party defeat at 0 HP, rout, surrender, defection, truce, or withdrawal) or a DORMANT encounter ends without combat. If surviving enemies stay physically present in the aftermath of a party defeat or surrender, either close [COMBAT] with END_COMBAT or list only those surviving enemies as COMBAT STATE: DORMANT — never HOSTILE or ACTIVE. Do not put members of [PARTY] into [COMBAT]
 
 WILLPOWER TARGETING: Only abilities whose description explicitly targets Willpower should damage it. Use the form 'Abilities: Dread Wail (Will damage 2d6, 6 cells, 1/1; on Willpower break: flee)'. Valid break outcomes: defeat, flee, switch_side, incapacitate, surrender. Ordinary attacks and ordinary fear/charm narration do not reduce Willpower; standard Will-save spells roll d20 + Will save vs Spell DC.
 

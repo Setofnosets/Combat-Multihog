@@ -29,7 +29,7 @@ import { saveSettings } from './src/app/runtime-bridge.js';
 import { runtimeState } from './src/app/runtime-state.js';
 import { isPercentFormula, resolveDiceCompare } from './src/state/dice-compare.js';
 import { buildCyoaModeBlock, STATE_MEMO_INJECT_PREAMBLE } from './constants.js';
-import { buildNarrationBlock, clearNarrationAfterGeneration, markNarrationInjected } from './src/features/tactical-combat/tactical-combat-outcome.js';
+import { buildNarrationBlock, buildPostAftermathTrackerContext, clearNarrationAfterGeneration, markNarrationInjected } from './src/features/tactical-combat/tactical-combat-outcome.js';
 import { getPendingNarration, hasPendingNarration } from './src/features/tactical-combat/tactical-combat-store.js';
 import {
     LEWD_CHANGED_EVENT,
@@ -41,7 +41,7 @@ import {
     isLewdStartLatched,
     markLewdResolutionDelivered,
 } from './src/features/lewd-combat/lewd-combat-context.js';
-import { stripEndedCombatFromMemo } from './src/state/combat-persistence.js';
+import { hasFightingPlayerInMemo, stripEndedCombatFromMemo } from './src/state/combat-persistence.js';
 import { isTacticalCombatMode, isTraditionalCombatMode } from './src/features/combat/combat-mode.js';
 import { isCyoaEnabled, isEffectiveSectionEnabled, isLorebookAgentRuntimeActive, isLocationMappingEnabled } from './src/state/section-enabled.js';
 import { buildNarrativeModeTags, hasInjectableNarrativePacing } from './src/state/narrative-pacing.js';
@@ -710,6 +710,7 @@ export function buildTacticalCombatRuntimeOverride(settings) {
         if (board?.finalization?.finalizing) return '';
         if (!isTacticalCombatMode(settings)) return '';
         if (hasPendingNarration(settings, chatId)) return '';
+        if (!hasFightingPlayerInMemo(settings.currentMemo)) return '';
         const combatState = getCombatState(settings.currentMemo);
         if (combatState === 'absent' || combatState === 'ended') return '';
         if (combatState !== 'engaged') {
@@ -737,6 +738,7 @@ export function buildTraditionalCombatRuntimeOverride(settings) {
         if (!isTraditionalCombatMode(settings)) return '';
         if (board?.finalization?.finalizing) return '';
         if (hasPendingNarration(settings, chatId)) return '';
+        if (!hasFightingPlayerInMemo(settings.currentMemo)) return '';
         const combatState = getCombatState(settings.currentMemo);
         if (combatState === 'absent' || combatState === 'ended') return '';
         if (combatState !== 'engaged') {
@@ -776,6 +778,7 @@ function tacticalCombatToolAvailable() {
         const board = s.tacticalCombatByChat?.[chatId];
         if (board?.status === 'active' || board?.finalization?.finalizing) return false;
         if (hasPendingNarration(s, chatId)) return false;
+        if (!hasFightingPlayerInMemo(s.currentMemo)) return false;
         if (s.tacticalCombatAutoStartOnHostility === false) return false;
         if (s.tacticalCombatEncounterSource === 'existing') {
             const rosterState = getCombatState(s.currentMemo);
@@ -804,6 +807,7 @@ export function syncTacticalCombatToolRegistration() {
         const board = s.tacticalCombatByChat?.[chatId];
         const boardActive = board?.status === 'active' || !!board?.finalization?.finalizing;
         const pendingResult = hasPendingNarration(s, chatId);
+        const partyCanFight = hasFightingPlayerInMemo(s.currentMemo);
         const rosterState = getCombatState(s.currentMemo);
         const waitingForExistingRoster = s.tacticalCombatEncounterSource === 'existing'
             && (rosterState === 'absent' || rosterState === 'ended');
@@ -812,6 +816,7 @@ export function syncTacticalCombatToolRegistration() {
             && s.tacticalCombatAutoStartOnHostility !== false
             && !boardActive
             && !pendingResult
+            && partyCanFight
             && !waitingForExistingRoster
             && !coolingDown;
         const requirePcKey = s.combatRequirePcInvolvement === true ? 'pc_only' : 'any';
@@ -938,6 +943,7 @@ function traditionalCombatToolAvailable() {
         const board = s.traditionalCombatByChat?.[chatId];
         if (board?.status === 'active' || board?.finalization?.finalizing) return false;
         if (hasPendingNarration(s, chatId)) return false;
+        if (!hasFightingPlayerInMemo(s.currentMemo)) return false;
         if (s.traditionalCombatAutoStartOnHostility === false) return false;
         if (s.traditionalCombatEncounterSource === 'existing') {
             const rosterState = getCombatState(s.currentMemo);
@@ -957,6 +963,7 @@ export function syncTraditionalCombatToolRegistration() {
         const board = s.traditionalCombatByChat?.[chatId];
         const boardActive = board?.status === 'active' || !!board?.finalization?.finalizing;
         const pendingResult = hasPendingNarration(s, chatId);
+        const partyCanFight = hasFightingPlayerInMemo(s.currentMemo);
         const rosterState = getCombatState(s.currentMemo);
         const waitingForExistingRoster = s.traditionalCombatEncounterSource === 'existing'
             && (rosterState === 'absent' || rosterState === 'ended');
@@ -965,6 +972,7 @@ export function syncTraditionalCombatToolRegistration() {
             && s.traditionalCombatAutoStartOnHostility !== false
             && !boardActive
             && !pendingResult
+            && partyCanFight
             && !waitingForExistingRoster
             && !coolingDown;
         const requirePcKey = s.combatRequirePcInvolvement === true ? 'pc_only' : 'any';
@@ -2122,8 +2130,8 @@ export function installInterceptor() {
                 injections += pendingKind === 'lewd'
                     ? LEWD_COMBAT_RESULT_NOTICE
                     : pendingKind === 'traditional'
-                        ? `[TRADITIONAL_COMBAT_RESULT_NOTICE]\nA traditional turn-based encounter triggered by the previous player action has just resolved. Combat is OVER; this turn is the post-combat aftermath. The full authoritative result is attached as a system note after this message. It is not a new player action; continue from its aftermath. The State Tracker must output [COMBAT]END_COMBAT[/COMBAT] (or omit [COMBAT]) and must never re-open [COMBAT] for defeated, fled, surrendered, or withdrawn enemies mentioned in the prose.\n[/TRADITIONAL_COMBAT_RESULT_NOTICE]\n\n`
-                        : `[TACTICAL_COMBAT_RESULT_NOTICE]\nA tactical combat triggered by the previous player action has just resolved. Combat is OVER; this turn is the post-combat aftermath. The full authoritative result is attached as a system note after this message. It is not a new player action; continue from its aftermath. The State Tracker must output [COMBAT]END_COMBAT[/COMBAT] (or omit [COMBAT]) and must never re-open [COMBAT] for defeated, fled, surrendered, or withdrawn enemies mentioned in the prose.\n[/TACTICAL_COMBAT_RESULT_NOTICE]\n\n`;
+                        ? `[TRADITIONAL_COMBAT_RESULT_NOTICE]\nA traditional turn-based encounter triggered by the previous player action has just resolved. Combat is OVER — even if enemies remain standing; this turn is the post-combat aftermath. The full authoritative result is attached as a system note after this message. It is not a new player action; continue from its aftermath. The State Tracker must close [COMBAT] with [COMBAT]END_COMBAT[/COMBAT] (or omit [COMBAT]), or at most record still-present surviving enemies as COMBAT STATE: DORMANT — never ACTIVE or HOSTILE — and must never re-open [COMBAT] for defeated, fled, surrendered, or withdrawn enemies mentioned in the prose.\n[/TRADITIONAL_COMBAT_RESULT_NOTICE]\n\n`
+                        : `[TACTICAL_COMBAT_RESULT_NOTICE]\nA tactical combat triggered by the previous player action has just resolved. Combat is OVER — even if enemies remain standing; this turn is the post-combat aftermath. The full authoritative result is attached as a system note after this message. It is not a new player action; continue from its aftermath. The State Tracker must close [COMBAT] with [COMBAT]END_COMBAT[/COMBAT] (or omit [COMBAT]), or at most record still-present surviving enemies as COMBAT STATE: DORMANT — never ACTIVE or HOSTILE — and must never re-open [COMBAT] for defeated, fled, surrendered, or withdrawn enemies mentioned in the prose.\n[/TACTICAL_COMBAT_RESULT_NOTICE]\n\n`;
             }
 
             if (settings.enabled) {
@@ -4453,9 +4461,19 @@ export async function onGenerationEnded() {
         // real narrator message actually carried the result. Quiet/impersonate,
         // swipes/regenerates, and stopped generations keep the pending payload so
         // a transient failure cannot silently eat the fight's aftermath.
+        const aftermathChatId = getActiveChatId();
+        const pendingBeforeClear = getPendingNarration(settings, aftermathChatId || null);
+        const deliveredBoardAftermath = (generationDelivered
+            && !['quiet', 'impersonate'].includes(typeLower)
+            && pendingBeforeClear
+            && pendingBeforeClear.injectedAt
+            && (!pendingBeforeClear.injectedFor || !aftermathChatId || String(pendingBeforeClear.injectedFor) === String(aftermathChatId))
+            && (pendingBeforeClear.kind === 'tactical' || pendingBeforeClear.kind === 'traditional'))
+            ? pendingBeforeClear
+            : null;
         if (generationDelivered
             && !['quiet', 'impersonate', 'swipe', 'regenerate'].includes(typeLower)) {
-            clearNarrationAfterGeneration(settings, getActiveChatId(), { save: true });
+            clearNarrationAfterGeneration(settings, aftermathChatId, { save: true });
         }
         removeTacticalResultInjections(chat);
 
@@ -4639,7 +4657,19 @@ export async function onGenerationEnded() {
                 _stateTrackerAutoTick = 0;
                 if (settings.debugMode) console.log("[RPG Tracker] Triggering State Model pass...", combinedNarrative);
                 if (typeof globalThis._rpgRunStateModelPass === 'function') {
-                    chatCommitResult(ownsChat, await globalThis._rpgRunStateModelPass(combinedNarrative));
+                    const aftermathOptions = deliveredBoardAftermath
+                        ? buildPostAftermathTrackerContext(deliveredBoardAftermath)
+                        : null;
+                    if (aftermathOptions) {
+                        chatCommitResult(ownsChat, await globalThis._rpgRunStateModelPass(
+                            combinedNarrative,
+                            false,
+                            null,
+                            aftermathOptions,
+                        ));
+                    } else {
+                        chatCommitResult(ownsChat, await globalThis._rpgRunStateModelPass(combinedNarrative));
+                    }
                 }
             } else {
                 if (settings.debugMode) console.log(`[RPG Tracker] State Tracker skipped (tick ${_stateTrackerAutoTick}/${stateRunEvery}).`);
@@ -4672,6 +4702,8 @@ export async function onGenerationEnded() {
         // throttled/off) has finished. Remove any closed [COMBAT] block so it
         // cannot become a ghost card or leak into the next scene's prompt.
         stripEndedCombatAftermath(settings);
+        syncTacticalCombatToolRegistration();
+        syncTraditionalCombatToolRegistration();
 
         // Map Updater cadence is independent of Lorebook Agent. It can run every turn
         // while LA stays on a slower record/relationship schedule. Occupancy runs before

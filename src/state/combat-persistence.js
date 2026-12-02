@@ -77,6 +77,176 @@ export function stripEndedCombatFromMemo(memo) {
         .trim();
 }
 
+const STANDALONE_HP_RX = /^(?:HP|Hit\s+Points)\s*:\s*([+-]?[\d,]+|\?+)(?:\s*\/\s*([\d,]+|\?+))?/i;
+const PLAYER_UNABLE_TO_FIGHT_STATUS_RX = /(?:^|\|)\s*Status\s*:\s*(?:[^|\n]*\b)?(?:defeated|dead|fled|retreated|routed|surrendered|incapacitated|unconscious|dying|willpower\s+broken)\b/i;
+
+function stripRenderMarkers(line) {
+    return String(line || '')
+        .replace(/\(\([^)]*\)\)/g, ' ')
+        .replace(/^[-*+•]\s*/, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+}
+
+function normalizeUnitKey(name) {
+    return String(name || '')
+        .replace(/\{\{user\}\}/gi, '')
+        .replace(/\([^)]*\)/g, '')
+        .replace(/^[-*+•]\s*/, '')
+        .replace(/\s+/g, ' ')
+        .trim()
+        .toLowerCase();
+}
+
+function splitMemoEntries(blockBody, singleFallback = false) {
+    const lines = String(blockBody || '')
+        .split(/\r?\n/)
+        .map(stripRenderMarkers)
+        .filter(Boolean);
+    if (!lines.length) return [];
+    const entries = [];
+    let current = [];
+    for (const line of lines) {
+        if (COMBATANT_HP_RX.test(line)) {
+            if (current.length) entries.push(current);
+            current = [line];
+        } else if (current.length) {
+            current.push(line);
+        } else if (singleFallback) {
+            current.push(line);
+        }
+    }
+    if (current.length) entries.push(current);
+    return entries;
+}
+
+function parseEntryHp(lines) {
+    for (const line of lines) {
+        const header = line.match(COMBATANT_HP_RX);
+        if (header) {
+            if (/^\?+$/.test(header[2])) return null;
+            const value = Number(String(header[2]).replace(/,/g, ''));
+            if (Number.isFinite(value)) return value;
+        }
+        const standalone = line.match(STANDALONE_HP_RX);
+        if (standalone) {
+            if (/^\?+$/.test(standalone[1])) return null;
+            const value = Number(String(standalone[1]).replace(/,/g, ''));
+            if (Number.isFinite(value)) return value;
+        }
+    }
+    return null;
+}
+
+/**
+ * Returns false only when [CHARACTER]/[PARTY] exist with parseable player
+ * entries and EVERY parsed player unit is at <= 0 HP or has an incapacitating
+ * status (Defeated, Dead, Unconscious, Dying, Incapacitated, Willpower broken,
+ * Fled, Surrendered). Returns true when no roster exists or no HP/status can be
+ * determined so new/custom chats are never locked out.
+ *
+ * @param {string} memo
+ * @returns {boolean}
+ */
+export function hasFightingPlayerInMemo(memo) {
+    const source = String(memo || '');
+    const charMatch = source.match(/\[CHARACTER\]([\s\S]*?)\[\/CHARACTER\]/i);
+    const partyMatch = source.match(/\[PARTY\]([\s\S]*?)\[\/PARTY\]/i);
+    if (!charMatch && !partyMatch) return true;
+
+    const entries = [
+        ...(charMatch ? splitMemoEntries(charMatch[1], true) : []),
+        ...(partyMatch ? splitMemoEntries(partyMatch[1], false) : []),
+    ];
+    if (!entries.length) return true;
+
+    let parsedCount = 0;
+    for (const entryLines of entries) {
+        const hp = parseEntryHp(entryLines);
+        const unableByStatus = entryLines.some(line => PLAYER_UNABLE_TO_FIGHT_STATUS_RX.test(line));
+        if (hp === null && !unableByStatus) continue;
+        parsedCount += 1;
+        if ((hp === null || hp > 0) && !unableByStatus) return true;
+    }
+    return parsedCount === 0;
+}
+
+/**
+ * Normalize an incoming State Tracker [COMBAT] block body:
+ * - When `allowActiveState` is false (no tactical/traditional board is active),
+ *   downgrades LLM-authored `COMBAT STATE: ACTIVE` to `COMBAT STATE: DORMANT`
+ *   and removes stale `COMBAT ROUND N` lines.
+ * - When `clampToDormant` is true (immediate post-aftermath State Tracker pass),
+ *   clamps any engaged state (ACTIVE/HOSTILE/etc. or headerless) to
+ *   `COMBAT STATE: DORMANT` and strips `COMBAT ROUND N`.
+ * - When `excludedEnemyNames` is provided, removes those already-resolved enemy
+ *   entries so defeated/fled foes from a concluded board cannot be resurrected.
+ *
+ * @param {string} content
+ * @param {{ allowActiveState?: boolean, clampToDormant?: boolean, excludedEnemyNames?: string[] }} [options]
+ * @returns {string}
+ */
+export function clampCombatBlockState(content, options = {}) {
+    const raw = String(content || '').trim();
+    if (!raw) return '';
+    if (getCombatMemoState(`[COMBAT]\n${raw}\n[/COMBAT]`) === 'ended') return raw;
+
+    const allowActiveState = options.allowActiveState === true;
+    const clampToDormant = options.clampToDormant === true;
+    const excludedSet = new Set(
+        (Array.isArray(options.excludedEnemyNames) ? options.excludedEnemyNames : [])
+            .map(normalizeUnitKey)
+            .filter(Boolean),
+    );
+
+    let working = raw;
+    if (excludedSet.size > 0) {
+        const { tokens } = parseCombatLayout(working);
+        working = tokens.flatMap(token => {
+            if (token.type === 'line' || token.type === 'header') return [token.line];
+            if (token.entity.side === 'enemies' && excludedSet.has(normalizeUnitKey(token.entity.name))) {
+                return [];
+            }
+            return token.entity.lines;
+        }).join('\n').trim();
+    }
+
+    const explicitMatch = working.match(COMBAT_STATE_RX);
+    const explicit = explicitMatch?.[1]?.toLowerCase() || '';
+    const shouldDowngradeActive = !allowActiveState && explicit === 'active';
+    const shouldClampEngaged = clampToDormant && (!explicit || ENGAGED_COMBAT_STATES.has(explicit));
+
+    if (!shouldDowngradeActive && !shouldClampEngaged) {
+        if (clampToDormant) {
+            return working
+                .split(/\r?\n/)
+                .filter(line => !COMBAT_ROUND_RX.test(line))
+                .join('\n')
+                .trim();
+        }
+        return working;
+    }
+
+    const lines = working.split(/\r?\n/);
+    let replacedHeader = false;
+    const nextLines = [];
+    for (const line of lines) {
+        if (COMBAT_STATE_RX.test(line)) {
+            if (!replacedHeader) {
+                nextLines.push('COMBAT STATE: DORMANT');
+                replacedHeader = true;
+            }
+            continue;
+        }
+        if (COMBAT_ROUND_RX.test(line)) continue;
+        nextLines.push(line);
+    }
+    if (!replacedHeader) {
+        nextLines.unshift('COMBAT STATE: DORMANT');
+    }
+    return nextLines.join('\n').trim();
+}
+
 /**
  * @param {string} line
  * @returns {'enemies'|'allies'|null}

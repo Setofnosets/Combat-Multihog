@@ -1278,6 +1278,26 @@ function getSettingsInternal(extensionSettings) {
         }
         s.mapEvolutionAllScopeQueueCountApplied = true;
     }
+    // One-shot migration: replace the legacy outcome prompt concluding sentence
+    // that told the narrator "The fight is over unless remaining enemies are
+    // listed above" (which broke defeat/retreat/surrender aftermath).
+    if (!s.combatOutcomePromptDefeatFixApplied) {
+        const legacyOutcomeTail = 'Continue the main narrative from this aftermath. The fight is over unless remaining enemies are listed above. This turn is post-combat aftermath, not a new encounter. Do not restart it, resurrect defeated combatants, or contradict the survivors, enemies, and casualties listed. Describe the immediate consequences, reactions, and what the party sees next. The State Tracker must output [COMBAT]END_COMBAT[/COMBAT] (or omit [COMBAT]) and must never re-open [COMBAT] for defeated, fled, surrendered, or withdrawn enemies mentioned in the prose.';
+        const updatedOutcomeTail = 'Continue the main narrative from this aftermath. Combat is OVER — even if enemies remain standing (defeat, retreat, surrender, or defection). This turn is post-combat aftermath, not a new encounter. Do not restart combat, resurrect defeated combatants, or contradict the survivors, enemies, and casualties listed. Describe the immediate consequences, reactions, and what happens next. The State Tracker must close [COMBAT] with [COMBAT]END_COMBAT[/COMBAT] (or omit [COMBAT]), or at most record still-present surviving enemies as COMBAT STATE: DORMANT — never COMBAT STATE: ACTIVE or HOSTILE — and must never re-open [COMBAT] for defeated, fled, surrendered, or withdrawn enemies.';
+        const migrateOutcomePrompts = (target) => {
+            if (!target || typeof target !== 'object') return;
+            for (const key of ['tacticalCombatOutcomePrompt', 'traditionalCombatOutcomePrompt']) {
+                if (typeof target[key] === 'string' && target[key].includes(legacyOutcomeTail)) {
+                    target[key] = target[key].replace(legacyOutcomeTail, updatedOutcomeTail);
+                }
+            }
+        };
+        migrateOutcomePrompts(s);
+        for (const snapshot of Object.values(s.chatStates || {})) {
+            migrateOutcomePrompts(snapshot);
+        }
+        s.combatOutcomePromptDefeatFixApplied = true;
+    }
     s.mapEvolutionTickRandomize = s.mapEvolutionTickRandomize !== false;
     if (!Array.isArray(s.mapEvolutionSelectedRoots)) s.mapEvolutionSelectedRoots = [];
     s.mapEvolutionIntervalHours = (() => {
@@ -1738,6 +1758,7 @@ export const CHAT_STATE_GLOBAL_UI_KEYS = [
     'combatPacingPreset',
     'combatRequirePcInvolvement',
     'combatBalancePacingMigratedV1',
+    'combatOutcomePromptDefeatFixApplied',
     'tacticalCombatEnabled',
     'tacticalCombatGridPreset',
     'tacticalCombatGridRows',
