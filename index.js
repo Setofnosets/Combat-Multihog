@@ -5,7 +5,7 @@ import { createEmptySkillRegistry } from './src/features/skill-registry/skill-re
 import { buildDirectPromptSystemPrompt, DIRECT_PROMPT_SYSTEM_MODES } from './src/state/direct-prompt-system.js';
 import { diffTextLines, diffHasChanges } from './prompt-diff.js';
 import { sendStateRequest, fetchOllamaModels, fetchOpenAIModels, testOpenAIConnection, getConnectionProfiles, getCurrentCompletionPreset, setCompletionPreset, syncCombatProfile, resetCombatProfileOverride, isCombatEngaged } from './llm-client.js';
-import { getDiceToolName, getDiceCommandName, getDiceCommandAliases, doDiceRoll, registerDiceFunctionTool, syncLocationMappingRuntime, syncDiceFunctionToolForRngContext, registerDiceSlashCommand, installInterceptor, getNarrativeBlocks, onGenerationStarted, onGenerationEnded, onMapArchitectAssistantMessage, handleRelationshipSwipeChange, applyStateTrackerRelationshipCommands, resetRouterTick, getRouterTick, getMapUpdaterTick, resetRouterAutoTick, getRouterSchedulerInternals, makeRngQueue, buildRngBlock, RNG_QUEUE_LEN, syncTacticalCombatToolRegistration, syncTraditionalCombatToolRegistration, syncLewdCombatToolRegistration, ensureChatClassSystemState, extractPcClassAndLevelFromMemo, syncClassSystemIntoMemoAndPersist, bootstrapClassSystemForActiveChat, scheduleMissingClassCompilations } from './narrative-hooks.js';
+import { getDiceToolName, getDiceCommandName, getDiceCommandAliases, doDiceRoll, registerDiceFunctionTool, syncLocationMappingRuntime, syncDiceFunctionToolForRngContext, registerDiceSlashCommand, installInterceptor, getNarrativeBlocks, onGenerationStarted, onGenerationEnded, onMapArchitectAssistantMessage, handleRelationshipSwipeChange, applyStateTrackerRelationshipCommands, resetRouterTick, getRouterTick, getMapUpdaterTick, resetRouterAutoTick, getRouterSchedulerInternals, makeRngQueue, buildRngBlock, RNG_QUEUE_LEN, syncTacticalCombatToolRegistration, syncTraditionalCombatToolRegistration, syncLewdCombatToolRegistration, ensureChatClassSystemState, extractPcClassAndLevelFromMemo, syncClassSystemIntoMemoAndPersist, bootstrapClassSystemForActiveChat, scheduleMissingClassCompilations, recordClassSystemSwipeMutation } from './narrative-hooks.js';
 import { deduplicateMemo, mergeMemo, computeDelta, escapeHtml, escapeRegex, highlightParens, cleanToolCallMessage, cleanMessageContent, getLastUserAction, buildLorebookContext, buildModulesInstructionText, buildModuleFormatInstruction, parseQuestsFromMemo, syncQuestsFromMemo, syncQuestsToMemo, writeQuestsToMemo, getQuestMood, extractCurrentTimeStr, stripArchivedQuestsFromMemo, stripCompletedQuestsFromMemo, applyQuestSyncAndStripMemo, isArchivedQuestStatus, removeArchivedQuest, parseInWorldTime, formatInWorldTime, sanitizeLorebookRecordContent, memoForTrackerContext, memoForGmContext } from './memo-processor.js';
 import { renderSubFieldByRule, tryRenderMarker, renderCustomBlockLine, stripMemoHtml, escapeHtmlWithColor, parseMemoBlocks, getPageSize, loadCollapsed, saveCollapsed, loadDetached, saveDetached, loadPartyCompact, savePartyCompact, blockToItems, renderMemoAsCards, renderTabModeView, renderBottomXpBar, renderQuestLog, renderLorebookTerminal, loadActiveTab, saveActiveTab, getTimeOfDayInfo, renderDayNightBadge, MARKER_TYPE_MAP, getMarkerLibraryKeys, loadBenchedExpanded, saveBenchedExpanded } from './renderer.js';
 import { unregisterLogQuestTool, checkQuestDeadlines, renderQuestsAsPlainText } from './quests.js';
@@ -113,6 +113,7 @@ import {
     applyCombatMasteryTick,
     applyLevelUpMasteryTick,
 } from './src/features/class-system/class-system-engine.js';
+import { captureClassSystemSnapshot } from './src/features/class-system/class-system-store.js';
 import { stripClassSystemBlock } from './src/features/class-system/class-system-memo.js';
 import { ensureSkillRegistry } from './src/features/skill-registry/skill-registry.js';
 import { mirrorSkillRegistryToLorebook } from './src/features/skill-registry/skill-lorebook.js';
@@ -3459,6 +3460,7 @@ async function runStateModelPass(narrativeOutput, isFullContext = false, overrid
                     if (csState) {
                         const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
                         if (narratedCombatEnded) {
+                            const beforeTick = captureClassSystemSnapshot(csState);
                             applyCombatMasteryTick(
                                 csState,
                                 { outcome: 'victory', enemyTier: 'soldier', title: 'Narrated Combat' },
@@ -3468,6 +3470,7 @@ async function runStateModelPass(narrativeOutput, isFullContext = false, overrid
                                     level,
                                 },
                             );
+                            recordClassSystemSwipeMutation(SillyTavern.getContext()?.chat, settings, passChatId, beforeTick, csState);
                         }
                         syncClassSystemIntoMemoAndPersist(settings, passChatId, csState, { save: false, updateUi: false });
                         scheduleMissingClassCompilations(settings, passChatId, csState, narrativeOutput || settings.currentMemo);
@@ -3792,11 +3795,13 @@ function handleLevelUp() {
         try {
             const csState = ensureChatClassSystemState(settings, chatId);
             if (csState) {
+                const beforeTick = captureClassSystemSnapshot(csState);
                 const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
                 applyLevelUpMasteryTick(csState, level, {
                     requireCapstone: settings.classSystemRequireCapstone === true,
                     registry: ensureSkillRegistry(settings),
                 });
+                recordClassSystemSwipeMutation(SillyTavern.getContext()?.chat, settings, chatId, beforeTick, csState);
                 syncClassSystemIntoMemoAndPersist(settings, chatId, csState);
             }
         } catch (err) {
@@ -8485,8 +8490,8 @@ function organizeConnectionSettingsUI() {
         };
         if (event_types.CHAT_CHANGED) eventSource.on(event_types.CHAT_CHANGED, catchUpMapArchitectFence);
         if (event_types.CHAT_LOADED) eventSource.on(event_types.CHAT_LOADED, catchUpMapArchitectFence);
-        if (event_types.MESSAGE_EDITED) eventSource.on(event_types.MESSAGE_EDITED, handleRelationshipSwipeChange);
-        if (event_types.MESSAGE_SWIPED) eventSource.on(event_types.MESSAGE_SWIPED, handleRelationshipSwipeChange);
+        if (event_types.MESSAGE_EDITED) eventSource.on(event_types.MESSAGE_EDITED, (msgId) => handleRelationshipSwipeChange({ source: 'edit', messageIndex: msgId }));
+        if (event_types.MESSAGE_SWIPED) eventSource.on(event_types.MESSAGE_SWIPED, (msgId) => handleRelationshipSwipeChange({ source: 'swipe', messageIndex: msgId }));
 
         // ─── Chat Link ───
         // Bootstrap: restore state for whichever chat is already open (before CHAT_CHANGED can fire).
