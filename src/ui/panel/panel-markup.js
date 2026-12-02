@@ -18,6 +18,7 @@ export function buildPanelMarkup({ settings, agentPanelCollapsedClass }) {
                 <div class="rpg-tracker-header-right">
                     <button type="button" class="rpg-tracker-icon-btn" id="rpg-tracker-settings-btn" title="Open Settings"><i class="fa-solid fa-wrench" aria-hidden="true"></i></button>
                     <button type="button" class="rpg-tracker-icon-btn rt-combat-btn" id="rt-combat-btn" data-combat-open title="Combat" aria-label="Open Combat"><i class="fa-solid fa-crosshairs" aria-hidden="true"></i></button>
+                    <button type="button" class="rpg-tracker-icon-btn rt-class-widget-btn" id="rt-class-widget-btn" data-class-widget-toggle title="Toggle Floating Class Widget" aria-label="Toggle Floating Class Widget" style="display:none;"><i class="fa-solid fa-graduation-cap" aria-hidden="true"></i></button>
                     <button class="rpg-tracker-icon-btn rt-tutorial-help-btn" id="rpg-tracker-help-btn" title="CHAT">CHAT</button>
                     <button class="rpg-tracker-icon-btn" id="rpg-tracker-view-btn" title="Toggle rendered view">⊞</button>
                     <button class="rpg-tracker-icon-btn" id="rpg-tracker-enable-btn" title="${settings.enabled ? 'Disable Multihog Framework' : 'Enable Multihog Framework'}" style="${settings.enabled ? '' : 'opacity:0.4;'}" >⏻</button>

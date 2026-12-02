@@ -208,6 +208,7 @@ export function buildDefaultSettings() {
         // tactical when tacticalCombatEnabled is true, otherwise narrative.
         combatStyle: "",
         combatPacingPreset: "standard",
+        combatRequirePcInvolvement: false,
         tacticalCombatEnabled: false,
         tacticalCombatGridPreset: "15x15",
         tacticalCombatGridRows: 15,
@@ -322,6 +323,7 @@ export function buildDefaultSettings() {
         classSystemRequireCapstone: false,
         classSystemAllowLewdClasses: false,
         classSystemSandboxBypass: false,
+        classSystemFloatingWidget: false,
         classSystemInjectLorebooks: false,
         classSystemLorebookFilter: [],
         classSystemGmPrompt: "",

@@ -28,10 +28,12 @@ import {
     getUnitAttackSchedule,
     getUnitById,
     hasFrontlineScreen,
+    hasObservingPlayer,
     hydrateEncounterState,
     isBossExtraSlot,
     isFriendlySide,
     isHostileSide,
+    isUnitAiControlled,
     livingUnits,
     makeRng,
     normalizeSeed,
@@ -42,7 +44,12 @@ import {
     restoreCombatScopedState,
     retreatEncounter,
     rollInitiative,
+    setObserverAutoControlAllies,
+    setUnitObserving,
     setUnitRowDuringDeployment,
+    surrenderEncounter,
+    surrenderUnit,
+    switchSidesEncounter,
     toggleUnitBossDuringDeployment,
 } from '../tactical-combat/tactical-combat-engine.js';
 import { describeActionCatalog, getEnabledActions, parseActionCatalog } from '../tactical-combat/tactical-combat-actions.js';
@@ -106,7 +113,7 @@ export function describeTraditionalUnitOptions(state, unit) {
         .filter(target => target.id !== unit.id && isHostileSide(unit.side, target.side))
         .map(target => target.id);
     const allFriendlies = (state.units || [])
-        .filter(target => !target.defeated && !target.fled && isFriendlySide(unit.side, target.side));
+        .filter(target => !target.defeated && !target.fled && !target.observing && !target.surrendered && isFriendlySide(unit.side, target.side));
     const livingFriendlies = living.filter(target => isFriendlySide(unit.side, target.side));
     const stabilizeTargets = allFriendlies
         .filter(target => target.id !== unit.id && target.downed && !target.stabilized)
@@ -233,6 +240,10 @@ function buildTraditionalUnitPayload(state, unit, options = {}) {
         doneForRound: unit.doneForRound,
         defeated: unit.defeated,
         fled: unit.fled,
+        surrendered: !!unit.surrendered,
+        observing: !!unit.observing,
+        switchedSides: !!unit.switchedSides,
+        ...(unit.observing ? { observerNote: 'NON-COMBATANT OBSERVER (do NOT target)' } : {}),
         defending: !!unit.defending || (unit.statuses || []).some(status => status.id === 'defending'),
         statuses: (unit.statuses || []).map(status => ({
             label: status.label,
@@ -390,7 +401,7 @@ export function buildTraditionalAgentGameState(state, unitIds, catalog = state.a
 }
 
 export function serializeTraditionalAgentGameState(state, unitIds = []) {
-    const ids = unitIds.length ? unitIds : state.units.filter(unit => unit.side !== 'player' && !unit.defeated && !unit.fled && !unit.downed).map(unit => unit.id);
+    const ids = unitIds.length ? unitIds : state.units.filter(unit => isUnitAiControlled(state, unit) && !unit.defeated && !unit.fled && !unit.downed && !unit.observing && !unit.surrendered).map(unit => unit.id);
     return JSON.stringify(buildTraditionalAgentGameState(state, ids), null, 2);
 }
 
@@ -411,6 +422,7 @@ export function serializeTraditionalAgentGameState(state, unitIds = []) {
  *   downedEnabled?: boolean,
  *   allowFlee?: boolean,
  *   willpowerMaxPercent?: number,
+ *   observerAutoControlAllies?: boolean,
  * }} options
  * @returns {object}
  */
@@ -488,6 +500,7 @@ export function createTraditionalEncounterState(options = {}) {
         },
         actionCatalog: catalog,
         encounterSource: String(options.encounterSource || 'local'),
+        observerAutoControlAllies: Boolean(options?.observerAutoControlAllies),
         finalization: null,
     };
 
@@ -507,7 +520,7 @@ export function createTraditionalEncounterState(options = {}) {
             .join(' → ');
         addLog(state, 'initiative', `Initiative: ${order}.`, null);
         const active = getActiveUnit(state);
-        if (active && active.side !== 'player') {
+        if (active && isUnitAiControlled(state, active)) {
             state.phase = 'enemy';
             state.pendingAgentUnitIds = getPendingAgentUnitIds(state);
         }
@@ -564,14 +577,24 @@ export function applyTraditionalAction(state, action, options = {}) {
  * Build a traditional encounter from the shared memo context.
  * @param {object} context
  * @param {Record<string, any>} settings
- * @param {{ agentEncounter?: object|null, source?: string, seed?: number, actionCatalog?: object[] }} [options]
+ * @param {{ agentEncounter?: object|null, source?: string, seed?: number, actionCatalog?: object[], pcParticipation?: string, observerAutoControlAllies?: boolean }} [options]
  * @returns {{ state: object, warnings: string[] }}
  */
 export function buildTraditionalEncounterFromContext(context, settings, options = {}) {
     const source = String(options.source || settings?.traditionalCombatEncounterSource || 'auto');
     const selection = selectEncounterEnemies(context, settings, { ...options, source });
     const { enemies, warnings, agentEncounter, rosterSource } = selection;
-    const playerUnits = (context.playerUnits || []).map(unit => ({ ...unit, side: 'player', source: unit.source || 'memo' }));
+    const pcObserver = String(options.pcParticipation ?? context?.pcParticipation ?? '').trim().toLowerCase() === 'observer';
+    const hasExplicitPc = (context.playerUnits || []).some(unit => unit?.isPlayerCharacter === true);
+    const playerUnits = (context.playerUnits || []).map((unit, index) => {
+        const isPc = hasExplicitPc ? unit?.isPlayerCharacter === true : index === 0;
+        return {
+            ...unit,
+            side: 'player',
+            source: unit.source || 'memo',
+            ...(pcObserver && isPc ? { observing: true } : {}),
+        };
+    });
     if (!playerUnits.length) throw new Error('No living player characters are available for combat.');
     const allies = (context.allies || []).map(unit => ({ ...unit, side: 'ally', source: unit.source || 'memo' }));
     const allUnits = [...playerUnits, ...allies, ...enemies];
@@ -601,6 +624,7 @@ export function buildTraditionalEncounterFromContext(context, settings, options 
         encounterSource: agentEncounter?.enemies?.length
             ? 'agent'
             : (context.existingCombat && source !== 'agent' ? 'existing' : 'local'),
+        observerAutoControlAllies: Boolean(options.observerAutoControlAllies),
         allowFlee: true,
     });
 
@@ -619,13 +643,20 @@ export {
     getPendingAgentUnitIds,
     getUnitById,
     hasFrontlineScreen,
+    hasObservingPlayer,
+    isUnitAiControlled,
     livingUnits,
     prepareSpecialAction,
     removeUnitDuringDeployment,
     resolveEffectTemplate,
     restoreCombatScopedState,
     retreatEncounter,
+    setObserverAutoControlAllies,
+    setUnitObserving,
     setUnitRowDuringDeployment,
+    surrenderEncounter,
+    surrenderUnit,
+    switchSidesEncounter,
     toggleUnitBossDuringDeployment,
     addLog,
     beginRound,

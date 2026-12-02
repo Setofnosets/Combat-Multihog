@@ -73,6 +73,7 @@ import {
     compileClassCardWithAgent,
     compilePartyCompanionClasses,
 } from './src/features/class-system/class-system-compiler.js';
+import { loadClassLorebookSummaryForGm } from './src/features/class-system/class-system-lorebooks.js';
 import {
     ensureSkillRegistry,
     findSkillClass,
@@ -792,6 +793,9 @@ function tacticalCombatToolAvailable() {
  * [COMBAT] turns; this sync removes it while a board encounter is running or
  * during a failure cooldown.
  */
+let _tacticalCombatToolRegKey = '';
+let _traditionalCombatToolRegKey = '';
+
 export function syncTacticalCombatToolRegistration() {
     bindTacticalCombatToolSync();
     try {
@@ -810,8 +814,14 @@ export function syncTacticalCombatToolRegistration() {
             && !pendingResult
             && !waitingForExistingRoster
             && !coolingDown;
-        if (shouldExist && !_tacticalCombatToolRegistered) registerTacticalCombatTool();
-        else if (!shouldExist) unregisterTacticalCombatTool();
+        const requirePcKey = s.combatRequirePcInvolvement === true ? 'pc_only' : 'any';
+        if (shouldExist && (!_tacticalCombatToolRegistered || _tacticalCombatToolRegKey !== requirePcKey)) {
+            registerTacticalCombatTool();
+            _tacticalCombatToolRegKey = requirePcKey;
+        } else if (!shouldExist) {
+            unregisterTacticalCombatTool();
+            _tacticalCombatToolRegKey = '';
+        }
     } catch (error) {
         console.warn('[RPG Tracker] Could not sync Tactical Combat tool registration:', error);
     }
@@ -822,11 +832,15 @@ export function registerTacticalCombatTool() {
         const ctx = SillyTavern.getContext();
         const { registerFunctionTool, unregisterFunctionTool } = ctx;
         if (!registerFunctionTool || !unregisterFunctionTool) return;
+        const requirePc = getSettings()?.combatRequirePcInvolvement === true;
+        const pcRule = requirePc
+            ? ' PC Involvement Rule (ENABLED): Do NOT call this tool unless {{user}} personally declares a hostile action or is directly attacked/targeted — resolve companion-only or bystander skirmishes narratively instead.'
+            : ' PC Participation: If party companions engage enemies while {{user}} refuses to fight, stands back, or is undecided/changing sides, set pcParticipation to "observer" so {{user}} enters as a non-combatant observer whom enemies do not target.';
         unregisterFunctionTool('StartTacticalCombat');
         registerFunctionTool({
             name: 'StartTacticalCombat',
             displayName: 'Tactical Combat',
-            description: 'Open the tactical combat board and begin a grid encounter for the current scene. Follow the Two-Beat Encounter Rule. Beat 1 — Prelude (DO NOT CALL): when enemies first appear, are spotted, block the path, or set up an ambush, narrate the introduction and stop for the player to react; the State Tracker records COMBAT STATE: DORMANT. Never introduce new enemies and call this tool in the same turn unless the player\'s immediately preceding message already declared an attack, hostile spell, charge, or ambush. Beat 2 — Engagement (CALL): call this only when a real fight begins: the player declares a concrete hostile action, a prelude standoff/parley breaks into blows, or [COMBAT] explicitly says COMBAT STATE: HOSTILE or ACTIVE. Do not call it for mere enemy presence, threats, standoffs, negotiation, intimidation, surrender offers, or a COMBAT STATE: DORMANT block. Do not call it merely to inspect the board; the board can also be opened from the tracker header. If an encounter is already active, this reopens it instead of starting another. If the player declared a concrete opening action (a spell, ambush, charge, or attack), copy it into openingAction and do not resolve it narratively. After calling, do not resolve the fight yourself.',
+            description: `Open the tactical combat board and begin a grid encounter for the current scene. Follow the Two-Beat Encounter Rule. Beat 1 — Prelude (DO NOT CALL): when enemies first appear, are spotted, block the path, or set up an ambush, narrate the introduction and stop for the player to react; the State Tracker records COMBAT STATE: DORMANT. Never introduce new enemies and call this tool in the same turn unless the player's immediately preceding message already declared an attack, hostile spell, charge, or ambush. Beat 2 — Engagement (CALL): call this only when a real fight begins: the player declares a concrete hostile action, a prelude standoff/parley breaks into blows, or [COMBAT] explicitly says COMBAT STATE: HOSTILE or ACTIVE.${pcRule} Do not call it for mere enemy presence, threats, standoffs, negotiation, intimidation, surrender offers, or a COMBAT STATE: DORMANT block. Do not call it merely to inspect the board; the board can also be opened from the tracker header. If an encounter is already active, this reopens it instead of starting another. If the player declared a concrete opening action (a spell, ambush, charge, or attack), copy it into openingAction and do not resolve it narratively. After calling, do not resolve the fight yourself.`,
             parameters: {
                 $schema: 'http://json-schema.org/draft-04/schema#',
                 type: 'object',
@@ -853,6 +867,11 @@ export function registerTacticalCombatTool() {
                         enum: ['close', 'medium', 'far'],
                         description: 'Optional starting separation matching the fiction: "close" (ambush/indoors/melee standoff), "medium" (standard room/street), or "far" (open field/snipers).',
                     },
+                    pcParticipation: {
+                        type: 'string',
+                        enum: ['active', 'observer'],
+                        description: 'Set to "observer" when companions/allies start a fight while {{user}} is standing back, unwilling to fight, or undecided/changing sides. Defaults to "active".',
+                    },
                 },
                 required: [],
             },
@@ -860,10 +879,14 @@ export function registerTacticalCombatTool() {
             stealth: false,
             action: async args => {
                 const chatId = getActiveChatId();
+                const liveSettings = getSettings();
+                if (liveSettings?.combatRequirePcInvolvement === true && String(args?.pcParticipation || '').toLowerCase() === 'observer') {
+                    return 'Tactical Combat skipped because "Only auto-start combat when {{user}} is directly involved" is enabled and {{user}} is not fighting. Resolve the companion skirmish narratively (the player can still open the board manually if they choose to join).';
+                }
                 unregisterTacticalCombatTool();
                 try {
                     const { startTacticalCombatFromNarrator } = await import('./src/features/tactical-combat/tactical-combat-ui.js');
-                    const result = await startTacticalCombatFromNarrator(args || {}, { source: getSettings().tacticalCombatEncounterSource || 'auto' });
+                    const result = await startTacticalCombatFromNarrator(args || {}, { source: liveSettings.tacticalCombatEncounterSource || 'auto' });
                     if (!result?.ok) {
                         _tacticalCombatToolFailureUntil.set(String(chatId || ''), Date.now() + TACTICAL_COMBAT_FAILURE_COOLDOWN_MS);
                     } else {
@@ -944,8 +967,14 @@ export function syncTraditionalCombatToolRegistration() {
             && !pendingResult
             && !waitingForExistingRoster
             && !coolingDown;
-        if (shouldExist && !_traditionalCombatToolRegistered) registerTraditionalCombatTool();
-        else if (!shouldExist) unregisterTraditionalCombatTool();
+        const requirePcKey = s.combatRequirePcInvolvement === true ? 'pc_only' : 'any';
+        if (shouldExist && (!_traditionalCombatToolRegistered || _traditionalCombatToolRegKey !== requirePcKey)) {
+            registerTraditionalCombatTool();
+            _traditionalCombatToolRegKey = requirePcKey;
+        } else if (!shouldExist) {
+            unregisterTraditionalCombatTool();
+            _traditionalCombatToolRegKey = '';
+        }
     } catch (error) {
         console.warn('[RPG Tracker] Could not sync Traditional Combat tool registration:', error);
     }
@@ -956,11 +985,15 @@ export function registerTraditionalCombatTool() {
         const ctx = SillyTavern.getContext();
         const { registerFunctionTool, unregisterFunctionTool } = ctx;
         if (!registerFunctionTool || !unregisterFunctionTool) return;
+        const requirePc = getSettings()?.combatRequirePcInvolvement === true;
+        const pcRule = requirePc
+            ? ' PC Involvement Rule (ENABLED): Do NOT call this tool unless {{user}} personally declares a hostile action or is directly attacked/targeted — resolve companion-only or bystander skirmishes narratively instead.'
+            : ' PC Participation: If party companions engage enemies while {{user}} refuses to fight, stands back, or is undecided/changing sides, set pcParticipation to "observer" so {{user}} enters as a non-combatant observer whom enemies do not target.';
         unregisterFunctionTool('StartTraditionalCombat');
         registerFunctionTool({
             name: 'StartTraditionalCombat',
             displayName: 'Traditional Combat',
-            description: 'Open the traditional turn-based combat board and begin an encounter for the current scene. Follow the Two-Beat Encounter Rule. Beat 1 — Prelude (DO NOT CALL): when enemies first appear, are spotted, block the path, or set up an ambush, narrate the introduction and stop for the player to react; the State Tracker records COMBAT STATE: DORMANT. Never introduce new enemies and call this tool in the same turn unless the player\'s immediately preceding message already declared an attack, hostile spell, charge, or ambush. Beat 2 — Engagement (CALL): call this only when a real fight begins: the player declares a concrete hostile action, a prelude standoff/parley breaks into blows, or [COMBAT] explicitly says COMBAT STATE: HOSTILE or ACTIVE. Do not call it for mere enemy presence, threats, standoffs, negotiation, intimidation, surrender offers, or a COMBAT STATE: DORMANT block. Do not call it merely to inspect the board. If an encounter is already active, this reopens it instead of starting another. If the player declared a concrete opening action, copy it into openingAction and do not resolve it narratively. After calling, do not resolve the fight yourself.',
+            description: `Open the traditional turn-based combat board and begin an encounter for the current scene. Follow the Two-Beat Encounter Rule. Beat 1 — Prelude (DO NOT CALL): when enemies first appear, are spotted, block the path, or set up an ambush, narrate the introduction and stop for the player to react; the State Tracker records COMBAT STATE: DORMANT. Never introduce new enemies and call this tool in the same turn unless the player's immediately preceding message already declared an attack, hostile spell, charge, or ambush. Beat 2 — Engagement (CALL): call this only when a real fight begins: the player declares a concrete hostile action, a prelude standoff/parley breaks into blows, or [COMBAT] explicitly says COMBAT STATE: HOSTILE or ACTIVE.${pcRule} Do not call it for mere enemy presence, threats, standoffs, negotiation, intimidation, surrender offers, or a COMBAT STATE: DORMANT block. Do not call it merely to inspect the board. If an encounter is already active, this reopens it instead of starting another. If the player declared a concrete opening action, copy it into openingAction and do not resolve it narratively. After calling, do not resolve the fight yourself.`,
             parameters: {
                 $schema: 'http://json-schema.org/draft-04/schema#',
                 type: 'object',
@@ -982,6 +1015,11 @@ export function registerTraditionalCombatTool() {
                         type: 'boolean',
                         description: 'Set true whenever the exact enemy roster and headcount are already established in the scene or [COMBAT] so the encounter architect must not add extra enemies.',
                     },
+                    pcParticipation: {
+                        type: 'string',
+                        enum: ['active', 'observer'],
+                        description: 'Set to "observer" when companions/allies start a fight while {{user}} is standing back, unwilling to fight, or undecided/changing sides. Defaults to "active".',
+                    },
                 },
                 required: [],
             },
@@ -989,10 +1027,14 @@ export function registerTraditionalCombatTool() {
             stealth: false,
             action: async args => {
                 const chatId = getActiveChatId();
+                const liveSettings = getSettings();
+                if (liveSettings?.combatRequirePcInvolvement === true && String(args?.pcParticipation || '').toLowerCase() === 'observer') {
+                    return 'Traditional Combat skipped because "Only auto-start combat when {{user}} is directly involved" is enabled and {{user}} is not fighting. Resolve the companion skirmish narratively (the player can still open the board manually if they choose to join).';
+                }
                 unregisterTraditionalCombatTool();
                 try {
                     const { startTraditionalCombatFromNarrator } = await import('./src/features/traditional-combat/traditional-combat-ui.js');
-                    const result = await startTraditionalCombatFromNarrator(args || {}, { source: getSettings().traditionalCombatEncounterSource || 'auto' });
+                    const result = await startTraditionalCombatFromNarrator(args || {}, { source: liveSettings.traditionalCombatEncounterSource || 'auto' });
                     if (!result?.ok) {
                         _traditionalCombatToolFailureUntil.set(String(chatId || ''), Date.now() + TRADITIONAL_COMBAT_FAILURE_COOLDOWN_MS);
                     } else {
@@ -2159,7 +2201,17 @@ export function installInterceptor() {
                 if (settings.classSystemEnabled === true) {
                     const csChatId = getActiveChatId();
                     const classState = ensureChatClassSystemState(settings, csChatId);
-                    const classSection = buildClassSystemGmSection(settings, classState, settings.skillRegistry);
+                    let lorebookHints = '';
+                    if (settings.classSystemInjectLorebooks === true) {
+                        try {
+                            lorebookHints = chatCommitResult(ownsChat, await loadClassLorebookSummaryForGm(settings, { maxChars: 1500 }));
+                        } catch (_) {
+                            lorebookHints = '';
+                        }
+                    }
+                    const classSection = buildClassSystemGmSection(settings, classState, settings.skillRegistry, {
+                        lorebookHints,
+                    });
                     if (classSection) {
                         injections += `${classSection}\n\n`;
                     }

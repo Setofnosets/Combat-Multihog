@@ -34,6 +34,7 @@ import {
     buildFallbackClassCard,
     compileAmbitionChecklistWithAgent,
     compileClassCardWithAgent,
+    discoverClassOptionsWithAgent,
 } from './class-system-compiler.js';
 import {
     buildClassSystemMemoBlock,
@@ -58,9 +59,16 @@ import {
 const CODEX_OVERLAY_ID = 'rt-class-codex-overlay';
 const CODEX_STYLE_ID = 'rt-class-codex-fallback-styles';
 const CLASS_SYSTEM_CHANGED_EVENT = 'rt_class_system_changed';
+export const FLOATING_WIDGET_ID = 'rt-class-floating-widget';
+export const WIDGET_POS_STORAGE_KEY = 'rt_class_widget_pos';
+export const WIDGET_COLLAPSED_STORAGE_KEY = 'rt_class_widget_collapsed';
 
 let _activeKeydownHandler = null;
 let _activeModalSession = null;
+let _widgetDeps = {};
+let _widgetChangeListener = null;
+let _widgetResizeListener = null;
+let _widgetDragCleanup = null;
 
 /**
  * Pure HTML escaper (zero DOM dependency).
@@ -571,7 +579,12 @@ function renderRosterBucket(title, items, bucketKind, transitionType, includePar
 function renderRosterSection(state, evalCtx = {}) {
     const roster = state?.roster || { promotions: [], hybrids: [], discoverables: [] };
     return `<section class="rt-cs-section rt-cs-roster-section">
-        <div class="rt-cs-section-head"><h3>Living Class Roster</h3></div>
+        <div class="rt-cs-section-head">
+            <h3>Living Class Roster</h3>
+            <div class="rt-cs-head-actions">
+                <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="discover-classes">🔍 Discover Classes</button>
+            </div>
+        </div>
         ${renderRosterBucket('Promotion Paths', roster.promotions, 'promotion', 'promotion', false, state, evalCtx)}
         ${renderRosterBucket('Hybrid Classes', roster.hybrids, 'hybrid', 'hybrid', true, state, evalCtx)}
         ${renderRosterBucket('Discoverable Classes', roster.discoverables, 'discoverable', 'change', false, state, evalCtx)}
@@ -1021,6 +1034,43 @@ function extractClassFromMemo(memo) {
     return extractPcIdentityFromMemo(memo).className || '';
 }
 
+function extractPartyClassesFromMemo(memo) {
+    const src = String(memo || '');
+    const match = src.match(/\[PARTY\]([\s\S]*?)\[\/PARTY\]/i);
+    if (!match || !match[1]) return [];
+    const out = [];
+    const seen = new Set();
+    for (const rawLine of match[1].split(/\r?\n/)) {
+        const line = rawLine
+            .replace(/<[^>]+>/g, '')
+            .replace(/\(\([^)]*\)\)/g, '')
+            .trim()
+            .replace(/^[-*+•]\s*/, '');
+        if (!line) continue;
+        const m = line.match(/^([^(\n:]{1,60}?)\s*\(\s*([^)\n]{1,90}?)\s*\)\s*(?::|$)/);
+        if (!m) continue;
+        let className = cleanStr(m[2], 80)
+            .replace(/^(?:level|lvl|lv\.?)\s*\d+\s*[-:,·/]?\s*/i, '')
+            .replace(/\s*\((?:level|lvl|lv\.?)\s*\d+[^)]*\)\s*$/i, '')
+            .replace(/\s*(?:,|·|-|\/)?\s*(?:level|lvl|lv\.?)\s*\d+\s*$/i, '')
+            .trim();
+        if (className.includes(',')) {
+            const parts = className.split(',').map(p => p.trim()).filter(p => p && !/^(?:level|lvl|lv\.?)\s*\d+$/i.test(p));
+            if (parts.length) className = parts[parts.length - 1];
+        }
+        if (/\s*\/\s*/.test(className)) {
+            const parts = className.split(/\s*\/\s*/).map(p => p.trim()).filter(Boolean);
+            if (parts.length >= 2) className = parts[parts.length - 1];
+        }
+        if (!className || /^(unknown|none|n\/a|hp|ac)$/i.test(className)) continue;
+        const key = normalizeSkillKey(className) || className.toLowerCase();
+        if (seen.has(key)) continue;
+        seen.add(key);
+        out.push(className);
+    }
+    return out;
+}
+
 function seedPromotionsFromCard(state, classCard) {
     if (!state || !classCard || !Array.isArray(classCard.promotionSeeds) || !classCard.promotionSeeds.length) return;
     if (!state.roster || typeof state.roster !== 'object') {
@@ -1299,7 +1349,91 @@ export function openClassCodexModal(deps = {}) {
         }
 
         const ctx = readWorkingContext();
-        const { settings, registry, chatId, state, level, inCombat } = ctx;
+        const { settings, registry, chatId, memo, state, level, inCombat } = ctx;
+
+        if (action === 'discover-classes') {
+            uiState.busy = true;
+            uiState.busyMessage = 'Scanning story & lorebooks for classes…';
+            renderModal();
+            try {
+                const context = {
+                    recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
+                    partyClasses: extractPartyClassesFromMemo(memo),
+                };
+                const res = await discoverClassOptionsWithAgent(state, context, settings);
+                if (!state.roster || typeof state.roster !== 'object') {
+                    state.roster = { promotions: [], hybrids: [], discoverables: [] };
+                }
+                if (!Array.isArray(state.roster.discoverables)) state.roster.discoverables = [];
+                if (!Array.isArray(state.roster.hybrids)) state.roster.hybrids = [];
+
+                const activeId = slugifySkill(state.activeClassId || state.activeClassName || '', '');
+                const activeKey = normalizeSkillKey(state.activeClassName || '');
+                const existingIds = new Set();
+                const existingKeys = new Set();
+                for (const bucketName of ['promotions', 'hybrids', 'discoverables']) {
+                    const list = Array.isArray(state.roster[bucketName]) ? state.roster[bucketName] : [];
+                    for (const item of list) {
+                        const id = slugifySkill(item?.classId || item?.id || item?.name, '');
+                        const key = normalizeSkillKey(item?.name || '');
+                        if (id) existingIds.add(id);
+                        if (key) existingKeys.add(key);
+                    }
+                }
+
+                let addedCount = 0;
+                const mergeCandidates = (candidates, targetList, isHybrid) => {
+                    for (const cand of (Array.isArray(candidates) ? candidates : [])) {
+                        const name = cleanStr(cand?.name, 80);
+                        if (!name) continue;
+                        const classId = slugifySkill(name, '');
+                        const nameKey = normalizeSkillKey(name);
+                        if (!classId || !nameKey) continue;
+                        if ((activeId && classId === activeId) || (activeKey && nameKey === activeKey)) continue;
+                        if (existingIds.has(classId) || existingKeys.has(nameKey)) continue;
+                        existingIds.add(classId);
+                        existingKeys.add(nameKey);
+                        const parents = isHybrid && Array.isArray(cand?.parents)
+                            ? [...new Set(cand.parents.map(p => cleanStr(p, 80)).filter(Boolean))].slice(0, 6)
+                            : [];
+                        targetList.push({
+                            id: classId,
+                            name,
+                            classId,
+                            condition: cleanStr(cand?.condition || cand?.brief || '', 240),
+                            parents,
+                            status: 'available',
+                            gmReady: false,
+                            reason: '',
+                            fromClassId: state.activeClassId || '',
+                            addedAt: Date.now(),
+                        });
+                        addedCount += 1;
+                    }
+                };
+
+                mergeCandidates(res?.discoverables, state.roster.discoverables, false);
+                mergeCandidates(res?.hybrids, state.roster.hybrids, true);
+
+                const loreNote = Array.isArray(res?.lorebookBooksUsed) && res.lorebookBooksUsed.length
+                    ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
+                    : '';
+                if (addedCount > 0) {
+                    const fallbackNote = res?.fallback ? ' using local fallback' : '';
+                    uiState.statusMessage = `Discovered ${addedCount} new class option${addedCount === 1 ? '' : 's'}${fallbackNote}${loreNote}.`;
+                    commitMutation(state, settings, chatId, 'discover_classes');
+                } else {
+                    uiState.statusMessage = `No new class options found right now${loreNote}.`;
+                }
+            } catch (_) {
+                uiState.statusMessage = 'Could not scan for class options right now.';
+            } finally {
+                uiState.busy = false;
+                uiState.busyMessage = '';
+                renderModal();
+            }
+            return;
+        }
 
         if (action === 'complete-capstone') {
             completeCapstoneTrial(state, 'Capstone trial completed via Class Codex', {
@@ -1870,6 +2004,411 @@ export async function refreshClassSystemLorebookList(deps = {}) {
     return worldNames;
 }
 
+// ── Standalone Draggable Floating Class Mini-Widget ──────────────────────────
+
+function readWidgetStorageItem(key) {
+    try {
+        if (typeof localStorage === 'undefined') return null;
+        return localStorage.getItem(key);
+    } catch (_) {
+        return null;
+    }
+}
+
+function writeWidgetStorageItem(key, value) {
+    try {
+        if (typeof localStorage === 'undefined') return;
+        localStorage.setItem(key, String(value));
+    } catch (_) { /* non-fatal */ }
+}
+
+function readWidgetStorageJson(key) {
+    const raw = readWidgetStorageItem(key);
+    if (!raw) return null;
+    try {
+        return JSON.parse(raw);
+    } catch (_) {
+        return null;
+    }
+}
+
+function writeWidgetStorageJson(key, value) {
+    try {
+        writeWidgetStorageItem(key, JSON.stringify(value));
+    } catch (_) { /* non-fatal */ }
+}
+
+function resolveActiveClassStateForWidget(deps = {}, settings = null) {
+    const liveSettings = settings || resolveSettingsFromArg(deps) || {};
+    if (deps && typeof deps === 'object' && deps.state && typeof deps.state === 'object') {
+        return deps.state;
+    }
+    const chatId = typeof deps?.getChatId === 'function'
+        ? String(deps.getChatId() || '').trim()
+        : String(deps?.chatId || liveSettings.activeChatId || liveSettings.currentChatId || '').trim();
+    const resolvedChatId = chatId || 'default';
+    let state = getClassSystemState(liveSettings, resolvedChatId);
+    if (!state && resolvedChatId === 'default' && liveSettings.classSystemByChat && typeof liveSettings.classSystemByChat === 'object') {
+        const firstKey = Object.keys(liveSettings.classSystemByChat)[0];
+        if (firstKey) state = getClassSystemState(liveSettings, firstKey);
+    }
+    if (!state) {
+        const memo = typeof deps?.getCurrentMemo === 'function'
+            ? String(deps.getCurrentMemo() ?? '')
+            : String(liveSettings.currentMemo || '');
+        const inferredClass = extractClassFromMemo(memo);
+        state = createEmptyClassSystemState(resolvedChatId, inferredClass);
+    }
+    return state;
+}
+
+function clampWidgetPosition(x, y, el) {
+    const winW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+        ? window.innerWidth
+        : 1280;
+    const winH = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+        ? window.innerHeight
+        : 720;
+    const width = el?.offsetWidth > 0 ? el.offsetWidth : 235;
+    const height = el?.offsetHeight > 0 ? el.offsetHeight : 120;
+    const maxX = Math.max(8, winW - width - 8);
+    const maxY = Math.max(8, winH - height - 8);
+    return {
+        x: Math.max(8, Math.min(maxX, Math.round(x))),
+        y: Math.max(8, Math.min(maxY, Math.round(y))),
+    };
+}
+
+function getDefaultWidgetPosition(el) {
+    const winW = typeof window !== 'undefined' && Number.isFinite(window.innerWidth) && window.innerWidth > 0
+        ? window.innerWidth
+        : 1280;
+    const winH = typeof window !== 'undefined' && Number.isFinite(window.innerHeight) && window.innerHeight > 0
+        ? window.innerHeight
+        : 720;
+    const width = el?.offsetWidth > 0 ? el.offsetWidth : 235;
+    const height = el?.offsetHeight > 0 ? el.offsetHeight : 130;
+    return clampWidgetPosition(winW - width - 24, winH - height - 96, el);
+}
+
+function buildFloatingClassWidgetInnerMarkup(state, settings = {}, options = {}) {
+    const safeState = state && typeof state === 'object' ? state : {};
+    const collapsed = options?.collapsed === true;
+    const rawClassName = cleanStr(safeState.activeClassName, 80);
+    const hasActiveClass = Boolean(rawClassName);
+    const activeName = rawClassName || 'No Class';
+    const mastery = hasActiveClass ? Math.max(0, Math.min(100, Math.round(Number(safeState.mastery) || 0))) : 0;
+    const tier = getMasteryTier(mastery);
+    const tierLabel = hasActiveClass ? tier.label : 'Unassigned';
+    const tierClass = hasActiveClass ? `rt-cs-tier-${escapeHtml(tier.id)}` : 'rt-cs-tier-none';
+    const isReady = Boolean(safeState.capstonePending === true || safeState.ambition?.status === 'ready');
+
+    const readyDotHtml = isReady
+        ? '<span class="rt-cfw-ready-dot" title="Capstone or Ambition Ready!"></span>'
+        : '';
+
+    const capstoneHtml = safeState.capstonePending === true
+        ? '<div class="rt-cfw-capstone-note">✨ Capstone Trial Ready!</div>'
+        : '';
+
+    const ambition = safeState.ambition && safeState.ambition.targetName ? safeState.ambition : null;
+    let ambitionHtml = '';
+    if (ambition) {
+        const steps = Array.isArray(ambition.steps) ? ambition.steps : [];
+        const doneCount = steps.filter(s => s && s.done).length;
+        const totalCount = steps.length;
+        const ambStatus = ambition.status === 'ready' ? 'ready' : (ambition.status === 'blocked' ? 'blocked' : 'active');
+        const readyBadge = ambStatus === 'ready'
+            ? '<span class="rt-cfw-ambition-ready">Ready!</span>'
+            : '';
+        ambitionHtml = `<div class="rt-cfw-ambition rt-cfw-ambition-${escapeHtml(ambStatus)}">
+            <span class="rt-cfw-ambition-target" title="${escapeHtml(ambition.targetName)}">${escapeHtml(ambition.targetName)} (${doneCount}/${totalCount})</span>
+            ${readyBadge}
+        </div>`;
+    }
+
+    return `<div class="rt-cfw-header" data-cs-widget-drag="1">
+            <span class="rt-cfw-icon" aria-hidden="true">🎓</span>
+            <span class="rt-cfw-class-name" title="${escapeHtml(activeName)}">${escapeHtml(activeName)}</span>
+            <span class="rt-cfw-tier-badge ${tierClass}">${escapeHtml(tierLabel)}</span>
+            ${readyDotHtml}
+            <div class="rt-cfw-header-actions">
+                <button type="button" class="rt-cfw-icon-btn" data-cs-widget-action="toggle-collapse" title="${collapsed ? 'Expand Class Widget' : 'Collapse Class Widget'}" aria-label="${collapsed ? 'Expand Class Widget' : 'Collapse Class Widget'}" aria-expanded="${collapsed ? 'false' : 'true'}">${collapsed ? '▾' : '▴'}</button>
+                <button type="button" class="rt-cfw-icon-btn" data-cs-widget-action="close-widget" title="Hide Floating Class Widget" aria-label="Hide Floating Class Widget">✕</button>
+            </div>
+        </div>
+        <div class="rt-cfw-body">
+            <div class="rt-cfw-mastery-row">
+                <div class="rt-cfw-bar-wrap" role="progressbar" aria-valuenow="${mastery}" aria-valuemin="0" aria-valuemax="100">
+                    <div class="rt-cfw-bar-fill" style="width:${mastery}%;"></div>
+                </div>
+                <span class="rt-cfw-mastery-count">${mastery}/100</span>
+            </div>
+            ${capstoneHtml}
+            ${ambitionHtml}
+            <div class="rt-cfw-footer">
+                <button type="button" class="rt-cfw-codex-btn" data-cs-widget-action="open-codex">📜 Codex</button>
+            </div>
+        </div>`;
+}
+
+/**
+ * Pure, zero-DOM HTML builder for the standalone Floating Class Mini-Widget.
+ *
+ * @param {object|null} state
+ * @param {Record<string, any>} [settings]
+ * @param {{ collapsed?: boolean }} [options]
+ * @returns {string}
+ */
+export function buildFloatingClassWidgetMarkup(state, settings = {}, options = {}) {
+    const collapsed = options?.collapsed === true;
+    const inner = buildFloatingClassWidgetInnerMarkup(state, settings, { collapsed });
+    return `<div id="${FLOATING_WIDGET_ID}" class="rt-class-floating-widget${collapsed ? ' is-collapsed' : ''}" role="region" aria-label="Floating Class Widget">${inner}</div>`;
+}
+
+/**
+ * Sync the tracker header Floating Class Widget toggle button (`#rt-class-widget-btn`)
+ * visibility, active highlight, and ready indicator dot.
+ *
+ * @param {object} [deps]
+ * @returns {HTMLElement|null}
+ */
+export function syncClassWidgetHeaderButton(deps = {}) {
+    if (typeof document === 'undefined') return null;
+    const btn = document.getElementById('rt-class-widget-btn');
+    if (!btn) return null;
+
+    const settings = resolveSettingsFromArg(deps) || {};
+    const enabled = settings.classSystemEnabled === true;
+    btn.style.display = enabled ? '' : 'none';
+    btn.classList.toggle('is-active', enabled && settings.classSystemFloatingWidget === true);
+
+    let hasReady = false;
+    if (enabled) {
+        const state = resolveActiveClassStateForWidget(deps, settings);
+        hasReady = Boolean(state && (state.capstonePending === true || state.ambition?.status === 'ready'));
+    }
+    btn.classList.toggle('has-ready', hasReady);
+    return btn;
+}
+
+/**
+ * Remove `#rt-class-floating-widget` and clean up active drag/resize/state listeners.
+ */
+export function destroyFloatingClassWidget() {
+    if (_widgetDragCleanup) {
+        try { _widgetDragCleanup(); } catch (_) { /* non-fatal */ }
+        _widgetDragCleanup = null;
+    }
+    if (typeof document !== 'undefined') {
+        const el = document.getElementById(FLOATING_WIDGET_ID);
+        if (el) el.remove();
+        if (_widgetChangeListener) {
+            document.removeEventListener(CLASS_SYSTEM_CHANGED_EVENT, _widgetChangeListener);
+            _widgetChangeListener = null;
+        }
+    }
+    if (typeof window !== 'undefined' && _widgetResizeListener) {
+        window.removeEventListener('resize', _widgetResizeListener);
+        _widgetResizeListener = null;
+    }
+}
+
+/**
+ * Create, update, or destroy `#rt-class-floating-widget` according to current
+ * Dynamic Class System settings and chat state.
+ *
+ * @param {object} [deps]
+ * @returns {HTMLElement|null}
+ */
+export function syncFloatingClassWidget(deps = {}) {
+    syncClassWidgetHeaderButton(deps);
+    if (typeof document === 'undefined' || !document.body) return null;
+
+    const safeDeps = deps && typeof deps === 'object' ? deps : {};
+    const settings = resolveSettingsFromArg(safeDeps) || {};
+    if (settings.classSystemEnabled !== true || settings.classSystemFloatingWidget !== true) {
+        destroyFloatingClassWidget();
+        return null;
+    }
+
+    _widgetDeps = safeDeps;
+    const state = resolveActiveClassStateForWidget(safeDeps, settings);
+    const collapsed = readWidgetStorageItem(WIDGET_COLLAPSED_STORAGE_KEY) === 'true';
+
+    let el = document.getElementById(FLOATING_WIDGET_ID);
+    if (!el) {
+        el = document.createElement('div');
+        el.id = FLOATING_WIDGET_ID;
+        document.body.appendChild(el);
+    }
+    el.className = `rt-class-floating-widget${collapsed ? ' is-collapsed' : ''}`;
+    el.setAttribute('role', 'region');
+    el.setAttribute('aria-label', 'Floating Class Widget');
+    el.innerHTML = buildFloatingClassWidgetInnerMarkup(state, settings, { collapsed });
+
+    const savedPos = readWidgetStorageJson(WIDGET_POS_STORAGE_KEY);
+    const pos = savedPos && Number.isFinite(Number(savedPos.x)) && Number.isFinite(Number(savedPos.y))
+        ? clampWidgetPosition(Number(savedPos.x), Number(savedPos.y), el)
+        : getDefaultWidgetPosition(el);
+    el.style.left = `${pos.x}px`;
+    el.style.top = `${pos.y}px`;
+    el.style.right = 'auto';
+    el.style.bottom = 'auto';
+
+    if (!el._cfwBound) {
+        el._cfwBound = true;
+        let isDragging = false;
+
+        const startDrag = (event) => {
+            if (isDragging) return;
+            if (event.button !== undefined && event.button !== 0) return;
+            if (event.target?.closest?.('[data-cs-widget-action]')) return;
+            const dragHandle = event.target?.closest?.('[data-cs-widget-drag="1"]');
+            if (!dragHandle || !el.contains(dragHandle)) return;
+
+            isDragging = true;
+            event.preventDefault();
+            const usePointer = event.type === 'pointerdown';
+            const startX = Number(event.clientX) || 0;
+            const startY = Number(event.clientY) || 0;
+            const rect = typeof el.getBoundingClientRect === 'function'
+                ? el.getBoundingClientRect()
+                : { left: 0, top: 0 };
+            const parsedLeft = parseFloat(el.style.left);
+            const parsedTop = parseFloat(el.style.top);
+            const origLeft = Number.isFinite(parsedLeft) ? parsedLeft : rect.left;
+            const origTop = Number.isFinite(parsedTop) ? parsedTop : rect.top;
+            let currentPos = clampWidgetPosition(origLeft, origTop, el);
+
+            const onMove = (moveEvent) => {
+                const dx = (Number(moveEvent.clientX) || 0) - startX;
+                const dy = (Number(moveEvent.clientY) || 0) - startY;
+                currentPos = clampWidgetPosition(origLeft + dx, origTop + dy, el);
+                el.style.left = `${currentPos.x}px`;
+                el.style.top = `${currentPos.y}px`;
+            };
+
+            const cleanup = () => {
+                isDragging = false;
+                if (usePointer) {
+                    document.removeEventListener('pointermove', onMove);
+                    document.removeEventListener('pointerup', onUp);
+                    document.removeEventListener('pointercancel', onUp);
+                } else {
+                    document.removeEventListener('mousemove', onMove);
+                    document.removeEventListener('mouseup', onUp);
+                }
+                if (_widgetDragCleanup === cleanup) _widgetDragCleanup = null;
+            };
+
+            const onUp = () => {
+                cleanup();
+                writeWidgetStorageJson(WIDGET_POS_STORAGE_KEY, currentPos);
+            };
+
+            _widgetDragCleanup = cleanup;
+            if (usePointer) {
+                document.addEventListener('pointermove', onMove);
+                document.addEventListener('pointerup', onUp);
+                document.addEventListener('pointercancel', onUp);
+            } else {
+                document.addEventListener('mousemove', onMove);
+                document.addEventListener('mouseup', onUp);
+            }
+        };
+
+        el.addEventListener('pointerdown', startDrag);
+        el.addEventListener('mousedown', startDrag);
+
+        el.addEventListener('click', (event) => {
+            const actionEl = event.target?.closest?.('[data-cs-widget-action]');
+            if (!actionEl || !el.contains(actionEl)) return;
+            event.preventDefault();
+            event.stopPropagation();
+            const action = actionEl.dataset.csWidgetAction || '';
+
+            if (action === 'open-codex') {
+                openClassCodexModal(_widgetDeps);
+                return;
+            }
+
+            if (action === 'toggle-collapse') {
+                const nextCollapsed = !(readWidgetStorageItem(WIDGET_COLLAPSED_STORAGE_KEY) === 'true');
+                writeWidgetStorageItem(WIDGET_COLLAPSED_STORAGE_KEY, nextCollapsed ? 'true' : 'false');
+                syncFloatingClassWidget(_widgetDeps);
+                return;
+            }
+
+            if (action === 'close-widget') {
+                const liveSettings = resolveSettingsFromArg(_widgetDeps);
+                if (liveSettings && typeof liveSettings === 'object') {
+                    liveSettings.classSystemFloatingWidget = false;
+                    if (typeof _widgetDeps?.saveSettings === 'function') {
+                        try { _widgetDeps.saveSettings(); } catch (_) { /* non-fatal */ }
+                    }
+                    if (typeof _widgetDeps?.onStateChanged === 'function') {
+                        try { _widgetDeps.onStateChanged({ settings: liveSettings, reason: 'toggle_floating_widget' }); } catch (_) { /* non-fatal */ }
+                    }
+                }
+                syncClassSystemSettingsUi(_widgetDeps);
+                syncClassWidgetHeaderButton(_widgetDeps);
+                destroyFloatingClassWidget();
+            }
+        });
+    }
+
+    if (!_widgetChangeListener) {
+        _widgetChangeListener = () => {
+            syncFloatingClassWidget(_widgetDeps);
+        };
+        document.addEventListener(CLASS_SYSTEM_CHANGED_EVENT, _widgetChangeListener);
+    }
+
+    if (!_widgetResizeListener && typeof window !== 'undefined') {
+        _widgetResizeListener = () => {
+            const widget = document.getElementById(FLOATING_WIDGET_ID);
+            if (!widget) return;
+            const rawLeft = parseFloat(widget.style.left);
+            const rawTop = parseFloat(widget.style.top);
+            if (Number.isFinite(rawLeft) && Number.isFinite(rawTop)) {
+                const clamped = clampWidgetPosition(rawLeft, rawTop, widget);
+                widget.style.left = `${clamped.x}px`;
+                widget.style.top = `${clamped.y}px`;
+            }
+        };
+        window.addEventListener('resize', _widgetResizeListener);
+    }
+
+    return el;
+}
+
+/**
+ * Toggle `settings.classSystemFloatingWidget` on or off, persist settings,
+ * sync Settings UI and Floating Class Widget, and return the new boolean state.
+ *
+ * @param {object} [deps]
+ * @returns {boolean}
+ */
+export function toggleFloatingClassWidget(deps = {}) {
+    const safeDeps = deps && typeof deps === 'object' ? deps : {};
+    const settings = resolveSettingsFromArg(safeDeps);
+    if (!settings || typeof settings !== 'object') return false;
+
+    const next = !(settings.classSystemFloatingWidget === true);
+    settings.classSystemFloatingWidget = next;
+
+    if (typeof safeDeps.saveSettings === 'function') {
+        try { safeDeps.saveSettings(); } catch (_) { /* non-fatal */ }
+    }
+    syncClassSystemSettingsUi(safeDeps);
+    syncFloatingClassWidget(safeDeps);
+    if (typeof safeDeps.onStateChanged === 'function') {
+        try { safeDeps.onStateChanged({ settings, reason: 'toggle_floating_widget' }); } catch (_) { /* non-fatal */ }
+    }
+    return next;
+}
+
 /**
  * Sync Dynamic Class System settings controls in the settings drawer from
  * persisted settings. Completely independent of any other combat module toggle.
@@ -1895,6 +2434,9 @@ export function syncClassSystemSettingsUi(deps = {}) {
 
     const sandboxEl = document.getElementById('rpg_class_system_sandbox_bypass');
     if (sandboxEl) sandboxEl.checked = settings.classSystemSandboxBypass === true;
+
+    const floatingWidgetEl = document.getElementById('rpg_class_system_floating_widget');
+    if (floatingWidgetEl) floatingWidgetEl.checked = settings.classSystemFloatingWidget === true;
 
     const injectLoreEl = document.getElementById('rpg_class_system_inject_lorebooks');
     if (injectLoreEl) injectLoreEl.checked = settings.classSystemInjectLorebooks === true;
@@ -1927,6 +2469,8 @@ export function syncClassSystemSettingsUi(deps = {}) {
             promptEl.value = String(settings.classSystemGmPrompt || '') || DEFAULT_CLASS_SYSTEM_GM_PROMPT;
         }
     }
+
+    syncClassWidgetHeaderButton(deps);
 }
 
 /**
@@ -1944,6 +2488,7 @@ export function syncClassSystemSettingsUi(deps = {}) {
  *   renderTracker?: () => any,
  *   mirrorSkillRegistryToLorebook?: (settings: object, options?: object) => Promise<any>|any,
  *   getAvailableLorebookNames?: () => Promise<string[]>|string[],
+ *   getRecentChatText?: () => string,
  * }} [deps]
  */
 export function bindClassSystemSettings(deps = {}) {
@@ -1970,6 +2515,7 @@ export function bindClassSystemSettings(deps = {}) {
             const settings = getSettingsFn();
             if (!settings) return;
             settings.classSystemEnabled = !!enabledEl.checked;
+            syncFloatingClassWidget(safeDeps);
             notify('toggle_enabled');
         });
     }
@@ -2004,6 +2550,18 @@ export function bindClassSystemSettings(deps = {}) {
             if (!settings) return;
             settings.classSystemSandboxBypass = !!sandboxEl.checked;
             notify('toggle_sandbox_bypass');
+        });
+    }
+
+    const floatingWidgetEl = document.getElementById('rpg_class_system_floating_widget');
+    if (floatingWidgetEl && !floatingWidgetEl._csBound) {
+        floatingWidgetEl._csBound = true;
+        floatingWidgetEl.addEventListener('change', () => {
+            const settings = getSettingsFn();
+            if (!settings) return;
+            settings.classSystemFloatingWidget = !!floatingWidgetEl.checked;
+            syncFloatingClassWidget(safeDeps);
+            notify('toggle_floating_widget');
         });
     }
 

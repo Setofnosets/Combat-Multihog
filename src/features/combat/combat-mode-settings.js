@@ -217,6 +217,10 @@ export function syncCombatModeSettingsUi(deps = depsRef) {
     settings.combatPacingPreset = pacingPreset;
     const pacingSelect = el('rpg_combat_pacing_preset');
     if (pacingSelect) pacingSelect.value = pacingPreset;
+    const requirePc = Boolean(settings.combatRequirePcInvolvement);
+    settings.combatRequirePcInvolvement = requirePc;
+    const requirePcCheckbox = el('rpg_combat_require_pc_involvement');
+    if (requirePcCheckbox) requirePcCheckbox.checked = requirePc;
     syncPanes(resolved);
     refreshCombatEncountersUi(settings);
     syncLewdCombatSettingsUi(settings);
@@ -254,6 +258,14 @@ export function bindCombatModeSettings(deps) {
             settings.combatPacingPreset = nextPreset;
             pacingSelect.value = nextPreset;
             try { depsRef?.saveSettings?.(); } catch (_) { /* boot */ }
+        });
+    }
+    const requirePcCheckbox = el('rpg_combat_require_pc_involvement');
+    if (requirePcCheckbox && !bound) {
+        requirePcCheckbox.addEventListener('change', () => {
+            settings.combatRequirePcInvolvement = Boolean(requirePcCheckbox.checked);
+            try { depsRef?.saveSettings?.(); } catch (_) { /* boot */ }
+            dispatchChanged();
         });
     }
     if (!bound) bindClearButton(settings);

@@ -334,3 +334,130 @@ export function summarizeClassLorebookSelection(settings = {}) {
         label: books.length === 1 ? books[0] : `${books.length} selected`,
     };
 }
+
+const CLASS_HINT_BONUS_TERMS = [
+    'class',
+    'classes',
+    'archetype',
+    'order',
+    'guild',
+    'school',
+    'rank',
+    'mastery',
+];
+
+function scoreClassHintEntry(entry, queryTermsLower = []) {
+    const title = String(entry?.title || '').toLowerCase();
+    const keysText = (Array.isArray(entry?.keys) ? entry.keys : []).join(' ').toLowerCase();
+    const content = String(entry?.content || '').toLowerCase();
+
+    let score = 0;
+    for (const hint of DOMAIN_HINTS) {
+        if (title.includes(hint) || keysText.includes(hint)) {
+            score += 2;
+        } else if (content.includes(hint)) {
+            score += 1;
+        }
+    }
+
+    for (const bonus of CLASS_HINT_BONUS_TERMS) {
+        if (title.includes(bonus) || keysText.includes(bonus)) {
+            score += 3;
+        } else if (content.includes(bonus)) {
+            score += 2;
+        }
+    }
+
+    if (queryTermsLower.length) {
+        for (const term of queryTermsLower) {
+            if (!term || term.length < 2) continue;
+            if (title.includes(term)) score += 6;
+            else if (keysText.includes(term)) score += 4;
+            else if (content.includes(term)) score += 2;
+        }
+    }
+
+    return score;
+}
+
+/**
+ * Score and compress loaded lorebook entries into compact one-line bullets for
+ * GM class-discovery context without bloating the main prompt.
+ *
+ * @param {Array<{ bookName?: string, title?: string, keys?: string[], content?: string }>} [entries]
+ * @param {{ maxChars?: number, maxEntries?: number, queryTerms?: string[] }} [options]
+ * @returns {{ text: string, count: number }}
+ */
+export function extractClassLorebookHints(entries = [], options = {}) {
+    if (!Array.isArray(entries) || !entries.length) {
+        return { text: '', count: 0 };
+    }
+
+    const maxChars = Math.max(120, Number(options.maxChars) || 1500);
+    const maxEntries = Math.max(1, Number(options.maxEntries) || 14);
+    const queryTermsLower = (Array.isArray(options.queryTerms) ? options.queryTerms : [])
+        .map(t => String(t || '').trim().toLowerCase())
+        .filter(Boolean);
+
+    const ranked = entries
+        .map((entry, idx) => {
+            const rawContent = String(entry?.content || '').replace(/\s+/g, ' ').trim();
+            if (!rawContent) return null;
+            const score = scoreClassHintEntry(entry, queryTermsLower);
+            return { entry, idx, rawContent, score };
+        })
+        .filter(item => item && item.score > 0)
+        .sort((a, b) => (b.score - a.score) || (a.idx - b.idx));
+
+    if (!ranked.length) {
+        return { text: '', count: 0 };
+    }
+
+    const lines = [];
+    let usedChars = 0;
+
+    for (const item of ranked) {
+        if (lines.length >= maxEntries) break;
+        const bookName = cleanBookName(item.entry?.bookName) || 'Lorebook';
+        const title = String(item.entry?.title || item.entry?.keys?.[0] || 'Entry').replace(/\s+/g, ' ').trim();
+        const snippet = item.rawContent.length > 120
+            ? `${item.rawContent.slice(0, 120).trimEnd()}...`
+            : item.rawContent;
+        const line = `- [${bookName}] ${title}: ${snippet}`;
+        const sepLen = lines.length > 0 ? 1 : 0;
+
+        if (usedChars + sepLen + line.length <= maxChars) {
+            lines.push(line);
+            usedChars += sepLen + line.length;
+        } else if (lines.length === 0 && maxChars >= 24) {
+            lines.push(`${line.slice(0, maxChars - 3).trimEnd()}...`);
+            break;
+        } else {
+            break;
+        }
+    }
+
+    return {
+        text: lines.join('\n'),
+        count: lines.length,
+    };
+}
+
+/**
+ * Load selected Class Codex lorebooks and return a compact one-line bullet
+ * summary for live GM prompt injection, or `''` when disabled or empty.
+ *
+ * @param {Record<string, any>} [settings]
+ * @param {{ maxChars?: number, maxEntries?: number, queryTerms?: string[], stCtx?: object, loadWorldInfo?: Function, getWorldInfoNames?: Function }} [options]
+ * @returns {Promise<string>}
+ */
+export async function loadClassLorebookSummaryForGm(settings = {}, options = {}) {
+    if (settings?.classSystemInjectLorebooks !== true) return '';
+    const loaded = await loadClassCodexLorebooks(settings, { maxChars: 12000, ...options });
+    const hints = extractClassLorebookHints(loaded.entries, {
+        maxChars: options.maxChars || 1500,
+        maxEntries: options.maxEntries || 14,
+        queryTerms: options.queryTerms,
+    });
+    return hints.text || '';
+}

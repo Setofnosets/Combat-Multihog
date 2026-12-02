@@ -108,6 +108,8 @@ import {
     bindClassSystemSettings,
     openClassCodexModal,
     syncClassSystemSettingsUi,
+    syncFloatingClassWidget,
+    toggleFloatingClassWidget,
 } from './src/features/class-system/class-system-ui.js';
 import {
     applyCombatMasteryTick,
@@ -2786,7 +2788,11 @@ async function onChatChanged(newChatId) {
         try { syncTraditionalCombatSettingsUi({ settings: s }); } catch (error) { console.warn('[RPG Tracker] Traditional Combat settings refresh skipped:', error); }
         try { syncCombatModeSettingsUi({ settings: s }); } catch (error) { console.warn('[RPG Tracker] Combat mode settings refresh skipped:', error); }
         try { syncLewdCombatSettingsUi(s); } catch (error) { console.warn('[RPG Tracker] Lewd Combat settings refresh skipped:', error); }
-        try { syncClassSystemSettingsUi(getClassSystemUiDeps()); } catch (error) { console.warn('[RPG Tracker] Class System settings refresh skipped:', error); }
+        try {
+            const csDeps = getClassSystemUiDeps();
+            syncClassSystemSettingsUi(csDeps);
+            syncFloatingClassWidget(csDeps);
+        } catch (error) { console.warn('[RPG Tracker] Class System settings refresh skipped:', error); }
         if (s.classSystemEnabled === true) {
             try { bootstrapClassSystemForActiveChat(s, resolvedId, { save: false }); } catch (_) { /* boot */ }
         }
@@ -3076,7 +3082,11 @@ async function onChatChanged(newChatId) {
     if (s.chatSetupLinkEnabled) syncAllNarratorTogglesForUnlockState();
     try { void onScriptChatChanged(); } catch (error) { console.warn('[RPG Tracker] Game Scripts post-load sync skipped:', error); }
     try { refreshScriptsUi(); } catch (_) { /* boot */ }
-    try { syncClassSystemSettingsUi(getClassSystemUiDeps()); } catch (_) { /* boot */ }
+    try {
+        const csDeps = getClassSystemUiDeps();
+        syncClassSystemSettingsUi(csDeps);
+        syncFloatingClassWidget(csDeps);
+    } catch (_) { /* boot */ }
     if (s.classSystemEnabled === true) {
         try { bootstrapClassSystemForActiveChat(s, resolvedId, { save: false }); } catch (_) { /* boot */ }
     }
@@ -3749,6 +3759,20 @@ function getClassSystemUiDeps() {
         saveSettings,
         getChatId: () => getActiveChatId(),
         getCurrentMemo: () => getSettings().currentMemo || '',
+        getRecentChatText: () => {
+            try {
+                const c = SillyTavern.getContext?.()?.chat;
+                if (!Array.isArray(c) || !c.length) return '';
+                return c
+                    .filter(m => m && !m.is_system && typeof m.mes === 'string' && m.mes.trim())
+                    .slice(-8)
+                    .map(m => `${m.is_user ? 'Player' : 'Narrator'}: ${m.mes.trim()}`)
+                    .join('\n\n')
+                    .slice(-3000);
+            } catch (_) {
+                return '';
+            }
+        },
         setCurrentMemo: (memo) => {
             const s = getSettings();
             s.currentMemo = String(memo || '');
@@ -6829,10 +6853,19 @@ function organizeConnectionSettingsUI() {
         syncCombatModeSettingsUi({ settings, saveSettings });
         syncTacticalCombatSettingsUi({ settings, saveSettings, presetManager: pm });
         syncTraditionalCombatSettingsUi({ settings, saveSettings, presetManager: pm });
-        syncClassSystemSettingsUi(getClassSystemUiDeps());
+        const csStartupDeps = getClassSystemUiDeps();
+        syncClassSystemSettingsUi(csStartupDeps);
+        syncFloatingClassWidget(csStartupDeps);
         if (!window._rpgClassSystemGlobalListenersBound) {
             window._rpgClassSystemGlobalListenersBound = true;
             document.addEventListener('click', (event) => {
+                const widgetToggle = event.target?.closest?.('[data-class-widget-toggle]');
+                if (widgetToggle) {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    toggleFloatingClassWidget(getClassSystemUiDeps());
+                    return;
+                }
                 const trigger = event.target?.closest?.('[data-open-class-codex]');
                 if (!trigger) return;
                 event.preventDefault();
@@ -6844,6 +6877,10 @@ function organizeConnectionSettingsUI() {
                 const s = getSettings();
                 const chatId = String(detail.chatId || getActiveChatId() || '');
                 if (s.classSystemEnabled !== true || !chatId) return;
+                const pcUnit = Array.isArray(detail.state?.units)
+                    ? detail.state.units.find(u => u?.isPlayerCharacter === true)
+                    : null;
+                if (pcUnit?.observing === true || detail.outcome === 'defected') return;
                 try {
                     const csState = ensureChatClassSystemState(s, chatId);
                     if (!csState) return;
@@ -6854,6 +6891,7 @@ function organizeConnectionSettingsUI() {
                         level,
                     });
                     syncClassSystemIntoMemoAndPersist(s, chatId, csState);
+                    try { document.dispatchEvent(new CustomEvent('rt_class_system_changed')); } catch (_) { /* non-fatal */ }
                 } catch (err) {
                     console.warn('[RPG Tracker] Combat-end class mastery tick failed:', err);
                 }

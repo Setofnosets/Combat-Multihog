@@ -308,6 +308,8 @@ export function hasFrontlineScreen(state, targetOrSide) {
             && !other.defeated
             && !other.fled
             && !other.downed
+            && !other.observing
+            && !other.surrendered
             && (other.row || 'front') === 'front',
         );
     }
@@ -320,6 +322,8 @@ export function hasFrontlineScreen(state, targetOrSide) {
         && !other.defeated
         && !other.fled
         && !other.downed
+        && !other.observing
+        && !other.surrendered
         && (other.row || 'front') === 'front',
     );
 }
@@ -333,10 +337,10 @@ export function hasFrontlineScreen(state, targetOrSide) {
 export function isBossOutnumbered(state, unit) {
     if (!state || !unit || !unit.isBoss || unit.defeated || unit.fled) return false;
     const friendlies = (state.units || []).filter(other =>
-        other && !other.defeated && !other.fled && !other.downed && isFriendlySide(other.side, unit.side),
+        other && !other.defeated && !other.fled && !other.downed && !other.observing && !other.surrendered && isFriendlySide(other.side, unit.side),
     ).length;
     const hostiles = (state.units || []).filter(other =>
-        other && !other.defeated && !other.fled && !other.downed && isHostileSide(other.side, unit.side),
+        other && !other.defeated && !other.fled && !other.downed && !other.observing && !other.surrendered && isHostileSide(other.side, unit.side),
     ).length;
     return friendlies > 0 && hostiles >= Math.max(2, friendlies * 2);
 }
@@ -421,7 +425,7 @@ export function computeAttackAdvantageState(state, attacker, target, options = {
         }
         if (isRanged && state && !state.theater && state.grid) {
             const threatened = (state.units || []).some(other =>
-                other && other.id !== attacker.id && !other.defeated && !other.fled && !other.downed
+                other && other.id !== attacker.id && !other.defeated && !other.fled && !other.downed && !other.observing && !other.surrendered
                 && isHostileSide(attacker.side, other.side)
                 && chebyshev(attacker, other) <= 1,
             );
@@ -461,7 +465,7 @@ export function computeAttackAdvantageState(state, attacker, target, options = {
         if (!isRanged && state && !state.theater && state.grid && attacker) {
             const allyAdjacent = (state.units || []).some(other =>
                 other && other.id !== attacker.id && other.id !== target.id
-                && !other.defeated && !other.fled && !other.downed
+                && !other.defeated && !other.fled && !other.downed && !other.observing && !other.surrendered
                 && isFriendlySide(attacker.side, other.side)
                 && chebyshev(other, target) <= 1
                 && (
@@ -497,7 +501,7 @@ export function getTheaterAreaTargets(state, caster, source, primaryTarget = nul
     const area = normalizeArea(source?.area ?? source?.aoe);
     if (!state || !caster || !area) return { ok: false, error: 'No area template is available.' };
     const eligible = (state.units || []).filter(unit =>
-        unit && !unit.defeated && !unit.fled && (!unit.downed || source.kind === 'heal')
+        unit && !unit.defeated && !unit.fled && !unit.observing && !unit.surrendered && (!unit.downed || source.kind === 'heal')
         && isAreaTargetEligible(caster, unit, source, area),
     );
     if (!eligible.length) return { ok: false, error: `No legal targets for ${source.name || 'this ability'}.` };
@@ -678,7 +682,7 @@ export function resolveBossTelegraphsForUnit(state, boss, rng = Math.random) {
     }
     const cellSet = new Set((telegraph.cells || []).map(c => cellKey(c.x, c.y)));
     const targets = (state.units || []).filter(unit => {
-        if (!unit || unit.id === boss.id || unit.defeated || unit.fled || unit.downed) return false;
+        if (!unit || unit.id === boss.id || unit.defeated || unit.fled || unit.downed || unit.observing || unit.surrendered) return false;
         if (!isHostileSide(boss.side, unit.side)) return false;
         if (state.theater) {
             if (telegraph.row) return (unit.row || 'front') === telegraph.row;
@@ -727,9 +731,9 @@ export function checkEnemyMorale(state, rng = Math.random, options = {}) {
     if (!state || state.status !== 'active' || state.rules?.moraleEnabled === false) return 0;
     const pacing = getCombatPacingConfig(state.rules?.pacingPreset);
     const allEnemies = (state.units || []).filter(u => u && u.side === 'enemy' && !u.summoned);
-    const livingEnemies = allEnemies.filter(u => !u.defeated && !u.fled && !u.downed);
+    const livingEnemies = allEnemies.filter(u => !u.defeated && !u.fled && !u.downed && !u.surrendered);
     if (!livingEnemies.length) return 0;
-    const standingParty = (state.units || []).filter(u => u && (u.side === 'player' || u.side === 'ally') && !u.defeated && !u.fled && !u.downed);
+    const standingParty = (state.units || []).filter(u => u && (u.side === 'player' || u.side === 'ally') && !u.defeated && !u.fled && !u.downed && !u.observing && !u.surrendered);
     const totalMaxHp = allEnemies.reduce((sum, u) => sum + Math.max(1, Number(u.maxHp) || 1), 0);
     const totalCurHp = livingEnemies.reduce((sum, u) => sum + Math.max(0, Number(u.hp) || 0), 0);
     const hpRatio = totalMaxHp > 0 ? totalCurHp / totalMaxHp : 1;
@@ -812,7 +816,7 @@ export function manhattan(a, b) {
  */
 export function computeReachableCells(state, unit, options = {}) {
     const result = new Map();
-    if (!unit || unit.defeated || unit.fled || unit.downed) return result;
+    if (!unit || unit.defeated || unit.fled || unit.downed || unit.observing || unit.surrendered) return result;
     const budget = getUnitMovementBudget(unit);
     if (budget <= 0) return result;
 
@@ -821,7 +825,7 @@ export function computeReachableCells(state, unit, options = {}) {
     const queue = [{ x: unit.x, y: unit.y, cost: 0 }];
     const blocked = new Set(
         state.units
-            .filter(other => other !== unit && !other.defeated && !other.fled)
+            .filter(other => other !== unit && !other.defeated && !other.fled && !other.observing && !other.surrendered)
             .map(other => cellKey(other.x, other.y)),
     );
 
@@ -870,7 +874,7 @@ export function findPath(state, unit, target) {
     if (!isWalkableTerrain(state, target.x, target.y)) return null;
     const occupied = new Set(
         state.units
-            .filter(other => other !== unit && !other.defeated && !other.fled)
+            .filter(other => other !== unit && !other.defeated && !other.fled && !other.observing && !other.surrendered)
             .map(other => cellKey(other.x, other.y)),
     );
     if (occupied.has(cellKey(target.x, target.y))) return null;
@@ -995,7 +999,7 @@ function blockedByMentalLink(caster, target) {
 }
 
 function isAreaTargetEligible(caster, target, source, area) {
-    if (!target || target.defeated || target.fled) return false;
+    if (!target || target.defeated || target.fled || target.observing || target.surrendered) return false;
     if (source.kind === 'attack') {
         if (target.id === caster.id) return false;
         if (blockedByMentalLink(caster, target)) return false;
@@ -1074,7 +1078,7 @@ export function getAreaTargets(state, caster, source, anchor, options = {}) {
     const blocked = [];
     const friendly = [];
     for (const unit of state.units) {
-        if (unit.defeated || unit.fled) continue;
+        if (unit.defeated || unit.fled || unit.observing || unit.surrendered) continue;
         const key = cellKey(unit.x, unit.y);
         const rawHit = rawKeys.has(key);
         const losHit = cellKeys.has(key);
@@ -1621,7 +1625,9 @@ export function normalizeUnitSeed(seed, meta) {
         deathSaves: { successes: 0, failures: 0 },
         defeatCause: '',
         incapacitated: false,
-        surrendered: false,
+        surrendered: Boolean(seed?.surrendered),
+        observing: Boolean(seed?.observing),
+        switchedSides: Boolean(seed?.switchedSides),
         transform: null,
         ac: clampIntOr(seed?.ac, 12, 1, 40),
         attackBonus,
@@ -1652,11 +1658,11 @@ export function normalizeUnitSeed(seed, meta) {
         actionUsed: false,
         bonusUsed: false,
         reactionUsed: false,
-        doneForRound: false,
+        doneForRound: Boolean(seed?.observing || seed?.surrendered),
         defending: false,
         surprised: false,
-        defeated: false,
-        fled: false,
+        defeated: Boolean(seed?.defeated),
+        fled: Boolean(seed?.fled),
         moraleCheckedRound: 0,
         bossMeta: isBoss ? {
             legendaryResistances: curLegRes,
@@ -1959,11 +1965,23 @@ export function finishDeployment(state) {
         state.pendingAgentUnitIds = [];
         advanceTurnPointerToLiving(state);
         const active = getActiveUnit(state);
-        state.phase = active && active.side !== 'player' ? 'enemy' : 'player';
+        state.phase = active && isUnitAiControlled(state, active) ? 'enemy' : 'player';
         state.pendingAgentUnitIds = state.phase === 'enemy' ? collectConsecutiveAgentUnits(state) : [];
     } else {
-        state.phase = 'player';
-        state.pendingAgentUnitIds = [];
+        const humanPlayers = getPlayerControlledUnits(state);
+        const aiFriendlies = state.units.filter(u =>
+            (u.side === 'ally' || (u.side === 'player' && isUnitAiControlled(state, u)))
+            && !u.summoned && !u.defeated && !u.fled && !u.downed && !u.observing && !u.surrendered,
+        );
+        if (!humanPlayers.length && aiFriendlies.length) {
+            state.phase = 'enemy';
+            state.pendingAgentUnitIds = getAgentControlledUnits(state)
+                .filter(unit => !isSurprisedThisRound(state, unit) && !unit.doneForRound && !isStunned(unit))
+                .map(unit => unit.id);
+        } else {
+            state.phase = 'player';
+            state.pendingAgentUnitIds = [];
+        }
     }
     addLog(state, 'deployment', 'Deployment complete. Battle begins.', null);
     return true;
@@ -1981,6 +1999,41 @@ export function baseSlotUnitId(entryId) {
     return String(entryId || '').replace(/::boss-extra$/, '');
 }
 
+/**
+ * True when the player character (or any player unit if no explicit PC flag is
+ * present) is currently standing back as a non-combatant observer.
+ * @param {object} state
+ * @returns {boolean}
+ */
+export function hasObservingPlayer(state) {
+    if (!state || !Array.isArray(state.units)) return false;
+    const hasExplicitPc = state.units.some(unit => unit && unit.isPlayerCharacter === true);
+    if (hasExplicitPc) return state.units.some(unit => unit && unit.isPlayerCharacter === true && unit.observing === true);
+    return state.units.some(unit => unit && unit.side === 'player' && unit.observing === true);
+}
+
+/**
+ * True when a unit should be driven by the combat agent / AI runner instead of
+ * direct player input. Enemies and non-party allies are always AI-controlled;
+ * non-PC party members become AI-controlled when Observer Mode auto-control is
+ * enabled while the PC is observing.
+ * @param {object} state
+ * @param {object} unit
+ * @returns {boolean}
+ */
+export function isUnitAiControlled(state, unit) {
+    if (!unit) return false;
+    if (unit.side === 'enemy' || unit.side === 'ally') return true;
+    if (unit.side === 'player'
+        && state?.observerAutoControlAllies === true
+        && hasObservingPlayer(state)
+        && !unit.isPlayerCharacter
+        && !unit.observing) {
+        return true;
+    }
+    return false;
+}
+
 function syncBossExtraInitiativeSlots(state) {
     if (!state || !Array.isArray(state.initiativeOrder)) return;
     const baseEntries = state.initiativeOrder.filter(id => !isBossExtraSlot(id));
@@ -1994,7 +2047,7 @@ function syncBossExtraInitiativeSlots(state) {
         };
     });
     for (const unit of state.units || []) {
-        if (unit.defeated || unit.fled || unit.downed) continue;
+        if (unit.defeated || unit.fled || unit.downed || unit.observing || unit.surrendered) continue;
         if (isBossOutnumbered(state, unit)) {
             entries.push({
                 id: `${unit.id}${BOSS_EXTRA_SUFFIX}`,
@@ -2016,7 +2069,10 @@ export function getUnitById(state, unitId) {
 }
 
 export function livingUnits(state, side = null) {
-    return state.units.filter(unit => !unit.defeated && !unit.fled && !unit.downed && (side == null || unit.side === side));
+    return state.units.filter(unit =>
+        !unit.defeated && !unit.fled && !unit.downed && !unit.observing && !unit.surrendered
+        && (side == null || unit.side === side),
+    );
 }
 
 export function getActiveUnit(state) {
@@ -2026,13 +2082,13 @@ export function getActiveUnit(state) {
 }
 
 export function getPlayerControlledUnits(state) {
-    return livingUnits(state, 'player');
+    return livingUnits(state, 'player').filter(unit => !isUnitAiControlled(state, unit));
 }
 
 export function getAgentControlledUnits(state) {
     return state.units
-        .filter(unit => unit.side === 'enemy' || unit.side === 'ally')
-        .filter(unit => !unit.defeated && !unit.fled && !unit.downed);
+        .filter(unit => isUnitAiControlled(state, unit))
+        .filter(unit => !unit.defeated && !unit.fled && !unit.downed && !unit.observing && !unit.surrendered);
 }
 
 export function rollInitiative(state, rng = Math.random) {
@@ -2042,7 +2098,7 @@ export function rollInitiative(state, rng = Math.random) {
     const sideOrder = { player: 0, ally: 1, enemy: 2 };
     const entries = [];
     for (const unit of state.units) {
-        if (unit.defeated) continue;
+        if (unit.defeated || unit.observing || unit.surrendered) continue;
         entries.push({
             id: unit.id,
             init: unit.initiative,
@@ -2125,9 +2181,9 @@ export function resetUnitForTurn(unit, state, rng, options = {}) {
     unit.actionUsed = false;
     unit.bonusUsed = false;
     unit.reactionUsed = false;
-    unit.doneForRound = false;
+    unit.doneForRound = Boolean(unit.observing || unit.surrendered);
     unit.defending = false;
-    if (!options.initial) {
+    if (!options.initial && !unit.observing && !unit.surrendered) {
         if (unit.downed) {
             resolveDeathSave(unit, state, rng);
         } else {
@@ -2390,10 +2446,25 @@ export function beginRound(state, rng = Math.random, options = {}) {
         advanceTurnPointerToLiving(state);
         const slotId = state.initiativeOrder?.[state.turnIndex];
         const active = getActiveUnit(state);
-        state.phase = active && active.side !== 'player' ? 'enemy' : 'player';
+        state.phase = active && isUnitAiControlled(state, active) ? 'enemy' : 'player';
+        if (state.phase === 'enemy') {
+            state.pendingAgentUnitIds = collectConsecutiveAgentUnits(state);
+        }
         triggerTurnStart(state, active, rng, { isBossExtra: isBossExtraSlot(slotId) });
     } else {
-        state.phase = 'player';
+        const humanPlayers = getPlayerControlledUnits(state);
+        const aiFriendlies = state.units.filter(u =>
+            (u.side === 'ally' || (u.side === 'player' && isUnitAiControlled(state, u)))
+            && !u.summoned && !u.defeated && !u.fled && !u.downed && !u.observing && !u.surrendered,
+        );
+        if (!humanPlayers.length && aiFriendlies.length) {
+            state.phase = 'enemy';
+            state.pendingAgentUnitIds = getAgentControlledUnits(state)
+                .filter(unit => !isSurprisedThisRound(state, unit) && !unit.doneForRound && !isStunned(unit))
+                .map(unit => unit.id);
+        } else {
+            state.phase = 'player';
+        }
         for (const unit of livingUnits(state)) triggerTurnStart(state, unit, rng);
     }
     addLog(state, 'round', `Round ${state.round} begins.`, null);
@@ -2401,7 +2472,7 @@ export function beginRound(state, rng = Math.random, options = {}) {
 }
 
 function triggerTurnStart(state, unit, rng, options = {}) {
-    if (!unit || unit.defeated || unit.fled || unit.downed) return 0;
+    if (!unit || unit.defeated || unit.fled || unit.downed || unit.observing || unit.surrendered) return 0;
     if (options.isBossExtra && unit.bossMeta && Number(unit.bossMeta.extraActionUsedRound) !== Number(state.round)) {
         unit.bossMeta.extraActionUsedRound = Number(state.round) || 1;
         unit.actionUsed = false;
@@ -2426,7 +2497,7 @@ function isSurprisedThisRound(state, unit) {
 function canSlotAct(state, slotId) {
     const extra = isBossExtraSlot(slotId);
     const unit = getUnitById(state, slotId);
-    if (!unit || unit.defeated || unit.fled || unit.downed || isStunned(unit) || isSurprisedThisRound(state, unit)) {
+    if (!unit || unit.defeated || unit.fled || unit.downed || unit.observing || unit.surrendered || isStunned(unit) || isSurprisedThisRound(state, unit)) {
         return false;
     }
     if (extra) {
@@ -2453,7 +2524,7 @@ function collectConsecutiveAgentUnits(state) {
             index += 1;
             continue;
         }
-        if (unit.side === 'player') break;
+        if (!isUnitAiControlled(state, unit)) break;
         // Stop before duplicating the same unit in a single batch (boss main + boss extra run sequentially).
         if (ids.includes(unit.id)) break;
         ids.push(unit.id);
@@ -2477,7 +2548,7 @@ export function advanceInitiative(state, rng = Math.random) {
         if (state.turnIndex < state.initiativeOrder.length) {
             const slotId = state.initiativeOrder[state.turnIndex];
             const active = getActiveUnit(state);
-            if (active && active.side === 'player') {
+            if (active && !isUnitAiControlled(state, active)) {
                 state.phase = 'player';
                 state.pendingAgentUnitIds = [];
                 triggerTurnStart(state, active, rng);
@@ -2513,7 +2584,7 @@ export function endTurn(state, rng = Math.random) {
     if (state.turnStyle === 'phase') {
         if (state.phase === 'enemy') {
             beginRound(state, rng);
-            return { agentUnitIds: [], phase: state.phase, roundAdvanced: true };
+            return { agentUnitIds: getPendingAgentUnitIds(state), phase: state.phase, roundAdvanced: true };
         }
         const agents = getAgentControlledUnits(state)
             .filter(unit => !isSurprisedThisRound(state, unit) && !unit.doneForRound && !isStunned(unit));
@@ -2535,7 +2606,7 @@ export function endTurn(state, rng = Math.random) {
                 addLog(state, 'round', 'The surprised side loses its first activation.', null);
             }
             beginRound(state, rng);
-            return { agentUnitIds: [], phase: state.phase, roundAdvanced: true };
+            return { agentUnitIds: getPendingAgentUnitIds(state), phase: state.phase, roundAdvanced: true };
         }
         addLog(state, 'phase', 'Enemy phase begins.', null);
         return { agentUnitIds: ids, phase: 'enemy', roundAdvanced: false };
@@ -2566,7 +2637,7 @@ export function completeAgentTurn(state, rng = Math.random) {
     if (state.turnStyle === 'phase') {
         state.pendingAgentUnitIds = [];
         beginRound(state, rng);
-        return { agentUnitIds: [], phase: state.phase, roundAdvanced: true };
+        return { agentUnitIds: getPendingAgentUnitIds(state), phase: state.phase, roundAdvanced: true };
     }
 
     const acted = Array.isArray(state.pendingAgentUnitIds) ? state.pendingAgentUnitIds : [];
@@ -2632,7 +2703,8 @@ const isHostile = isHostileSide;
 const isFriendly = isFriendlySide;
 
 function canTarget(unit, target, kind) {
-    if (!target || target === unit) return kind !== 'attack';
+    if (!target || target.observing || target.surrendered) return false;
+    if (target === unit) return kind !== 'attack';
     if (getStatusBehavior(unit, 'berserk')) return true;
     if (kind === 'attack') {
         const charmed = getStatusBehavior(unit, 'charmed');
@@ -2645,7 +2717,7 @@ function canTarget(unit, target, kind) {
 }
 
 export function applyDamageToUnit(state, target, amount, sourceLabel = '', options = {}) {
-    if (!target || target.defeated) return 0;
+    if (!target || target.defeated || target.observing) return 0;
     const rawDamage = Math.max(0, Math.round(Number(amount) || 0));
     if (!rawDamage) return 0;
 
@@ -2770,7 +2842,7 @@ export function applyDamageToUnit(state, target, amount, sourceLabel = '', optio
 }
 
 export function applyWillpowerDamageToUnit(state, target, amount, sourceLabel = '', options = {}) {
-    if (!target || target.defeated || target.fled) return 0;
+    if (!target || target.defeated || target.fled || target.observing) return 0;
     if (isWillpowerImmune(target)) return 0;
     const before = Math.max(0, Number(target.willpower) || 0);
     if (before <= 0 && !target.willpowerBroken) {
@@ -2981,6 +3053,8 @@ function buildFinalUnit(unit) {
         defeatCause: unit.defeatCause || '',
         incapacitated: !!unit.incapacitated,
         surrendered: !!unit.surrendered,
+        observing: !!unit.observing,
+        switchedSides: !!unit.switchedSides,
         downed: !!unit.downed,
         stabilized: !!unit.stabilized,
         transformed: !!unit.transform,
@@ -3020,12 +3094,14 @@ function buildCombatHighlights(state) {
             || type === 'summon'
             || type === 'terrain'
             || type === 'flee'
+            || type === 'surrender'
+            || type === 'observe'
             || type === 'opening'
             || type === 'surprise'
             || type === 'willpower-break'
             || type === 'transform'
             || type === 'side-change'
-            || /critical|crit\b|killing blow|falls|defeated|surrenders|willpower breaks|bloodied|legendary resistance/i.test(text);
+            || /critical|crit\b|killing blow|falls|defeated|surrenders|switches sides|defects|stands back|willpower breaks|bloodied|legendary resistance/i.test(text);
         if (!important) continue;
         seen.add(text);
         highlights.push(text);
@@ -3038,14 +3114,19 @@ export function buildOutcomeSummary(state) {
     const label = status === 'victory' ? 'Victory'
         : status === 'defeat' ? 'Defeat'
             : status === 'retreat' ? 'Retreat'
-                : 'Draw';
-    // A unit that fled is still a survivor; downed players survive victory (unconscious) but count as fallen on defeat.
+                : status === 'surrender' ? 'Surrender'
+                    : status === 'defected' ? 'Switched Sides'
+                        : 'Draw';
+    // A unit that fled or voluntarily surrendered is still alive; downed players survive victory (unconscious) but count as fallen on defeat.
     const realUnits = state.units.filter(unit => !unit.summoned);
     const originalSideOf = unit => unit.originalSide || unit.side;
-    const isPlayerFallen = unit => unit.defeated || (status === 'defeat' && unit.downed);
+    const isPlayerFallen = unit => (unit.defeated && unit.defeatCause !== 'surrender') || (status === 'defeat' && unit.downed);
     const playerSurvivors = realUnits.filter(unit => originalSideOf(unit) === 'player' && !isPlayerFallen(unit));
     const playerFallen = realUnits.filter(unit => originalSideOf(unit) === 'player' && isPlayerFallen(unit));
     const playerFled = realUnits.filter(unit => originalSideOf(unit) === 'player' && unit.fled && !unit.defeated);
+    const playerSurrendered = realUnits.filter(unit => originalSideOf(unit) === 'player' && unit.surrendered);
+    const playerObservers = realUnits.filter(unit => originalSideOf(unit) === 'player' && unit.observing);
+    const defectors = realUnits.filter(unit => unit.switchedSides);
     const enemyDefeated = realUnits.filter(unit => unit.side === 'enemy' && unit.defeated);
     const enemyFled = realUnits.filter(unit => unit.side === 'enemy' && unit.fled && !unit.defeated);
     const enemySurvivors = realUnits.filter(unit => unit.side === 'enemy' && !unit.defeated && !unit.fled && !unit.sideChanged);
@@ -3092,11 +3173,23 @@ export function buildOutcomeSummary(state) {
     } else if (status === 'retreat') {
         details.push(`The party withdraws from the field. ${playerFled.map(unit => unit.name).join(', ') || 'The survivors'} escape the encounter.`);
         if (playerFallen.length) details.push(`Left behind: ${playerFallen.map(unit => unit.name).join(', ')}.`);
+    } else if (status === 'surrender') {
+        details.push(`The party surrenders. ${playerSurrendered.map(unit => unit.name).join(', ') || 'The surviving combatants'} lowered their weapons and yielded.`);
+        if (playerFallen.length) details.push(`Fallen before surrender: ${playerFallen.map(unit => unit.name).join(', ')}.`);
+    } else if (status === 'defected') {
+        const names = defectors.map(unit => unit.name).join(', ') || 'The player character';
+        details.push(`${names} switched sides / defected to join the opposing faction; combat ends to resolve the betrayal narratively.`);
     } else {
         details.push('Both sides are spent. The fighting ends without a clear victor.');
     }
+    if (playerObservers.length) {
+        details.push(`Observers: ${playerObservers.map(unit => `${unit.name} observed without fighting`).join(', ')}.`);
+    }
+    if (playerSurrendered.length && status !== 'surrender') {
+        details.push(`Surrendered: ${playerSurrendered.map(unit => unit.name).join(', ')}.`);
+    }
     if (playerSurvivors.length) {
-        details.push(`Survivors: ${playerSurvivors.map(unit => `${unit.name} (${unit.hp}/${unit.maxHp} HP${unit.downed ? ' [Downed]' : ''}, ${unit.willpower}/${unit.maxWillpower} WP)`).join(', ')}.`);
+        details.push(`Survivors: ${playerSurvivors.map(unit => `${unit.name} (${unit.hp}/${unit.maxHp} HP${unit.downed ? ' [Downed]' : ''}${unit.observing ? ' [Observer]' : ''}${unit.surrendered ? ' [Surrendered]' : ''}${unit.switchedSides ? ' [Switched Sides]' : ''}, ${unit.willpower}/${unit.maxWillpower} WP)`).join(', ')}.`);
     }
     if (enemySurvivors.length) {
         details.push(`Still standing: ${enemySurvivors.map(unit => `${unit.name} (${unit.hp}/${unit.maxHp} HP, ${unit.willpower}/${unit.maxWillpower} WP)`).join(', ')}.`);
@@ -3117,7 +3210,9 @@ export function buildOutcomeSummary(state) {
         details.push(`Transformed: ${transformations.map(entry => `${entry.originalName}${entry.permanent ? ' (permanent)' : ''}`).join(', ')}.`);
     }
 
-    const summary = `${label} after ${state.round} round${state.round === 1 ? '' : 's'} at ${state.location || 'the battlefield'}.`;
+    const summary = status === 'defected'
+        ? `${defectors.map(unit => unit.name).join(', ') || 'The player character'} switched sides / defected to join the opposing faction after ${state.round} round${state.round === 1 ? '' : 's'} at ${state.location || 'the battlefield'}; combat ends to resolve the betrayal narratively.`
+        : `${label} after ${state.round} round${state.round === 1 ? '' : 's'} at ${state.location || 'the battlefield'}.`;
     const finalUnits = realUnits.map(buildFinalUnit);
     return {
         status,
@@ -3125,9 +3220,12 @@ export function buildOutcomeSummary(state) {
         title: state.title || 'Tactical encounter',
         location: state.location || '',
         rounds: state.round,
-        survivors: playerSurvivors.map(unit => ({ id: unit.id, name: unit.name, hp: unit.hp, maxHp: unit.maxHp, willpower: unit.willpower, maxWillpower: unit.maxWillpower, downed: !!unit.downed })),
+        survivors: playerSurvivors.map(unit => ({ id: unit.id, name: unit.name, hp: unit.hp, maxHp: unit.maxHp, willpower: unit.willpower, maxWillpower: unit.maxWillpower, downed: !!unit.downed, observing: !!unit.observing, surrendered: !!unit.surrendered, switchedSides: !!unit.switchedSides })),
         fallen: playerFallen.map(unit => ({ id: unit.id, name: unit.name })),
         fled: playerFled.map(unit => ({ id: unit.id, name: unit.name })),
+        surrendered: playerSurrendered.map(unit => ({ id: unit.id, name: unit.name })),
+        observers: playerObservers.map(unit => ({ id: unit.id, name: unit.name })),
+        defectors: defectors.map(unit => ({ id: unit.id, name: unit.name })),
         defeatedEnemies: enemyDefeated.map(unit => ({ id: unit.id, name: unit.name })),
         enemySurvivors: enemySurvivors.map(unit => ({ id: unit.id, name: unit.name, hp: unit.hp, maxHp: unit.maxHp, willpower: unit.willpower, maxWillpower: unit.maxWillpower })),
         enemyFled: enemyFled.map(unit => ({ id: unit.id, name: unit.name })),
@@ -3153,23 +3251,36 @@ export function buildOutcomeSummary(state) {
 }
 
 /**
- * Evaluate victory/defeat/retreat. Sets state.status and state.outcome.
+ * Evaluate victory/defeat/retreat/surrender. Sets state.status and state.outcome.
  * @param {object} state
  * @returns {boolean} true when the encounter is over
  */
 export function checkEncounterEnd(state) {
     if (!state || state.status !== 'active') return !!state && state.status !== 'active';
-    const players = state.units.filter(unit => unit.side === 'player' && !unit.summoned);
-    const livingPlayers = players.filter(unit => !unit.defeated && !unit.fled && !unit.downed);
-    const livingEnemies = state.units.filter(unit => unit.side === 'enemy' && !unit.summoned && !unit.defeated && !unit.fled && !unit.downed);
-    const livingAllUnits = state.units.filter(unit => !unit.defeated && !unit.fled && !unit.downed);
+    const allPlayers = state.units.filter(unit => unit.side === 'player' && !unit.summoned);
+    const observingPlayers = allPlayers.filter(unit => unit.observing);
+    const activePlayers = allPlayers.filter(unit => !unit.observing);
+    const livingPlayers = activePlayers.filter(unit => !unit.defeated && !unit.fled && !unit.downed && !unit.surrendered);
+    const allAllies = state.units.filter(unit => unit.side === 'ally' && !unit.summoned);
+    const livingAllies = allAllies.filter(unit => !unit.defeated && !unit.fled && !unit.downed && !unit.surrendered);
+    const livingEnemies = state.units.filter(unit => unit.side === 'enemy' && !unit.summoned && !unit.defeated && !unit.fled && !unit.downed && !unit.surrendered);
+    const livingAllUnits = state.units.filter(unit => !unit.defeated && !unit.fled && !unit.downed && !unit.observing && !unit.surrendered);
+    const keepAliveForAllies = observingPlayers.length > 0 || activePlayers.length === 0;
+    const hasFightingFriendly = livingPlayers.length > 0 || (keepAliveForAllies && livingAllies.length > 0);
+    const soloObserverOnly = observingPlayers.length > 0 && activePlayers.length === 0 && allAllies.length === 0;
 
     let status = null;
-    if (!livingPlayers.length) {
-        status = players.length > 0 && players.every(unit => unit.fled) ? 'retreat' : 'defeat';
+    if (!hasFightingFriendly && !soloObserverOnly) {
+        if (activePlayers.length > 0 && activePlayers.every(unit => unit.surrendered)) {
+            status = 'surrender';
+        } else if (activePlayers.length > 0 && activePlayers.every(unit => unit.fled)) {
+            status = 'retreat';
+        } else {
+            status = 'defeat';
+        }
     } else if (!livingEnemies.length) {
         status = 'victory';
-    } else if (!livingAllUnits.length) {
+    } else if (!livingAllUnits.length && !soloObserverOnly) {
         status = 'draw';
     }
     if (!status) return false;
@@ -3198,6 +3309,237 @@ export function retreatEncounter(state) {
         }
     }
     state.status = 'retreat';
+    state.phase = 'ended';
+    state.pendingAgentUnitIds = [];
+    state.outcome = buildOutcomeSummary(state);
+    addLog(state, 'end', state.outcome.summary, null);
+    return true;
+}
+
+/**
+ * Toggle whether a unit stands back as a non-combatant observer or joins the
+ * active fight. Works during both deployment and active combat. Never ends the
+ * encounter immediately when a solo PC steps back to observe.
+ * @param {object} state
+ * @param {string} unitId
+ * @param {boolean} observing
+ * @returns {{ ok: boolean, observing?: boolean, warning?: string, agentUnitIds?: string[], error?: string }}
+ */
+export function setUnitObserving(state, unitId, observing) {
+    if (!state || state.status !== 'active') return { ok: false, error: 'The encounter is over.' };
+    const unit = (unitId ? getUnitById(state, unitId) : null)
+        || state.units.find(u => u.isPlayerCharacter)
+        || state.units.find(u => u.side === 'player')
+        || null;
+    if (!unit) return { ok: false, error: 'Unit not found.' };
+    if (unit.defeated || unit.fled || unit.surrendered) {
+        return { ok: false, error: `${unit.name} is already out of the fight.` };
+    }
+    const next = Boolean(observing);
+    unit.observing = next;
+    if (next) {
+        unit.doneForRound = true;
+        if (Array.isArray(state.pendingAgentUnitIds)) {
+            state.pendingAgentUnitIds = state.pendingAgentUnitIds.filter(id => id !== unit.id);
+        }
+        addLog(state, 'observe', `${unit.name} stands back as a non-combatant observer.`, unit.id);
+        const hasOtherFriendlies = state.units.some(other =>
+            other && other.id !== unit.id && !other.summoned
+            && (other.side === 'player' || other.side === 'ally')
+            && !other.defeated && !other.fled && !other.downed && !other.observing && !other.surrendered,
+        );
+        if (!hasOtherFriendlies) {
+            return {
+                ok: true,
+                observing: true,
+                warning: 'No other friendly combatants are active. You can Join Fight, Surrender, Retreat, or Switch Sides.',
+                agentUnitIds: [],
+            };
+        }
+        if (!state.deployment?.active) {
+            if (state.turnStyle === 'initiative') {
+                const active = getActiveUnit(state);
+                if (active && active.id === unit.id) {
+                    state.turnIndex = (Number(state.turnIndex) || 0) + 1;
+                    const advanced = advanceInitiative(state, createStateRng(state));
+                    return { ok: true, observing: true, agentUnitIds: advanced.agentUnitIds || [] };
+                }
+            } else if (state.phase === 'player' && getPlayerControlledUnits(state).length === 0) {
+                const ended = endTurn(state, createStateRng(state));
+                return { ok: true, observing: true, agentUnitIds: ended.agentUnitIds || [] };
+            }
+        }
+        return { ok: true, observing: true, agentUnitIds: getPendingAgentUnitIds(state) };
+    }
+
+    unit.doneForRound = false;
+    unit.actionUsed = false;
+    unit.bonusUsed = false;
+    unit.movementUsed = 0;
+    if (state.turnStyle === 'initiative' && Array.isArray(state.initiativeOrder)
+        && !state.initiativeOrder.some(slotId => baseSlotUnitId(slotId) === unit.id)) {
+        if (!Number.isFinite(Number(unit.initiative)) || Number(unit.initiative) === 0) {
+            unit.initiative = rollDie(20, createStateRng(state)) + (Number(unit.initiativeBonus) || 0);
+        }
+        const sideOrder = { player: 0, ally: 1, enemy: 2 };
+        const currentSlotId = state.initiativeOrder[state.turnIndex] || '';
+        const newEntry = {
+            id: unit.id,
+            init: Number(unit.initiative) || 0,
+            sideOrder: sideOrder[unit.side] ?? 9,
+            name: unit.name,
+        };
+        const entries = state.initiativeOrder.map(slotId => {
+            const candidate = getUnitById(state, slotId);
+            const extra = isBossExtraSlot(slotId);
+            return {
+                id: slotId,
+                init: extra ? Math.floor((Number(candidate?.initiative) || 0) / 2) : (Number(candidate?.initiative) || 0),
+                sideOrder: extra ? 2.5 : (sideOrder[candidate?.side] ?? 9),
+                name: candidate?.name || slotId,
+            };
+        });
+        entries.push(newEntry);
+        entries.sort((a, b) => (b.init - a.init) || (a.sideOrder - b.sideOrder) || a.name.localeCompare(b.name));
+        state.initiativeOrder = entries.map(entry => entry.id);
+        if (currentSlotId) {
+            const nextIdx = state.initiativeOrder.indexOf(currentSlotId);
+            if (nextIdx >= 0) state.turnIndex = nextIdx;
+        }
+    }
+    addLog(state, 'observe', `${unit.name} joins the fight!`, unit.id);
+    return { ok: true, observing: false, agentUnitIds: [] };
+}
+
+/**
+ * Enable or disable AI auto-control of non-PC allied party members while the
+ * player character is observing.
+ * @param {object} state
+ * @param {boolean} enabled
+ * @returns {{ ok: boolean, enabled?: boolean, agentUnitIds?: string[], error?: string }}
+ */
+export function setObserverAutoControlAllies(state, enabled) {
+    if (!state) return { ok: false, error: 'No encounter state.' };
+    const next = Boolean(enabled);
+    state.observerAutoControlAllies = next;
+    addLog(
+        state,
+        'observe',
+        next
+            ? 'Observer mode: AI auto-control enabled for allied party members.'
+            : 'Observer mode: manual control restored for allied party members.',
+        null,
+    );
+    if (next && state.status === 'active' && !state.deployment?.active && hasObservingPlayer(state)) {
+        if (state.turnStyle === 'initiative') {
+            const active = getActiveUnit(state);
+            if (active && isUnitAiControlled(state, active)) {
+                state.phase = 'enemy';
+                state.pendingAgentUnitIds = collectConsecutiveAgentUnits(state);
+            }
+        } else if (state.phase === 'player' && getPlayerControlledUnits(state).length === 0) {
+            const ids = getAgentControlledUnits(state)
+                .filter(unit => !isSurprisedThisRound(state, unit) && !unit.doneForRound && !isStunned(unit))
+                .map(unit => unit.id);
+            if (ids.length) {
+                state.phase = 'enemy';
+                state.pendingAgentUnitIds = ids;
+            }
+        }
+    }
+    return { ok: true, enabled: next, agentUnitIds: getPendingAgentUnitIds(state) };
+}
+
+/**
+ * Voluntarily surrender a single combatant. Ends the encounter with status
+ * `'surrender'` if all remaining active party combatants have surrendered.
+ * @param {object} state
+ * @param {string} unitId
+ * @returns {{ ok: boolean, ended?: boolean, unitId?: string, error?: string }}
+ */
+export function surrenderUnit(state, unitId) {
+    if (!state || state.status !== 'active') return { ok: false, error: 'The encounter is over.' };
+    const unit = getUnitById(state, unitId);
+    if (!unit) return { ok: false, error: 'Unit not found.' };
+    if (unit.defeated || unit.fled || unit.surrendered) {
+        return { ok: false, error: `${unit.name} is already out of the fight.` };
+    }
+    unit.surrendered = true;
+    unit.defeated = true;
+    unit.defeatCause = 'surrender';
+    unit.doneForRound = true;
+    unit.observing = false;
+    if (Array.isArray(state.pendingAgentUnitIds)) {
+        state.pendingAgentUnitIds = state.pendingAgentUnitIds.filter(id => id !== unit.id);
+    }
+    addLog(state, 'surrender', `${unit.name} lowers their weapons and surrenders.`, unit.id);
+    const ended = checkEncounterEnd(state);
+    if (!ended && !state.deployment?.active && state.turnStyle === 'initiative') {
+        const active = getActiveUnit(state);
+        if (active && active.id === unit.id) {
+            state.turnIndex = (Number(state.turnIndex) || 0) + 1;
+            advanceInitiative(state, createStateRng(state));
+        }
+    }
+    return { ok: true, ended, unitId: unit.id };
+}
+
+/**
+ * Party-wide voluntary surrender. Marks all living non-defeated party units as
+ * surrendered and ends the encounter with status `'surrender'`.
+ * @param {object} state
+ * @returns {boolean}
+ */
+export function surrenderEncounter(state) {
+    if (!state || state.status !== 'active') return false;
+    const names = [];
+    for (const unit of state.units) {
+        const partySide = (unit.originalSide || unit.side) === 'player';
+        if (partySide && !unit.defeated && !unit.fled) {
+            unit.surrendered = true;
+            unit.doneForRound = true;
+            unit.observing = false;
+            names.push(unit.name);
+        }
+    }
+    addLog(
+        state,
+        'surrender',
+        names.length
+            ? `${names.join(', ')} lower${names.length === 1 ? 's' : ''} their weapons and surrender${names.length === 1 ? 's' : ''}.`
+            : 'The party lowers their weapons and surrenders.',
+        null,
+    );
+    state.status = 'surrender';
+    state.phase = 'ended';
+    state.pendingAgentUnitIds = [];
+    state.outcome = buildOutcomeSummary(state);
+    addLog(state, 'end', state.outcome.summary, null);
+    return true;
+}
+
+/**
+ * Switch sides / defect to join the opposing faction. Ends tactical combat so
+ * the betrayal and alliance shift can be resolved narratively.
+ * @param {object} state
+ * @param {{ unitId?: string }} [options]
+ * @returns {boolean}
+ */
+export function switchSidesEncounter(state, options = {}) {
+    if (!state || state.status !== 'active') return false;
+    const pc = (options.unitId ? getUnitById(state, options.unitId) : null)
+        || state.units.find(unit => unit.isPlayerCharacter)
+        || state.units.find(unit => (unit.originalSide || unit.side) === 'player')
+        || null;
+    if (pc) {
+        pc.switchedSides = true;
+        pc.doneForRound = true;
+        pc.observing = false;
+        addLog(state, 'side-change', `${pc.name} switches sides and defects to join the opposing faction!`, pc.id);
+    } else {
+        addLog(state, 'side-change', 'The player character switches sides and defects to join the opposing faction!', null);
+    }
+    state.status = 'defected';
     state.phase = 'ended';
     state.pendingAgentUnitIds = [];
     state.outcome = buildOutcomeSummary(state);
@@ -3771,14 +4113,17 @@ function validateActor(state, action, options) {
     if (unit.defeated) return { error: `${unit.name} is defeated.` };
     if (unit.downed) return { error: `${unit.name} is downed and unconscious.` };
     if (unit.fled) return { error: `${unit.name} has fled.` };
+    if (unit.observing) return { error: `${unit.name} is standing back as a non-combatant observer.` };
+    if (unit.surrendered) return { error: `${unit.name} has surrendered.` };
     if (isStunned(unit)) return { error: `${unit.name} is stunned.` };
     if (unit.doneForRound && !options.ignoreTurn) return { error: `${unit.name} has already finished acting this round.` };
 
-    const actorSide = options.actorSide || (unit.side === 'player' ? 'player' : 'agent');
+    const aiControlled = isUnitAiControlled(state, unit);
+    const actorSide = options.actorSide || (aiControlled ? 'agent' : 'player');
     if (actorSide === 'player' && unit.side !== 'player') {
         return { error: `${unit.name} is not player-controlled.` };
     }
-    if (actorSide === 'agent' && unit.side === 'player') {
+    if (actorSide === 'agent' && unit.side === 'player' && !aiControlled) {
         return { error: `${unit.name} is player-controlled and cannot be moved by the combat agent.` };
     }
 
@@ -3786,7 +4131,7 @@ function validateActor(state, action, options) {
         if (state.phase === 'player' && unit.side !== 'player') {
             return { error: 'Only player units can act during the player phase.' };
         }
-        if (state.phase === 'enemy' && unit.side === 'player') {
+        if (state.phase === 'enemy' && unit.side === 'player' && !aiControlled) {
             return { error: 'Player units cannot act during the enemy phase.' };
         }
     } else if (!options.ignoreTurn) {
@@ -3877,7 +4222,7 @@ export function prepareSpecialAction(state, action, options = {}) {
         } else {
             const targetId = String(action.targetId || '').trim();
             const primary = targetId ? getUnitById(state, targetId) : null;
-            if (primary?.defeated || primary?.fled) {
+            if (primary?.defeated || primary?.fled || primary?.observing || primary?.surrendered) {
                 return { ok: false, error: `${primary.name} is not a valid target.` };
             }
             if (!primary) return { ok: false, error: `${source.name} needs a target or targetCell.` };
@@ -3905,6 +4250,8 @@ export function prepareSpecialAction(state, action, options = {}) {
     if (!target) return { ok: false, error: `Unknown target "${targetId}".` };
     if (target.defeated) return { ok: false, error: `${target.name} is already defeated.` };
     if (target.fled) return { ok: false, error: `${target.name} has fled.` };
+    if (target.observing) return { ok: false, error: `${target.name} is a non-combatant observer and cannot be targeted.` };
+    if (target.surrendered) return { ok: false, error: `${target.name} has already surrendered.` };
     const charmed = getStatusBehavior(unit, 'charmed');
     const frightened = getStatusBehavior(unit, 'frightened');
     if (target.id !== unit.id && ((charmed?.sourceId && charmed.sourceId === target.id)
@@ -4252,6 +4599,8 @@ function resolveTarget(state, unit, action, options) {
     if (!target) return { target: null, error: `Unknown target "${targetId}".` };
     if (target.defeated) return { target: null, error: `${target.name} is already defeated.` };
     if (target.fled) return { target: null, error: `${target.name} has fled.` };
+    if (target.observing) return { target: null, error: `${target.name} is a non-combatant observer and cannot be targeted.` };
+    if (target.surrendered) return { target: null, error: `${target.name} has already surrendered.` };
     return { target };
 }
 
@@ -4436,7 +4785,7 @@ export function applyAction(state, action, options = {}) {
             if (!isWalkableTerrain(state, destination.x, destination.y)) {
                 return rejectAction(state, action, 'Move destination is impassable terrain.', source);
             }
-            const occupant = state.units.find(other => other !== unit && !other.defeated && !other.fled
+            const occupant = state.units.find(other => other !== unit && !other.defeated && !other.fled && !other.observing && !other.surrendered
                 && other.x === destination.x && other.y === destination.y);
             if (occupant) return rejectAction(state, action, `${occupant.name} is standing there.`, source);
             const path = Array.isArray(action.path) && action.path.length
@@ -4832,7 +5181,7 @@ export function applySurprise(state, side = 'player') {
         state.pendingAgentUnitIds = [];
         advanceTurnPointerToLiving(state);
         const active = getActiveUnit(state);
-        state.phase = active && active.side !== 'player' ? 'enemy' : 'player';
+        state.phase = active && isUnitAiControlled(state, active) ? 'enemy' : 'player';
     }
     return true;
 }
@@ -4854,7 +5203,7 @@ export function applyOpeningAction(state, opening, options = {}) {
     const text = String(request.text || request.description || '').trim();
     if (!text) return { ok: false, error: 'No opening action was supplied.' };
 
-    const players = state.units.filter(unit => unit.side === 'player' && !unit.defeated && !unit.fled);
+    const players = state.units.filter(unit => unit.side === 'player' && !unit.defeated && !unit.fled && !unit.observing && !unit.surrendered);
     if (!players.length) return { ok: false, error: 'No player unit can perform the opening action.' };
     const actor = findOpeningUnit(state, request.actorName, 'player')
         || players.find(unit => text.toLowerCase().includes(String(unit.name || '').toLowerCase()))
@@ -5331,13 +5680,13 @@ export function describeUnitOptions(state, unit) {
         : [...computeReachableCells(state, unit).keys()].map(key => key.split(',').map(Number));
     const attackRange = Number(unit.attackRange) || 1;
     const attackTargets = state.units
-        .filter(target => target.id !== unit.id && !target.defeated && !target.fled && !target.downed && canTarget(unit, target, 'attack'))
+        .filter(target => target.id !== unit.id && !target.defeated && !target.fled && !target.downed && !target.observing && !target.surrendered && canTarget(unit, target, 'attack'))
         .filter(target => !state.theater || attackRange > 1 || (target.row || 'front') !== 'back' || !hasFrontlineScreen(state, target.side))
         .filter(target => state.theater || chebyshev(unit, target) <= attackRange)
         .filter(target => state.theater || attackRange <= 1 || hasLineOfSight(state, unit, target))
         .map(target => target.id);
     const stabilizeTargets = state.units
-        .filter(target => target.id !== unit.id && target.downed && !target.defeated && !target.fled && !target.stabilized)
+        .filter(target => target.id !== unit.id && target.downed && !target.defeated && !target.fled && !target.observing && !target.surrendered && !target.stabilized)
         .filter(target => isFriendly(unit.side, target.side))
         .filter(target => state.theater || chebyshev(unit, target) <= 1)
         .map(target => target.id);
@@ -5359,7 +5708,7 @@ export function describeUnitOptions(state, unit) {
                     }
                 } else {
                     for (const target of state.units) {
-                        if (target.defeated || target.fled || target.downed) continue;
+                        if (target.defeated || target.fled || target.downed || target.observing || target.surrendered) continue;
                         if (!isAreaTargetEligible(unit, target, skill, area)) continue;
                         const result = getTheaterAreaTargets(state, unit, skill, target, { allowEmpty: true });
                         if (!result.ok || !(result.targets || []).length) continue;
@@ -5375,7 +5724,7 @@ export function describeUnitOptions(state, unit) {
                 }
             } else {
                 for (const target of state.units) {
-                    if (target.defeated || target.fled) continue;
+                    if (target.defeated || target.fled || target.observing || target.surrendered) continue;
                     if (!isAreaTargetEligible(unit, target, skill, area)) continue;
                     if (chebyshev(unit, target) > (Number(skill.range) || 0)) continue;
                     if (skill.kind === 'attack' && (Number(skill.range) || 0) > 1
@@ -5392,7 +5741,7 @@ export function describeUnitOptions(state, unit) {
         }
         const skillRange = Number(skill.range) || 1;
         const options = state.units
-            .filter(target => !target.defeated && !target.fled)
+            .filter(target => !target.defeated && !target.fled && !target.observing && !target.surrendered)
             .filter(target => skill.kind === 'heal' || !target.downed)
             .filter(target => skill.kind === 'special' || canTarget(unit, target, skill.kind))
             .filter(target => !state.theater || skill.kind !== 'attack' || skillRange > 1 || skill.spell
@@ -5408,7 +5757,7 @@ export function describeUnitOptions(state, unit) {
         const mode = String(item.target || 'ally').toLowerCase();
         const range = Math.max(0, Number(item.range) || 0);
         itemTargets[item.id] = state.units
-            .filter(target => !target.defeated && !target.fled)
+            .filter(target => !target.defeated && !target.fled && !target.observing && !target.surrendered)
             .filter(target => item.kind === 'heal' || !target.downed)
             .filter(target => {
                 if (mode === 'enemy') return target.id !== unit.id && isHostile(unit.side, target.side);
@@ -5434,7 +5783,7 @@ export function buildAgentGameState(state, unitIds, catalog = state.actionCatalo
     const ids = Array.isArray(unitIds) ? unitIds : [];
     const compact = options.compact === true;
     const units = state.units.map(unit => {
-        if (compact && unit.side === 'player') {
+        if (compact && unit.side === 'player' && !ids.includes(unit.id)) {
             return {
                 id: unit.id,
                 name: unit.name,
@@ -5472,6 +5821,9 @@ export function buildAgentGameState(state, unitIds, catalog = state.actionCatalo
                 })),
                 defeated: unit.defeated,
                 fled: unit.fled,
+                surrendered: !!unit.surrendered,
+                observing: !!unit.observing,
+                ...(unit.observing ? { observerNote: 'NON-COMBATANT OBSERVER (do NOT target)' } : {}),
             };
         }
         return {
@@ -5527,6 +5879,10 @@ export function buildAgentGameState(state, unitIds, catalog = state.actionCatalo
             bonusUsed: unit.bonusUsed,
             defeated: unit.defeated,
             fled: unit.fled,
+            surrendered: !!unit.surrendered,
+            observing: !!unit.observing,
+            switchedSides: !!unit.switchedSides,
+            ...(unit.observing ? { observerNote: 'NON-COMBATANT OBSERVER (do NOT target)' } : {}),
             defending: !!unit.defending || (unit.statuses || []).some(status => status.id === 'defending'),
             statuses: (unit.statuses || []).map(status => ({
                 label: status.label,
@@ -5801,6 +6157,7 @@ export function createEncounterState(options = {}) {
             ? options.actionCatalog.map(entry => ({ ...entry }))
             : DEFAULT_TACTICAL_ACTION_CATALOG.map(entry => ({ ...entry })),
         encounterSource: String(options.encounterSource || 'local'),
+        observerAutoControlAllies: Boolean(options?.observerAutoControlAllies),
         finalization: null,
     };
 
@@ -5821,7 +6178,7 @@ export function createEncounterState(options = {}) {
             .join(' → ');
         addLog(state, 'initiative', `Initiative: ${order}.`, null);
         const active = getActiveUnit(state);
-        if (active && active.side !== 'player') {
+        if (active && isUnitAiControlled(state, active)) {
             state.phase = 'enemy';
             state.pendingAgentUnitIds = collectConsecutiveAgentUnits(state);
         }
@@ -5839,7 +6196,7 @@ export function getPendingAgentUnitIds(state) {
     if (Array.isArray(state.pendingAgentUnitIds) && state.pendingAgentUnitIds.length) {
         return state.pendingAgentUnitIds.filter(id => {
             const unit = getUnitById(state, id);
-            return unit && !unit.defeated && !unit.fled && !unit.downed && !unit.doneForRound && !isStunned(unit) && !isSurprisedThisRound(state, unit);
+            return unit && !unit.defeated && !unit.fled && !unit.downed && !unit.observing && !unit.surrendered && !unit.doneForRound && !isStunned(unit) && !isSurprisedThisRound(state, unit);
         });
     }
     if (state.turnStyle === 'phase') {
@@ -5874,6 +6231,7 @@ export function hydrateEncounterState(state) {
     if (state.rules.downedEnabled == null) state.rules.downedEnabled = true;
     state.engagementRange = String(state.engagementRange || '').toLowerCase();
     state.rosterSource = String(state.rosterSource || state.encounterSource || 'local');
+    state.observerAutoControlAllies = Boolean(state.observerAutoControlAllies);
     state.round = clampIntOr(state.round, 1, 1, 999);
     state.phase = ['player', 'enemy', 'ended'].includes(state.phase) ? state.phase : 'player';
     state.initiativeOrder = Array.isArray(state.initiativeOrder) ? state.initiativeOrder : [];
@@ -5923,7 +6281,9 @@ export function hydrateEncounterState(state) {
         unit.sideChanged = !!unit.sideChanged;
         unit.defeatCause = unit.defeatCause || '';
         unit.incapacitated = !!unit.incapacitated;
-        unit.surrendered = !!unit.surrendered;
+        unit.surrendered = Boolean(unit.surrendered);
+        unit.observing = Boolean(unit.observing);
+        unit.switchedSides = Boolean(unit.switchedSides);
         unit.downed = !!unit.downed;
         unit.stabilized = !!unit.stabilized;
         unit.deathSaves = unit.deathSaves && typeof unit.deathSaves === 'object'
