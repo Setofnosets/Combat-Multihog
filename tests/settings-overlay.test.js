@@ -60,12 +60,20 @@ describe('settings overlay', () => {
             "id: 'general'",
             "id: 'connections'",
             "id: 'gamesystems'",
+            "id: 'scripts'",
             "id: 'statetracker'",
             "id: 'agent'",
             "id: 'maparchitect'",
             "id: 'worldprog'",
             "id: 'companion'",
+            "id: 'combat'",
+            "id: 'classsystem'",
         ].forEach((fragment) => expect(overlaySource).toContain(fragment));
+
+        expect(overlaySource).toContain("label: 'Class System'");
+        expect(overlaySource).toContain('match: /Class System/i');
+        expect(settingsMarkup).toContain('<b>Dynamic Class System (Optional)</b>');
+        expect(settingsMarkup).toContain('id="rpg_class_system_enabled"');
 
         const agentIdx = overlaySource.indexOf("id: 'agent'");
         const mapIdx = overlaySource.indexOf("id: 'maparchitect'");

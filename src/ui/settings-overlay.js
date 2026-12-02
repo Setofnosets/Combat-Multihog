@@ -32,6 +32,7 @@ const TAB_DEFS = [
     { id: 'worldprog', icon: 'fa-globe', label: 'World Progression', match: /World Progression/i },
     { id: 'companion', icon: 'fa-comments', label: 'Adventure Companion', match: /Adventure Companion/i },
     { id: 'combat', icon: 'fa-crosshairs', label: 'Combat', match: /^Combat\b/i },
+    { id: 'classsystem', icon: 'fa-graduation-cap', label: 'Class System', match: /Class System/i },
 ];
 
 let _lastTab = 'general';
@@ -156,16 +157,17 @@ function ensureTabPane(tabsHost, tabId) {
  * @param {HTMLElement} tab
  */
 function expandPrimaryDrawer(tab) {
-    const drawer = tab.querySelector(':scope > .inline-drawer');
-    if (!drawer) return;
-    drawer.classList.add('open');
-    const content = drawer.querySelector(':scope > .inline-drawer-content');
-    if (content instanceof HTMLElement) {
-        content.style.display = 'block';
-        content.style.overflow = 'visible';
-        content.style.height = 'auto';
+    const drawers = tab.querySelectorAll(':scope > .inline-drawer');
+    for (const drawer of drawers) {
+        drawer.classList.add('open');
+        const content = drawer.querySelector(':scope > .inline-drawer-content');
+        if (content instanceof HTMLElement) {
+            content.style.display = 'block';
+            content.style.overflow = 'visible';
+            content.style.height = 'auto';
+        }
+        drawer.querySelector(':scope > .inline-drawer-toggle .inline-drawer-icon')?.classList.add('down');
     }
-    drawer.querySelector(':scope > .inline-drawer-toggle .inline-drawer-icon')?.classList.add('down');
 }
 
 /**
