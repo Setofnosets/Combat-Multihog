@@ -152,10 +152,12 @@ function describeFinalUnits(outcome) {
     if (!list.length) return 'None recorded.';
     return list.map(unit => {
         const flags = [
-            unit.defeated ? (unit.defeatCause === 'willpower' ? 'willpower-broken' : 'defeated') : '',
+            unit.defeated && unit.defeatCause !== 'surrender' ? (unit.defeatCause === 'willpower' ? 'willpower-broken' : 'defeated') : '',
             unit.willpowerBroken && !unit.defeated ? 'willpower-broken' : '',
             unit.fled ? 'fled' : '',
             unit.surrendered ? 'surrendered' : '',
+            unit.observing ? 'non-combatant observer' : '',
+            unit.switchedSides ? 'switched sides / defected' : '',
             unit.incapacitated ? 'incapacitated' : '',
             unit.sideChanged ? `changed side (${unit.originalSide} → ${unit.side})` : '',
             unit.transformed ? 'transformed' : '',
@@ -183,6 +185,9 @@ export function buildNarrationBlock(settings, chatId = getActiveChatId()) {
     const survivors = describeUnitList(outcome.survivors);
     const fallen = (outcome.fallen || []).map(unit => unit.name).join(', ');
     const fled = (outcome.fled || []).map(unit => unit.name).join(', ');
+    const surrendered = (outcome.surrendered || []).map(unit => unit.name).join(', ');
+    const observers = (outcome.observers || []).map(unit => unit.name).join(', ');
+    const defectors = (outcome.defectors || []).map(unit => unit.name).join(', ');
     const defeated = (outcome.defeatedEnemies || []).map(unit => unit.name).join(', ');
     const enemiesRemaining = describeUnitList(outcome.enemySurvivors);
     const partyState = describeUnitList(outcome.survivors);
@@ -212,6 +217,9 @@ export function buildNarrationBlock(settings, chatId = getActiveChatId()) {
         survivors,
         fallen: fallen || 'None',
         fled: fled || 'None',
+        surrendered: surrendered || 'None',
+        observers: observers || 'None',
+        defectors: defectors || 'None',
         defeated: defeated || 'None',
         enemies_remaining: enemiesRemaining,
         enemiesRemaining,
@@ -229,7 +237,12 @@ export function buildNarrationBlock(settings, chatId = getActiveChatId()) {
     }).trim();
     if (!rendered) return '';
     const label = isTraditional ? 'TRADITIONAL_COMBAT_CONTEXT' : 'TACTICAL_COMBAT_CONTEXT';
-    const bridge = `[${label}]\nA ${isTraditional ? 'traditional turn-based' : 'tactical'} encounter triggered by the player's previous message has just been resolved on the board. Combat is OVER; this is the post-combat aftermath. That previous message is not a new action and must not be replayed. Treat the result below as authoritative over stale State Memo or chat-history assumptions. The fight is over unless the result explicitly leaves enemies standing, and the State Tracker must never re-open [COMBAT] for defeated, fled, surrendered, or withdrawn enemies from this result.\n[/${label}]\n\n`;
+    const participationNote = outcome.status === 'defected'
+        ? ' The player character switched sides / defected to join the opposing faction; narrate the betrayal and immediate shift in allegiance rather than replaying combat.'
+        : outcome.status === 'surrender'
+            ? ' The party voluntarily surrendered and laid down their arms; narrate the surrender, terms, or capture rather than replaying combat.'
+            : '';
+    const bridge = `[${label}]\nA ${isTraditional ? 'traditional turn-based' : 'tactical'} encounter triggered by the player's previous message has just been resolved on the board. Combat is OVER; this is the post-combat aftermath. That previous message is not a new action and must not be replayed. Treat the result below as authoritative over stale State Memo or chat-history assumptions.${participationNote} The fight is over unless the result explicitly leaves enemies standing, and the State Tracker must never re-open [COMBAT] for defeated, fled, surrendered, or withdrawn enemies from this result.\n[/${label}]\n\n`;
     return `${bridge}${rendered}\n\n`;
 }
 

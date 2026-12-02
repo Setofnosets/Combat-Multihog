@@ -8,8 +8,15 @@ vi.mock('../../../../script.js', () => ({
 import { getSettings, CHAT_STATE_GLOBAL_UI_KEYS } from '../src/state/settings.js';
 import { hydrateEncounterState } from '../src/features/tactical-combat/tactical-combat-engine.js';
 import { buildDefaultSettings } from '../src/state/defaults.js';
-import { buildClassCodexMarkup } from '../src/features/class-system/class-system-ui.js';
-import { createEmptyClassSystemState } from '../src/features/class-system/class-system-store.js';
+import {
+    buildClassCodexMarkup,
+    buildFloatingClassWidgetMarkup,
+} from '../src/features/class-system/class-system-ui.js';
+import {
+    captureClassSystemSnapshot,
+    createEmptyClassSystemState,
+} from '../src/features/class-system/class-system-store.js';
+import { applyLevelUpMasteryTick } from '../src/features/class-system/class-system-engine.js';
 import { buildClassSystemGmSection } from '../src/features/class-system/class-system-prompts.js';
 import { buildFallbackClassCard } from '../src/features/class-system/class-system-compiler.js';
 import { createEmptySkillRegistry, upsertSkillClass } from '../src/features/skill-registry/skill-registry.js';
@@ -17,6 +24,8 @@ import {
     isClassesOocCommand,
     extractPcClassAndLevelFromMemo,
     processClassSystemForAssistantMessage,
+    handleClassSystemSwipeRollback,
+    recordClassSystemSwipeMutation,
 } from '../narrative-hooks.js';
 import { configureRuntimeActions } from '../src/app/runtime-bridge.js';
 import { renderMemoAsCards } from '../renderer.js';
@@ -414,5 +423,180 @@ Mastery: ((XPBAR)) 30/100
         expect(openHtml).toContain('(not found)');
         expect(openHtml).toContain('data-cs-action="clear-lorebook-filter"');
         expect(openHtml).toContain('data-cs-action="refresh-lorebooks"');
+    });
+
+    it('rolls back and restores Class System mastery, level-up ticks, and forced changes accurately across swipes, regenerations, and edits', () => {
+        const chatId = 'chat-swipe-1';
+        const initialState = createEmptyClassSystemState(chatId, 'Warrior');
+        initialState.mastery = 10;
+        initialState.history.warrior.mastery = 10;
+
+        const settings = {
+            classSystemEnabled: true,
+            classSystemRequireCapstone: false,
+            classSystemAllowLewdClasses: true,
+            classSystemByChat: { [chatId]: initialState },
+            skillRegistry: createEmptySkillRegistry(),
+            currentMemo: '[CHARACTER]\nAria (Warrior): 28/28 HP\n[/CHARACTER]',
+            modules: { abilities: true },
+        };
+
+        const aiMsg = {
+            is_user: false,
+            swipe_id: 0,
+            mes: 'Aria trains relentlessly. *(Class mastery progress: Warrior +15 — Sparred with the captain)*',
+        };
+        const chat = [
+            { is_user: true, mes: 'I spar with the captain.' },
+            aiMsg,
+        ];
+
+        // 1. Swipe 0: +15 prose mastery (10 -> 25), then State Tracker awards a +15 level-up tick (25 -> 40)
+        const r0 = processClassSystemForAssistantMessage(chat, settings, chatId);
+        expect(r0.changed).toBe(true);
+        expect(settings.classSystemByChat[chatId].mastery).toBe(25);
+        expect(settings.currentMemo).toContain('25/100');
+
+        const beforeLvl = captureClassSystemSnapshot(settings.classSystemByChat[chatId]);
+        applyLevelUpMasteryTick(settings.classSystemByChat[chatId], 2, { registry: settings.skillRegistry });
+        recordClassSystemSwipeMutation(chat, settings, chatId, beforeLvl, settings.classSystemByChat[chatId]);
+        expect(settings.classSystemByChat[chatId].mastery).toBe(40);
+        // Immutable pre-turn baseline stays at 10 while Result[0] captures 40!
+        expect(aiMsg.extra.rpgClassSystemBase.mastery).toBe(10);
+        expect(aiMsg.extra.rpgClassSystemResult['0'].mastery).toBe(40);
+
+        // 2. User clicks Swipe Right to generate Swipe 1 (pre-gen interceptor rolls back to Base 10!)
+        const pregenRb = handleClassSystemSwipeRollback(chat, settings, chatId, {
+            mode: 'pregen',
+            forceRollbackToBase: true,
+            markPending: true,
+        });
+        expect(pregenRb).toBe(true);
+        expect(settings.classSystemByChat[chatId].mastery).toBe(10);
+        expect(settings.currentMemo).toContain('10/100');
+
+        // Swipe 1 finishes with ZERO annotations -> must stay at 10 (NOT 40!)
+        aiMsg.swipe_id = 1;
+        aiMsg.mes = 'Aria rests quietly by the campfire.';
+        const r1 = processClassSystemForAssistantMessage(chat, settings, chatId);
+        expect(r1.applied).toBe(0);
+        expect(settings.classSystemByChat[chatId].mastery).toBe(10);
+        expect(aiMsg.extra.rpgClassSystemResult['1'].mastery).toBe(10);
+
+        // 3. Swipe Left back to Swipe 0 -> restores exact 40/100 (including level-up tick!)
+        aiMsg.swipe_id = 0;
+        aiMsg.mes = 'Aria trains relentlessly. *(Class mastery progress: Warrior +15 — Sparred with the captain)*';
+        expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+        expect(settings.classSystemByChat[chatId].mastery).toBe(40);
+        expect(settings.currentMemo).toContain('40/100');
+
+        // 4. Swipe Right back to Swipe 1 -> restores 10/100 cleanly
+        aiMsg.swipe_id = 1;
+        aiMsg.mes = 'Aria rests quietly by the campfire.';
+        expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+        expect(settings.classSystemByChat[chatId].mastery).toBe(10);
+        expect(settings.currentMemo).toContain('10/100');
+
+        // 5. Direct generation of Swipe 2 WITHOUT pre-gen rollback first (defensive guard):
+        //    Switch active swipe to 0 (40/100), then process Swipe 2 (+5) directly -> must be 15/100, NOT 45/100!
+        aiMsg.swipe_id = 0;
+        handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' });
+        expect(settings.classSystemByChat[chatId].mastery).toBe(40);
+
+        aiMsg.swipe_id = 2;
+        aiMsg.mes = 'A brief drill. *(Class mastery progress: Warrior +5 — Light footwork)*';
+        const r2 = processClassSystemForAssistantMessage(chat, settings, chatId);
+        expect(r2.applied).toBe(1);
+        expect(settings.classSystemByChat[chatId].mastery).toBe(15);
+        expect(settings.currentMemo).toContain('15/100');
+
+        // 6. Forced class change on Swipe 3 rolls back cleanly when swiping back to Swipe 1
+        aiMsg.swipe_id = 3;
+        aiMsg.mes = 'A cursed collar snaps shut. *(Forced class change: Warrior → Maid. Cause: Cursed collar)*';
+        processClassSystemForAssistantMessage(chat, settings, chatId);
+        expect(settings.classSystemByChat[chatId].activeClassName).toBe('Maid');
+        expect(settings.classSystemByChat[chatId].forcedArc?.className).toBe('Maid');
+
+        aiMsg.swipe_id = 1;
+        aiMsg.mes = 'Aria rests quietly by the campfire.';
+        expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+        expect(settings.classSystemByChat[chatId].activeClassName).toBe('Warrior');
+        expect(settings.classSystemByChat[chatId].forcedArc).toBeNull();
+        expect(settings.classSystemByChat[chatId].mastery).toBe(10);
+
+        // Swiping back to Swipe 3 restores Maid + forcedArc!
+        aiMsg.swipe_id = 3;
+        expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+        expect(settings.classSystemByChat[chatId].activeClassName).toBe('Maid');
+        expect(settings.classSystemByChat[chatId].forcedArc?.className).toBe('Maid');
+
+        // 7. Editing Swipe 2 re-evaluates from Base (10) -> 30, while editing an older message index is ignored
+        aiMsg.swipe_id = 2;
+        aiMsg.mes = 'An intense duel. *(Class mastery progress: Warrior +20 — Masterful spar)*';
+        expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'edit', messageIndex: 1 })).toBe(true);
+        expect(settings.classSystemByChat[chatId].mastery).toBe(30);
+        expect(aiMsg.extra.rpgClassSystemResult['2'].mastery).toBe(30);
+
+        expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'edit', messageIndex: 0 })).toBe(false);
+        expect(settings.classSystemByChat[chatId].mastery).toBe(30);
+
+        // 8. Regenerate on Swipe 2 clears Result[2] and resets cleanly to Base (10)
+        expect(handleClassSystemSwipeRollback(chat, settings, chatId, {
+            mode: 'pregen',
+            forceRollbackToBase: true,
+            clearTargetResult: true,
+            markPending: true,
+        })).toBe(true);
+        expect(settings.classSystemByChat[chatId].mastery).toBe(10);
+        expect(aiMsg.extra.rpgClassSystemResult['2']).toBeUndefined();
+    });
+
+    it('ships floating Class mini-widget, tracker header toggle, Discover Classes button, and combatRequirePcInvolvement setting', async () => {
+        const defaults = buildDefaultSettings();
+        expect(defaults.classSystemFloatingWidget).toBe(false);
+        expect(defaults.combatRequirePcInvolvement).toBe(false);
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemFloatingWidget');
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('combatRequirePcInvolvement');
+
+        const { readFileSync } = await import('node:fs');
+        const settingsHtml = readFileSync(new URL('../settings.html', import.meta.url), 'utf8');
+        expect(settingsHtml).toContain('id="rpg_class_system_floating_widget"');
+        expect(settingsHtml).toContain('id="rpg_combat_require_pc_involvement"');
+
+        const { buildPanelMarkup } = await import('../src/ui/panel/panel-markup.js');
+        const panelHtml = buildPanelMarkup({ settings: defaults, agentPanelCollapsedClass: '' });
+        expect(panelHtml).toContain('id="rt-class-widget-btn"');
+        expect(panelHtml).toContain('data-class-widget-toggle');
+
+        const state = createEmptyClassSystemState('chat-widget', 'Spellblade');
+        state.mastery = 75;
+        state.tier = 'expert';
+        state.ambition = {
+            targetName: 'Arcane Sovereign',
+            targetClassId: 'arcane-sovereign',
+            kind: 'promotion',
+            status: 'ready',
+            steps: [
+                { id: 's1', label: 'Master Spellblade', type: 'mechanical', done: true },
+                { id: 's2', label: 'Forge bonded blade', type: 'narrative', done: true },
+            ],
+        };
+
+        const expandedWidget = buildFloatingClassWidgetMarkup(state, { classSystemEnabled: true, classSystemFloatingWidget: true }, { collapsed: false });
+        expect(expandedWidget).toContain('Spellblade');
+        expect(expandedWidget).toContain('75/100');
+        expect(expandedWidget).toContain('Arcane Sovereign');
+        expect(expandedWidget).toContain('data-cs-widget-drag="1"');
+        expect(expandedWidget).toContain('data-cs-widget-action="open-codex"');
+        expect(expandedWidget).toContain('data-cs-widget-action="toggle-collapse"');
+        expect(expandedWidget).toContain('data-cs-widget-action="close-widget"');
+        expect(expandedWidget).toContain('rt-cfw-ready-dot');
+
+        const collapsedWidget = buildFloatingClassWidgetMarkup(state, { classSystemEnabled: true, classSystemFloatingWidget: true }, { collapsed: true });
+        expect(collapsedWidget).toContain('is-collapsed');
+
+        const codexHtml = buildClassCodexMarkup(state, createEmptySkillRegistry(), { classSystemEnabled: true });
+        expect(codexHtml).toContain('data-cs-action="discover-classes"');
+        expect(codexHtml).toContain('Discover Classes');
     });
 });

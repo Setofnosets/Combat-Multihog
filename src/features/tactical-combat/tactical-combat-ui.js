@@ -29,11 +29,17 @@ import {
     getDeploymentCells,
     getPendingAgentUnitIds,
     getUnitMovementBudget,
+    isUnitAiControlled,
     prepareSpecialAction,
     removeUnitDuringDeployment,
     restoreCombatScopedState,
     retreatEncounter,
     serializeAgentGameState,
+    setObserverAutoControlAllies,
+    setUnitObserving,
+    surrenderEncounter,
+    surrenderUnit,
+    switchSidesEncounter,
     toggleUnitBossDuringDeployment,
 } from './tactical-combat-engine.js';
 import { describeArea, normalizeArea } from './tactical-combat-constants.js';
@@ -100,6 +106,7 @@ const ui = {
         abortable: false,
         error: '',
         dismissResult: false,
+        surrenderPromptOpen: false,
     },
     abortController: null,
     passiveController: null,
@@ -167,9 +174,10 @@ function pickSelectedUnit(state, preferredUnitId = ui.view.selectedUnitId) {
     const initiativeActive = state.turnStyle === 'initiative' && state.phase === 'player'
         ? state.units.find(unit => unit.id === activeUnitId(state))
         : null;
-    if (initiativeActive && initiativeActive.side === 'player') return initiativeActive;
+    if (initiativeActive && initiativeActive.side === 'player' && !initiativeActive.observing && !initiativeActive.surrendered) return initiativeActive;
     if (current && !current.fled && !current.defeated) return current;
-    return state.units.find(unit => unit.side === 'player' && !unit.defeated && !unit.fled)
+    return state.units.find(unit => unit.side === 'player' && !unit.defeated && !unit.fled && !unit.observing && !unit.surrendered)
+        || state.units.find(unit => unit.side === 'player' && !unit.defeated && !unit.fled)
         || state.units.find(unit => !unit.defeated && !unit.fled)
         || null;
 }
@@ -328,6 +336,9 @@ export function buildTacticalView(state, viewOverrides = null) {
         && selected.side === 'player'
         && !selected.defeated
         && !selected.fled
+        && !selected.observing
+        && !selected.surrendered
+        && !isUnitAiControlled(state, selected)
         && !selected.doneForRound
         && !ui.view.busy
         && (state.turnStyle !== 'initiative' || activeUnitId(state) === selected.id);
@@ -728,6 +739,7 @@ function resetViewSelection() {
     ui.view.selectedSkillId = '';
     ui.view.selectedItemId = '';
     ui.view.dismissResult = false;
+    ui.view.surrenderPromptOpen = false;
     ui.view.error = '';
     ui.hoverKey = '';
     ui.pendingAnchor = null;
@@ -828,7 +840,11 @@ function handleStartBattle() {
         return;
     }
     if (state.phase === 'enemy' && getPendingAgentUnitIds(state).length) {
-        toast('info', 'Deployment complete. The enemy acts first.');
+        if (state.observerAutoControlAllies) {
+            void runEnemyTurnForState(state, settings);
+        } else {
+            toast('info', 'Deployment complete. The enemy acts first.');
+        }
     }
 }
 
@@ -1489,6 +1505,147 @@ function handleRetreat() {
         return;
     }
     if (!retreatEncounter(state)) return;
+    ui.view.surrenderPromptOpen = false;
+    persist(state);
+    finishEncounter(state, settings);
+    render();
+}
+
+function findPcUnit(state) {
+    if (!state || !Array.isArray(state.units)) return null;
+    return state.units.find(unit => unit.isPlayerCharacter)
+        || state.units.find(unit => unit.side === 'player')
+        || null;
+}
+
+function handleToggleObserve() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    const pc = findPcUnit(state);
+    if (!pc) return;
+    const res = setUnitObserving(state, pc.id, !pc.observing, createStateRng(state));
+    if (!res.ok) {
+        toast('warning', res.error || 'Could not toggle Observer Mode.');
+        return;
+    }
+    ui.view.surrenderPromptOpen = false;
+    ui.view.mode = 'move';
+    ui.view.selectedSkillId = '';
+    ui.view.selectedItemId = '';
+    if (res.warning) toast('info', res.warning);
+    persist(state);
+    render();
+    if (state.status !== 'active') {
+        finishEncounter(state, settings);
+        return;
+    }
+    if (!state.deployment?.active
+        && (res.agentUnitIds?.length || (state.phase === 'enemy' && getPendingAgentUnitIds(state).length))) {
+        void runEnemyTurnForState(state, settings);
+    }
+}
+
+function handleToggleObserverAi() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    const nextEnabled = !state.observerAutoControlAllies;
+    const res = setObserverAutoControlAllies(state, nextEnabled, createStateRng(state));
+    if (!res.ok) {
+        toast('warning', res.error || 'Could not toggle AI auto-control for allies.');
+        return;
+    }
+    persist(state);
+    render();
+    if (state.status !== 'active') {
+        finishEncounter(state, settings);
+        return;
+    }
+    if (nextEnabled && !state.deployment?.active
+        && (res.agentUnitIds?.length || (state.phase === 'enemy' && getPendingAgentUnitIds(state).length))) {
+        void runEnemyTurnForState(state, settings);
+    }
+}
+
+function handleSurrender() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    const pc = findPcUnit(state);
+    const pcLiving = Boolean(pc && !pc.defeated && !pc.fled && !pc.downed && !pc.surrendered);
+    const otherLivingParty = (state.units || []).filter(unit =>
+        unit && unit.side === 'player' && unit.id !== pc?.id
+        && !unit.defeated && !unit.fled && !unit.downed && !unit.surrendered && !unit.observing,
+    );
+    if (pcLiving && otherLivingParty.length > 0) {
+        ui.view.surrenderPromptOpen = !ui.view.surrenderPromptOpen;
+        render();
+        return;
+    }
+    if (typeof globalThis.confirm === 'function'
+        && !globalThis.confirm('Surrender and end this encounter? Your party lowers their weapons.')) {
+        return;
+    }
+    if (!surrenderEncounter(state)) return;
+    ui.view.surrenderPromptOpen = false;
+    persist(state);
+    finishEncounter(state, settings);
+    render();
+}
+
+function handleSurrenderSelf() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    const pc = findPcUnit(state);
+    if (!pc) return;
+    ui.view.surrenderPromptOpen = false;
+    const res = surrenderUnit(state, pc.id);
+    if (!res.ok) {
+        toast('warning', res.error || 'Could not surrender.');
+        render();
+        return;
+    }
+    persist(state);
+    render();
+    if (res.ended || state.status !== 'active') {
+        finishEncounter(state, settings);
+        return;
+    }
+    if (!state.deployment?.active
+        && (res.agentUnitIds?.length || (state.phase === 'enemy' && getPendingAgentUnitIds(state).length))) {
+        void runEnemyTurnForState(state, settings);
+    }
+}
+
+function handleSurrenderParty() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    ui.view.surrenderPromptOpen = false;
+    if (!surrenderEncounter(state)) return;
+    persist(state);
+    finishEncounter(state, settings);
+    render();
+}
+
+function handleSurrenderCancel() {
+    if (!ui.view.surrenderPromptOpen) return;
+    ui.view.surrenderPromptOpen = false;
+    render();
+}
+
+function handleSwitchSides() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    if (typeof globalThis.confirm === 'function'
+        && !globalThis.confirm('Switch sides and defect to the opposing faction? Combat will end so the betrayal resolves narratively.')) {
+        return;
+    }
+    ui.view.surrenderPromptOpen = false;
+    if (!switchSidesEncounter(state)) return;
     persist(state);
     finishEncounter(state, settings);
     render();
@@ -1787,8 +1944,10 @@ function applyEncounterOptionsToState(state, settings, options, context, warning
         state.description = `${state.description || ''}\n\nTrigger: ${String(options.reason).slice(0, 300)}`.trim();
     }
 
+    const pcObserving = String(options.pcParticipation || '').toLowerCase() === 'observer'
+        || (state.units || []).some(unit => unit.isPlayerCharacter && unit.observing);
     let openingNeedsAgent = false;
-    if (settings.tacticalCombatOpeningActions !== false) {
+    if (settings.tacticalCombatOpeningActions !== false && !pcObserving) {
         const opening = buildOpeningRequest(options);
         if (opening) {
             const openingResult = applyOpeningAction(state, opening, { rng: createStateRng(state) });
@@ -1897,6 +2056,8 @@ function finalizePreparedEncounter(provisional, settings, options = {}, payload 
                 source,
                 seed: Math.floor(Math.random() * 0x7fffffff),
                 actionCatalog: catalog,
+                pcParticipation: options.pcParticipation,
+                observerAutoControlAllies: options.observerAutoControlAllies,
             });
             next = built.state;
             warnings.push(...(built.warnings || []));
@@ -2319,6 +2480,8 @@ async function startEncounterFlow(options = {}) {
             source,
             seed: Math.floor(Math.random() * 0x7fffffff),
             actionCatalog: catalogResult.catalog,
+            pcParticipation: options.pcParticipation,
+            observerAutoControlAllies: options.observerAutoControlAllies,
         });
         warnings = [...warnings, ...(built.warnings || [])];
         const state = built.state;
@@ -2476,6 +2639,27 @@ function handleOverlayAction(action, element) {
             break;
         case 'retreat':
             handleRetreat();
+            break;
+        case 'toggle-observe':
+            handleToggleObserve();
+            break;
+        case 'toggle-observer-ai':
+            handleToggleObserverAi();
+            break;
+        case 'surrender':
+            handleSurrender();
+            break;
+        case 'surrender-self':
+            handleSurrenderSelf();
+            break;
+        case 'surrender-party':
+            handleSurrenderParty();
+            break;
+        case 'surrender-cancel':
+            handleSurrenderCancel();
+            break;
+        case 'switch-sides':
+            handleSwitchSides();
             break;
         case 'resume-agent': {
             const state = getState();
@@ -2722,6 +2906,7 @@ export async function startTacticalCombatFromNarrator(args = {}, options = {}) {
         enemyNames: args.enemyNames,
         rosterLocked: args.rosterLocked,
         engagementRange: args.engagementRange,
+        pcParticipation: args.pcParticipation,
         silentNew: true,
         source: options.source || settings.tacticalCombatEncounterSource || 'auto',
         fromNarrator: true,

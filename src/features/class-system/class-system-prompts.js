@@ -45,7 +45,13 @@ Use these exact italicized inline annotations on their own line or at the end of
   - \`*(Forced class change: <OldClass> → <NewClass>. Cause: <...>)*\`
 
 ### Living Roster Discipline
-- Reveal new promotions, potential hybrids, and discoverable paths organically from factions, mentors, artifacts, and story choices.
+- Reveal new promotions, potential hybrids, and discoverable paths organically whenever {{user}} earns meaningful narrative exposure.
+- **Concrete Organic Discovery Triggers (Discoverables & Potential Hybrids):** Actively watch for and surface fitting paths via \`*(Class option revealed: <ClassName> — Discoverable. Condition: <...>)*\` or \`*(Potential hybrid discovered: <HybridName> — combines <CurrentClass> and <OtherClass>. Condition: <...>)*\` when {{user}} encounters:
+  - Mentors, trainers, masters, or rivals showcasing a distinct martial, arcane, or social discipline;
+  - Guilds, knightly/arcane orders, temples, academies, sects, or factions offering initiation or patronage;
+  - Party companions with distinct fighting or magic styles (seed potential hybrids when fighting, training, or improvising together);
+  - Rare training manuals, grimoires, relics/artifacts, bloodline awakenings, rituals, curses, or blessings;
+  - World-canon archetypes, orders, or traditions from active lorebooks when {{user}} crosses paths with them in play.
 - If {{user}} burns a bridge, breaks an oath, or loses access to a mentor/order, emit \`Class option lost\` or \`Class option updated\` so the roster reflects real narrative consequences.
 - Never railroad an Ambition: weave natural world hooks and opportunities, letting {{user}} earn or ignore them freely.
 </class_system>`;
@@ -179,6 +185,67 @@ export const AMBITION_STEPS_JSON_SCHEMA = Object.freeze({
     required: ['steps'],
 });
 
+export const DEFAULT_CLASS_DISCOVERY_PROMPT = `You are the Broad-Catalog Class Discovery Scanner for {{user}}'s Dynamic Class Codex. Given {{user}}'s active class, mastery, past classes, existing roster (including lost paths), party companions, recent chat narrative, campaign setting, \`allowLewdClasses\`, and any injected \`activeLorebooks\` entries, identify fitting \`discoverables\` and potential \`hybrids\` as a single strict JSON object.
+
+Rules:
+- Return ONLY a single valid JSON object with \`discoverables\` and \`hybrids\` arrays. No prose, no markdown fences, no commentary.
+- **Broad Catalog Lorebook Discovery (\`discoverables\`):** Return up to 6 grounded discoverable classes (\`{ "name", "condition", "brief" }\`). Explicitly scan \`activeLorebooks\` for world-canon classes, professions, knightly/arcane orders, guilds, sects, schools, or specialized traditions **even if {{user}} has not encountered them in chat yet**. Give each a concrete, lore-based unlock condition (such as finding a specific guild, passing an order's trial, studying under a named faction/mentor, or surviving an initiation ritual). You may also ground discoverables in party companion disciplines or clear hooks in the recent narrative/setting.
+- **Potential Hybrids (\`hybrids\`):** Return up to 3 grounded potential hybrid classes (\`{ "name", "parents": ["ClassA", "ClassB"], "condition", "brief" }\`) combining {{user}}'s active class with a past class, a party companion's class, a lorebook faction/tradition, or an active scene theme.
+- **Deduplication & Lost Paths:** NEVER duplicate {{user}}'s \`activeClass\`, any class already present in \`existingRoster\` (promotions, hybrids, or discoverables), or any \`lostClasses\` / lost paths.
+- **Strict Content Gate (\`allowLewdClasses\`):** Strictly honor \`allowLewdClasses\`. If \`allowLewdClasses\` is \`false\`, do NOT suggest adult, lewd, seduction, courtesan, concubine, or servitude classes. Only include adult/seduction/servitude archetypes when \`allowLewdClasses\` is \`true\`.
+- Keep \`name\` concise, \`condition\` concrete and actionable (under 180 chars), and \`brief\` evocative (under 200 chars).
+
+JSON Schema:
+{
+  "discoverables": [
+    {
+      "name": "Dawnblade",
+      "condition": "Seek out the Solarium Sanctum and survive the Dawn Vigil.",
+      "brief": "Sun-steel vanguard channeling solar vows through heavy blades."
+    }
+  ],
+  "hybrids": [
+    {
+      "name": "Spellblade",
+      "parents": ["Warrior", "Wizard"],
+      "condition": "Synthesize frontline swordplay with arcane spellweaving alongside an arcane ally.",
+      "brief": "Agile duelist weaving runic spells directly into steel strikes."
+    }
+  ]
+}`;
+
+export const CLASS_DISCOVERY_JSON_SCHEMA = Object.freeze({
+    type: 'object',
+    properties: {
+        discoverables: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    name: { type: 'string' },
+                    condition: { type: 'string' },
+                    brief: { type: 'string' },
+                },
+                required: ['name', 'condition', 'brief'],
+            },
+        },
+        hybrids: {
+            type: 'array',
+            items: {
+                type: 'object',
+                properties: {
+                    name: { type: 'string' },
+                    parents: { type: 'array', items: { type: 'string' } },
+                    condition: { type: 'string' },
+                    brief: { type: 'string' },
+                },
+                required: ['name', 'parents', 'condition', 'brief'],
+            },
+        },
+    },
+    required: ['discoverables', 'hybrids'],
+});
+
 /**
  * Assemble the live GM `<class_system>` prompt section for narrator context.
  *
@@ -192,9 +259,10 @@ export const AMBITION_STEPS_JSON_SCHEMA = Object.freeze({
  * @param {Record<string, any>} settings
  * @param {object|null} [state]
  * @param {object|null} [registry]
+ * @param {{ lorebookHints?: string }} [extraContext]
  * @returns {string}
  */
-export function buildClassSystemGmSection(settings = {}, state = null, registry = null) {
+export function buildClassSystemGmSection(settings = {}, state = null, registry = null, extraContext = {}) {
     if (settings && settings.classSystemEnabled === false) return '';
 
     const basePrompt = String(settings?.classSystemGmPrompt || '').trim() || DEFAULT_CLASS_SYSTEM_GM_PROMPT;
@@ -204,6 +272,8 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
     if (settings?.classSystemAllowLewdClasses === true) {
         parts.push(DEFAULT_CLASS_SYSTEM_LEWD_ADDENDUM);
     }
+
+    const lorebookHints = String(extraContext?.lorebookHints || '').trim();
 
     if (state && typeof state === 'object' && state.activeClassName) {
         const tier = getMasteryTier(state.mastery);
@@ -234,8 +304,38 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
                 );
             }
         }
+
+        const roster = state.roster && typeof state.roster === 'object' ? state.roster : {};
+        const activePromotions = (Array.isArray(roster.promotions) ? roster.promotions : []).filter(p => p && p.status !== 'lost');
+        const activeHybrids = (Array.isArray(roster.hybrids) ? roster.hybrids : []).filter(h => h && h.status !== 'lost');
+        const activeDiscoverables = (Array.isArray(roster.discoverables) ? roster.discoverables : []).filter(d => d && d.status !== 'lost');
+        const formatNames = (list) => (list.length ? list.map(item => item.name).filter(Boolean).join(', ') : 'None');
+
+        statusLines.push(
+            `Known Roster — Promotions: ${formatNames(activePromotions)}; Hybrids: ${formatNames(activeHybrids)}; Discoverables: ${formatNames(activeDiscoverables)}.`,
+        );
+
+        if (!activeDiscoverables.length || !activeHybrids.length) {
+            const missingKind = !activeDiscoverables.length && !activeHybrids.length
+                ? 'discoverable classes and potential hybrids'
+                : (!activeDiscoverables.length ? 'discoverable classes' : 'potential hybrids');
+            statusLines.push(
+                `Discovery Nudge: Watch for organic story hooks (mentors, factions, companions, artifacts, or lorebook orders) to reveal fitting ${missingKind} via *(Class option revealed: ...)* / *(Potential hybrid discovered: ...)* when earned.`,
+            );
+        }
+
+        if (lorebookHints) {
+            statusLines.push(
+                `Lorebook Class & Order Reference (OOC catalog — reveal organically via Class option revealed / Potential hybrid discovered when fitting):\n${lorebookHints}`,
+            );
+        }
+
         statusLines.push(`[/CLASS_SYSTEM_CONTEXT]`);
         parts.push(statusLines.join('\n'));
+    } else if (lorebookHints) {
+        parts.push(
+            `[CLASS_SYSTEM_CONTEXT]\nLorebook Class & Order Reference (OOC catalog — reveal organically via Class option revealed / Potential hybrid discovered when fitting):\n${lorebookHints}\n[/CLASS_SYSTEM_CONTEXT]`,
+        );
     }
 
     const ambition = state?.ambition;

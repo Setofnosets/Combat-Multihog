@@ -47,11 +47,14 @@ import { isCyoaEnabled, isEffectiveSectionEnabled, isLorebookAgentRuntimeActive,
 import { buildNarrativeModeTags, hasInjectableNarrativePacing } from './src/state/narrative-pacing.js';
 import { buildClassSystemGmSection } from './src/features/class-system/class-system-prompts.js';
 import {
+    captureClassSystemSnapshot,
     createEmptyClassSystemState,
     getClassSystemState,
+    restoreClassSystemSwipeSnapshot,
     rollbackClassSystemToMessage,
     saveClassSystemSnapshot,
     setClassSystemState,
+    stampClassSystemSwipeSnapshot,
 } from './src/features/class-system/class-system-store.js';
 import {
     applyClassSystemAnnotations,
@@ -70,6 +73,7 @@ import {
     compileClassCardWithAgent,
     compilePartyCompanionClasses,
 } from './src/features/class-system/class-system-compiler.js';
+import { loadClassLorebookSummaryForGm } from './src/features/class-system/class-system-lorebooks.js';
 import {
     ensureSkillRegistry,
     findSkillClass,
@@ -789,6 +793,9 @@ function tacticalCombatToolAvailable() {
  * [COMBAT] turns; this sync removes it while a board encounter is running or
  * during a failure cooldown.
  */
+let _tacticalCombatToolRegKey = '';
+let _traditionalCombatToolRegKey = '';
+
 export function syncTacticalCombatToolRegistration() {
     bindTacticalCombatToolSync();
     try {
@@ -807,8 +814,14 @@ export function syncTacticalCombatToolRegistration() {
             && !pendingResult
             && !waitingForExistingRoster
             && !coolingDown;
-        if (shouldExist && !_tacticalCombatToolRegistered) registerTacticalCombatTool();
-        else if (!shouldExist) unregisterTacticalCombatTool();
+        const requirePcKey = s.combatRequirePcInvolvement === true ? 'pc_only' : 'any';
+        if (shouldExist && (!_tacticalCombatToolRegistered || _tacticalCombatToolRegKey !== requirePcKey)) {
+            registerTacticalCombatTool();
+            _tacticalCombatToolRegKey = requirePcKey;
+        } else if (!shouldExist) {
+            unregisterTacticalCombatTool();
+            _tacticalCombatToolRegKey = '';
+        }
     } catch (error) {
         console.warn('[RPG Tracker] Could not sync Tactical Combat tool registration:', error);
     }
@@ -819,11 +832,15 @@ export function registerTacticalCombatTool() {
         const ctx = SillyTavern.getContext();
         const { registerFunctionTool, unregisterFunctionTool } = ctx;
         if (!registerFunctionTool || !unregisterFunctionTool) return;
+        const requirePc = getSettings()?.combatRequirePcInvolvement === true;
+        const pcRule = requirePc
+            ? ' PC Involvement Rule (ENABLED): Do NOT call this tool unless {{user}} personally declares a hostile action or is directly attacked/targeted — resolve companion-only or bystander skirmishes narratively instead.'
+            : ' PC Participation: If party companions engage enemies while {{user}} refuses to fight, stands back, or is undecided/changing sides, set pcParticipation to "observer" so {{user}} enters as a non-combatant observer whom enemies do not target.';
         unregisterFunctionTool('StartTacticalCombat');
         registerFunctionTool({
             name: 'StartTacticalCombat',
             displayName: 'Tactical Combat',
-            description: 'Open the tactical combat board and begin a grid encounter for the current scene. Follow the Two-Beat Encounter Rule. Beat 1 — Prelude (DO NOT CALL): when enemies first appear, are spotted, block the path, or set up an ambush, narrate the introduction and stop for the player to react; the State Tracker records COMBAT STATE: DORMANT. Never introduce new enemies and call this tool in the same turn unless the player\'s immediately preceding message already declared an attack, hostile spell, charge, or ambush. Beat 2 — Engagement (CALL): call this only when a real fight begins: the player declares a concrete hostile action, a prelude standoff/parley breaks into blows, or [COMBAT] explicitly says COMBAT STATE: HOSTILE or ACTIVE. Do not call it for mere enemy presence, threats, standoffs, negotiation, intimidation, surrender offers, or a COMBAT STATE: DORMANT block. Do not call it merely to inspect the board; the board can also be opened from the tracker header. If an encounter is already active, this reopens it instead of starting another. If the player declared a concrete opening action (a spell, ambush, charge, or attack), copy it into openingAction and do not resolve it narratively. After calling, do not resolve the fight yourself.',
+            description: `Open the tactical combat board and begin a grid encounter for the current scene. Follow the Two-Beat Encounter Rule. Beat 1 — Prelude (DO NOT CALL): when enemies first appear, are spotted, block the path, or set up an ambush, narrate the introduction and stop for the player to react; the State Tracker records COMBAT STATE: DORMANT. Never introduce new enemies and call this tool in the same turn unless the player's immediately preceding message already declared an attack, hostile spell, charge, or ambush. Beat 2 — Engagement (CALL): call this only when a real fight begins: the player declares a concrete hostile action, a prelude standoff/parley breaks into blows, or [COMBAT] explicitly says COMBAT STATE: HOSTILE or ACTIVE.${pcRule} Do not call it for mere enemy presence, threats, standoffs, negotiation, intimidation, surrender offers, or a COMBAT STATE: DORMANT block. Do not call it merely to inspect the board; the board can also be opened from the tracker header. If an encounter is already active, this reopens it instead of starting another. If the player declared a concrete opening action (a spell, ambush, charge, or attack), copy it into openingAction and do not resolve it narratively. After calling, do not resolve the fight yourself.`,
             parameters: {
                 $schema: 'http://json-schema.org/draft-04/schema#',
                 type: 'object',
@@ -850,6 +867,11 @@ export function registerTacticalCombatTool() {
                         enum: ['close', 'medium', 'far'],
                         description: 'Optional starting separation matching the fiction: "close" (ambush/indoors/melee standoff), "medium" (standard room/street), or "far" (open field/snipers).',
                     },
+                    pcParticipation: {
+                        type: 'string',
+                        enum: ['active', 'observer'],
+                        description: 'Set to "observer" when companions/allies start a fight while {{user}} is standing back, unwilling to fight, or undecided/changing sides. Defaults to "active".',
+                    },
                 },
                 required: [],
             },
@@ -857,10 +879,14 @@ export function registerTacticalCombatTool() {
             stealth: false,
             action: async args => {
                 const chatId = getActiveChatId();
+                const liveSettings = getSettings();
+                if (liveSettings?.combatRequirePcInvolvement === true && String(args?.pcParticipation || '').toLowerCase() === 'observer') {
+                    return 'Tactical Combat skipped because "Only auto-start combat when {{user}} is directly involved" is enabled and {{user}} is not fighting. Resolve the companion skirmish narratively (the player can still open the board manually if they choose to join).';
+                }
                 unregisterTacticalCombatTool();
                 try {
                     const { startTacticalCombatFromNarrator } = await import('./src/features/tactical-combat/tactical-combat-ui.js');
-                    const result = await startTacticalCombatFromNarrator(args || {}, { source: getSettings().tacticalCombatEncounterSource || 'auto' });
+                    const result = await startTacticalCombatFromNarrator(args || {}, { source: liveSettings.tacticalCombatEncounterSource || 'auto' });
                     if (!result?.ok) {
                         _tacticalCombatToolFailureUntil.set(String(chatId || ''), Date.now() + TACTICAL_COMBAT_FAILURE_COOLDOWN_MS);
                     } else {
@@ -941,8 +967,14 @@ export function syncTraditionalCombatToolRegistration() {
             && !pendingResult
             && !waitingForExistingRoster
             && !coolingDown;
-        if (shouldExist && !_traditionalCombatToolRegistered) registerTraditionalCombatTool();
-        else if (!shouldExist) unregisterTraditionalCombatTool();
+        const requirePcKey = s.combatRequirePcInvolvement === true ? 'pc_only' : 'any';
+        if (shouldExist && (!_traditionalCombatToolRegistered || _traditionalCombatToolRegKey !== requirePcKey)) {
+            registerTraditionalCombatTool();
+            _traditionalCombatToolRegKey = requirePcKey;
+        } else if (!shouldExist) {
+            unregisterTraditionalCombatTool();
+            _traditionalCombatToolRegKey = '';
+        }
     } catch (error) {
         console.warn('[RPG Tracker] Could not sync Traditional Combat tool registration:', error);
     }
@@ -953,11 +985,15 @@ export function registerTraditionalCombatTool() {
         const ctx = SillyTavern.getContext();
         const { registerFunctionTool, unregisterFunctionTool } = ctx;
         if (!registerFunctionTool || !unregisterFunctionTool) return;
+        const requirePc = getSettings()?.combatRequirePcInvolvement === true;
+        const pcRule = requirePc
+            ? ' PC Involvement Rule (ENABLED): Do NOT call this tool unless {{user}} personally declares a hostile action or is directly attacked/targeted — resolve companion-only or bystander skirmishes narratively instead.'
+            : ' PC Participation: If party companions engage enemies while {{user}} refuses to fight, stands back, or is undecided/changing sides, set pcParticipation to "observer" so {{user}} enters as a non-combatant observer whom enemies do not target.';
         unregisterFunctionTool('StartTraditionalCombat');
         registerFunctionTool({
             name: 'StartTraditionalCombat',
             displayName: 'Traditional Combat',
-            description: 'Open the traditional turn-based combat board and begin an encounter for the current scene. Follow the Two-Beat Encounter Rule. Beat 1 — Prelude (DO NOT CALL): when enemies first appear, are spotted, block the path, or set up an ambush, narrate the introduction and stop for the player to react; the State Tracker records COMBAT STATE: DORMANT. Never introduce new enemies and call this tool in the same turn unless the player\'s immediately preceding message already declared an attack, hostile spell, charge, or ambush. Beat 2 — Engagement (CALL): call this only when a real fight begins: the player declares a concrete hostile action, a prelude standoff/parley breaks into blows, or [COMBAT] explicitly says COMBAT STATE: HOSTILE or ACTIVE. Do not call it for mere enemy presence, threats, standoffs, negotiation, intimidation, surrender offers, or a COMBAT STATE: DORMANT block. Do not call it merely to inspect the board. If an encounter is already active, this reopens it instead of starting another. If the player declared a concrete opening action, copy it into openingAction and do not resolve it narratively. After calling, do not resolve the fight yourself.',
+            description: `Open the traditional turn-based combat board and begin an encounter for the current scene. Follow the Two-Beat Encounter Rule. Beat 1 — Prelude (DO NOT CALL): when enemies first appear, are spotted, block the path, or set up an ambush, narrate the introduction and stop for the player to react; the State Tracker records COMBAT STATE: DORMANT. Never introduce new enemies and call this tool in the same turn unless the player's immediately preceding message already declared an attack, hostile spell, charge, or ambush. Beat 2 — Engagement (CALL): call this only when a real fight begins: the player declares a concrete hostile action, a prelude standoff/parley breaks into blows, or [COMBAT] explicitly says COMBAT STATE: HOSTILE or ACTIVE.${pcRule} Do not call it for mere enemy presence, threats, standoffs, negotiation, intimidation, surrender offers, or a COMBAT STATE: DORMANT block. Do not call it merely to inspect the board. If an encounter is already active, this reopens it instead of starting another. If the player declared a concrete opening action, copy it into openingAction and do not resolve it narratively. After calling, do not resolve the fight yourself.`,
             parameters: {
                 $schema: 'http://json-schema.org/draft-04/schema#',
                 type: 'object',
@@ -979,6 +1015,11 @@ export function registerTraditionalCombatTool() {
                         type: 'boolean',
                         description: 'Set true whenever the exact enemy roster and headcount are already established in the scene or [COMBAT] so the encounter architect must not add extra enemies.',
                     },
+                    pcParticipation: {
+                        type: 'string',
+                        enum: ['active', 'observer'],
+                        description: 'Set to "observer" when companions/allies start a fight while {{user}} is standing back, unwilling to fight, or undecided/changing sides. Defaults to "active".',
+                    },
                 },
                 required: [],
             },
@@ -986,10 +1027,14 @@ export function registerTraditionalCombatTool() {
             stealth: false,
             action: async args => {
                 const chatId = getActiveChatId();
+                const liveSettings = getSettings();
+                if (liveSettings?.combatRequirePcInvolvement === true && String(args?.pcParticipation || '').toLowerCase() === 'observer') {
+                    return 'Traditional Combat skipped because "Only auto-start combat when {{user}} is directly involved" is enabled and {{user}} is not fighting. Resolve the companion skirmish narratively (the player can still open the board manually if they choose to join).';
+                }
                 unregisterTraditionalCombatTool();
                 try {
                     const { startTraditionalCombatFromNarrator } = await import('./src/features/traditional-combat/traditional-combat-ui.js');
-                    const result = await startTraditionalCombatFromNarrator(args || {}, { source: getSettings().traditionalCombatEncounterSource || 'auto' });
+                    const result = await startTraditionalCombatFromNarrator(args || {}, { source: liveSettings.traditionalCombatEncounterSource || 'auto' });
                     if (!result?.ok) {
                         _traditionalCombatToolFailureUntil.set(String(chatId || ''), Date.now() + TRADITIONAL_COMBAT_FAILURE_COOLDOWN_MS);
                     } else {
@@ -1914,7 +1959,20 @@ export function installInterceptor() {
         if (narrationContinue) _mapArchitectNarrationContinue = false;
         const _rbLastAi = _rbChat ? [..._rbChat].reverse().find(m => !m.is_user && !m.is_system) : null;
         if (_rbLastAi) {
-            applyMemoSwipeRollback(_rbLastAi, settings);
+            const _memoRb = applyMemoSwipeRollback(_rbLastAi, settings);
+            if (settings.classSystemEnabled === true && dungeonChatId) {
+                try {
+                    handleClassSystemSwipeRollback(_rbChat, settings, dungeonChatId, {
+                        mode: 'pregen',
+                        forceRollbackToBase: replacingLatestNarratorMessage,
+                        clearTargetResult: String(type || '').toLowerCase() === 'regenerate',
+                        markPending: replacingLatestNarratorMessage,
+                        memoRestored: !!_memoRb?.anyChanged,
+                    });
+                } catch (csRbErr) {
+                    console.warn('[RPG Tracker] Pre-generation Class System swipe rollback failed:', csRbErr);
+                }
+            }
             chatCommitResult(ownsChat, await handleHostScriptSwipeRollback(_rbLastAi, settings));
             if (settings.npcRelationshipBars) {
                 const _relRb = applyRelationshipSwipeRollback(_rbLastAi, settings);
@@ -2143,7 +2201,17 @@ export function installInterceptor() {
                 if (settings.classSystemEnabled === true) {
                     const csChatId = getActiveChatId();
                     const classState = ensureChatClassSystemState(settings, csChatId);
-                    const classSection = buildClassSystemGmSection(settings, classState, settings.skillRegistry);
+                    let lorebookHints = '';
+                    if (settings.classSystemInjectLorebooks === true) {
+                        try {
+                            lorebookHints = chatCommitResult(ownsChat, await loadClassLorebookSummaryForGm(settings, { maxChars: 1500 }));
+                        } catch (_) {
+                            lorebookHints = '';
+                        }
+                    }
+                    const classSection = buildClassSystemGmSection(settings, classState, settings.skillRegistry, {
+                        lorebookHints,
+                    });
                     if (classSection) {
                         injections += `${classSection}\n\n`;
                     }
@@ -3110,10 +3178,79 @@ function notifyClassSystemAppliedEvents(result, state) {
     }
 }
 
+let _inGenerationEndedHook = false;
+
+function saveChatDebouncedSafe() {
+    try {
+        const ctx = typeof SillyTavern !== 'undefined' ? SillyTavern.getContext?.() : null;
+        if (typeof ctx?.saveChatDebounced === 'function') {
+            ctx.saveChatDebounced();
+        }
+    } catch (_) { /* non-fatal */ }
+}
+
+function dispatchClassSystemChangedSafe() {
+    try {
+        if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
+            document.dispatchEvent(new CustomEvent('rt_class_system_changed'));
+        }
+    } catch (_) { /* non-fatal */ }
+}
+
+function findLastAssistantIndex(chat) {
+    if (!Array.isArray(chat)) return -1;
+    for (let i = chat.length - 1; i >= 0; i -= 1) {
+        if (chat[i] && !chat[i].is_user && !chat[i].is_system) {
+            return i;
+        }
+    }
+    return -1;
+}
+
+/**
+ * Update the active swipe's persisted Class System snapshot after a post-turn
+ * mutation (such as narrated combat mastery or level-up mastery awarded during
+ * the State Tracker pass), while preserving the immutable pre-turn baseline.
+ *
+ * @param {object[]} chat
+ * @param {object} settings
+ * @param {string} chatId
+ * @param {object|null} beforeSnap
+ * @param {object|null} afterState
+ */
+export function recordClassSystemSwipeMutation(chat, settings, chatId, beforeSnap, afterState) {
+    if (!settings || settings.classSystemEnabled !== true || !chatId || !afterState || !Array.isArray(chat)) {
+        return false;
+    }
+    const lastAiIdx = findLastAssistantIndex(chat);
+    if (lastAiIdx < 0) return false;
+    const msg = chat[lastAiIdx];
+    const swipeId = msg.swipe_id ?? 0;
+    const hasPreSnap = Array.isArray(afterState.snapshots)
+        && afterState.snapshots.some(s => Number(s?.messageIndex) === lastAiIdx - 1);
+    if (!hasPreSnap && beforeSnap) {
+        const preClone = captureClassSystemSnapshot(beforeSnap);
+        if (preClone) {
+            afterState.snapshots = Array.isArray(afterState.snapshots) ? afterState.snapshots : [];
+            afterState.snapshots.push({
+                messageIndex: lastAiIdx - 1,
+                savedAt: Date.now(),
+                state: preClone,
+            });
+            afterState.snapshots.sort((a, b) => a.messageIndex - b.messageIndex);
+        }
+    }
+    saveClassSystemSnapshot(afterState, lastAiIdx);
+    stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, afterState);
+    setClassSystemState(settings, chatId, afterState);
+    saveChatDebouncedSafe();
+    return true;
+}
+
 /**
  * Scan the latest assistant message for Dynamic Class System inline annotations,
- * persist a pre-apply snapshot for swipe rollback, apply transitions/ticks,
- * and refresh `[CLASS_SYSTEM]` in the State Memo.
+ * persist pre/post per-swipe snapshots for deterministic swipe/edit rollback,
+ * apply transitions/ticks, and refresh `[CLASS_SYSTEM]` in the State Memo.
  * @param {object[]} chat
  * @param {object} settings
  * @param {string} chatId
@@ -3122,27 +3259,40 @@ export function processClassSystemForAssistantMessage(chat, settings, chatId) {
     if (!settings || settings.classSystemEnabled !== true || !chatId || !Array.isArray(chat)) {
         return { applied: 0, changed: false };
     }
-    let lastAiIdx = -1;
-    for (let i = chat.length - 1; i >= 0; i -= 1) {
-        if (chat[i] && !chat[i].is_user && !chat[i].is_system) {
-            lastAiIdx = i;
-            break;
-        }
-    }
+    const lastAiIdx = findLastAssistantIndex(chat);
     if (lastAiIdx < 0) return { applied: 0, changed: false };
 
     const msg = chat[lastAiIdx];
     const swipeId = msg.swipe_id ?? 0;
     const text = String(msg.mes || '');
     const messageKey = `${lastAiIdx}:${swipeId}`;
-    const state = ensureChatClassSystemState(settings, chatId);
+    let state = ensureChatClassSystemState(settings, chatId);
     if (!state) return { applied: 0, changed: false };
+
+    // Defensive swipe guard: if this message was previously processed on a
+    // different swipe and pre-generation rollback did not run (e.g. direct call
+    // or skipped interceptor), roll back to the pre-message baseline first so
+    // the new swipe never inherits or stacks onto the previous swipe's mastery.
+    let rolledBackBeforeApply = false;
+    const prevActiveSwipe = msg.extra?.rpgClassSystemActiveSwipe;
+    if (prevActiveSwipe !== undefined && prevActiveSwipe !== null && String(prevActiveSwipe) !== String(swipeId)) {
+        const rb = restoreClassSystemSwipeSnapshot(msg, settings, chatId, {
+            forceRollbackToBase: true,
+            messageIndex: lastAiIdx,
+        });
+        if (rb.anyChanged && rb.restored) {
+            state = rb.restored;
+            rolledBackBeforeApply = true;
+        }
+    }
 
     const registry = ensureSkillRegistry(settings);
     const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
 
-    // Save pre-message snapshot once at lastAiIdx - 1 so swiping this message
-    // restores the exact state from before this turn's annotations.
+    // Capture immutable pre-turn baseline before applying this swipe's annotations.
+    const beforeSnap = captureClassSystemSnapshot(state);
+
+    // Save pre-message snapshot once at lastAiIdx - 1 as a legacy/fallback safety net.
     const hasPreSnap = Array.isArray(state.snapshots)
         && state.snapshots.some(s => Number(s?.messageIndex) === lastAiIdx - 1);
     if (!hasPreSnap) {
@@ -3156,65 +3306,176 @@ export function processClassSystemForAssistantMessage(chat, settings, chatId) {
     });
 
     const appliedCount = Array.isArray(result?.applied) ? result.applied.length : (Number(result?.applied) || 0);
+
+    // Always stamp per-swipe rollback/result snapshots on msg.extra (even when
+    // appliedCount === 0) so swiping between a 0-change swipe and a mastery-gain
+    // swipe always restores the exact per-swipe state in both directions.
+    saveClassSystemSnapshot(state, lastAiIdx);
+    stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, state);
+    setClassSystemState(settings, chatId, state);
+    saveChatDebouncedSafe();
+
     if (appliedCount > 0) {
-        saveClassSystemSnapshot(state, lastAiIdx);
         syncClassSystemIntoMemoAndPersist(settings, chatId, state);
         scheduleMissingClassCompilations(settings, chatId, state, text);
         notifyClassSystemAppliedEvents(result, state);
+        dispatchClassSystemChangedSafe();
         return { applied: appliedCount, changed: true, result };
     }
 
-    // Even with zero annotations, ensure an active state still mirrors [CLASS_SYSTEM]
-    // if the memo does not contain it yet, and compile missing cards lazily.
-    if (state.activeClassName && !/\[CLASS_SYSTEM\]/i.test(String(settings.currentMemo || ''))) {
+    // If we rolled back from a previous swipe's changes, or if [CLASS_SYSTEM]
+    // is missing from the memo, re-sync the authoritative state immediately.
+    if (rolledBackBeforeApply || (state.activeClassName && !/\[CLASS_SYSTEM\]/i.test(String(settings.currentMemo || '')))) {
         syncClassSystemIntoMemoAndPersist(settings, chatId, state);
+        dispatchClassSystemChangedSafe();
     }
     scheduleMissingClassCompilations(settings, chatId, state, text);
-    return { applied: 0, changed: false, result };
+    return { applied: 0, changed: rolledBackBeforeApply, result };
 }
 
 /**
- * Roll back Dynamic Class System state on assistant message swipe/edit and
- * re-apply any annotations present on the newly selected swipe.
+ * Roll back or switch Dynamic Class System state on assistant message swipe,
+ * regeneration, or edit — restoring exact per-swipe snapshots (including
+ * narrated combat & level-up ticks) and re-syncing `[CLASS_SYSTEM]` in the memo.
+ *
  * @param {object[]} chat
  * @param {object} settings
  * @param {string} chatId
+ * @param {{ mode?: 'swipe'|'edit'|'pregen', messageIndex?: number|null, forceRollbackToBase?: boolean, clearTargetResult?: boolean, markPending?: boolean, memoRestored?: boolean }} [options]
+ * @returns {boolean}
  */
-export function handleClassSystemSwipeRollback(chat, settings, chatId) {
+export function handleClassSystemSwipeRollback(chat, settings, chatId, options = {}) {
     if (!settings || settings.classSystemEnabled !== true || !chatId || !Array.isArray(chat)) return false;
-    let lastAiIdx = -1;
-    for (let i = chat.length - 1; i >= 0; i -= 1) {
-        if (chat[i] && !chat[i].is_user && !chat[i].is_system) {
-            lastAiIdx = i;
-            break;
+    const lastAiIdx = findLastAssistantIndex(chat);
+    if (lastAiIdx < 0) return false;
+
+    const mode = String(options?.mode || 'swipe').toLowerCase();
+    if (options?.messageIndex !== undefined && options?.messageIndex !== null) {
+        const targetIdx = Number(options.messageIndex);
+        if (Number.isFinite(targetIdx) && targetIdx !== lastAiIdx) {
+            // Editing an older message in chat history must not clobber the latest turn's state.
+            return false;
         }
     }
-    if (lastAiIdx < 0) return false;
-    const state = getClassSystemState(settings, chatId);
-    if (!state) return false;
 
-    const rolled = rollbackClassSystemToMessage(state, lastAiIdx - 1);
-    if (rolled.ok) {
-        const msg = chat[lastAiIdx];
-        const swipeId = msg.swipe_id ?? 0;
+    const msg = chat[lastAiIdx];
+    const swipeId = msg.swipe_id ?? 0;
+    const existing = getClassSystemState(settings, chatId);
+    if (!existing) return false;
+
+    if (mode === 'pregen') {
+        const rb = restoreClassSystemSwipeSnapshot(msg, settings, chatId, {
+            forceRollbackToBase: options.forceRollbackToBase === true,
+            clearTargetResult: options.clearTargetResult === true,
+            markPending: options.markPending === true,
+            messageIndex: lastAiIdx,
+        });
+        const liveState = rb.restored || getClassSystemState(settings, chatId) || existing;
+        // Re-sync [CLASS_SYSTEM] whenever state rolled back OR applyMemoSwipeRollback
+        // restored a memo snapshot (which may carry an older swipe's [CLASS_SYSTEM]).
+        if (rb.anyChanged || options.memoRestored === true) {
+            syncClassSystemIntoMemoAndPersist(settings, chatId, liveState);
+            dispatchClassSystemChangedSafe();
+            return true;
+        }
+        return false;
+    }
+
+    if (mode === 'edit') {
+        const rb = restoreClassSystemSwipeSnapshot(msg, settings, chatId, {
+            forceRollbackToBase: true,
+            clearTargetResult: true,
+            messageIndex: lastAiIdx,
+        });
+        const state = rb.restored || getClassSystemState(settings, chatId) || existing;
+        const beforeSnap = captureClassSystemSnapshot(state);
         const registry = ensureSkillRegistry(settings);
         const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
         applyClassSystemAnnotations(state, String(msg.mes || ''), registry, {
             messageKey: `${lastAiIdx}:${swipeId}`,
+            force: true,
             requireCapstone: settings.classSystemRequireCapstone === true,
             level,
         });
         saveClassSystemSnapshot(state, lastAiIdx);
+        stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, state);
         syncClassSystemIntoMemoAndPersist(settings, chatId, state);
+        saveChatDebouncedSafe();
+        dispatchClassSystemChangedSafe();
         return true;
     }
+
+    // Default: 'swipe' between existing generations (e.g. MESSAGE_SWIPED).
+    const rb = restoreClassSystemSwipeSnapshot(msg, settings, chatId, {
+        messageIndex: lastAiIdx,
+    });
+    if (rb.anyChanged && rb.restored) {
+        const state = rb.restored;
+        if (rb.mode === 'base' || rb.mode === 'snapshot_fallback') {
+            // Target swipe has no saved result yet — evaluate its annotations from baseline.
+            const beforeSnap = captureClassSystemSnapshot(state);
+            const registry = ensureSkillRegistry(settings);
+            const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+            applyClassSystemAnnotations(state, String(msg.mes || ''), registry, {
+                messageKey: `${lastAiIdx}:${swipeId}`,
+                requireCapstone: settings.classSystemRequireCapstone === true,
+                level,
+            });
+            saveClassSystemSnapshot(state, lastAiIdx);
+            stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, state);
+            saveChatDebouncedSafe();
+        }
+        syncClassSystemIntoMemoAndPersist(settings, chatId, state);
+        dispatchClassSystemChangedSafe();
+        return true;
+    }
+
+    // Legacy fallback: message was created before per-swipe extra snapshots existed.
+    if (msg.extra?.rpgClassSystemActiveSwipe === undefined && Array.isArray(existing.snapshots) && existing.snapshots.length) {
+        const rolled = rollbackClassSystemToMessage(existing, lastAiIdx - 1);
+        if (rolled.ok) {
+            const beforeSnap = captureClassSystemSnapshot(existing);
+            const registry = ensureSkillRegistry(settings);
+            const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+            applyClassSystemAnnotations(existing, String(msg.mes || ''), registry, {
+                messageKey: `${lastAiIdx}:${swipeId}`,
+                requireCapstone: settings.classSystemRequireCapstone === true,
+                level,
+            });
+            saveClassSystemSnapshot(existing, lastAiIdx);
+            stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, existing);
+            syncClassSystemIntoMemoAndPersist(settings, chatId, existing);
+            saveChatDebouncedSafe();
+            dispatchClassSystemChangedSafe();
+            return true;
+        }
+    }
+
     return false;
+}
+
+function maybeRunClassSystemSwipeChange(chat, settings, passChatId, eventArg) {
+    if (_inGenerationEndedHook || settings?.classSystemEnabled !== true) return;
+    const classChatId = passChatId || getActiveChatId();
+    if (!classChatId) return;
+    const swipeSource = eventArg && typeof eventArg === 'object' ? String(eventArg.source || 'swipe') : 'swipe';
+    const eventMessageIndex = eventArg && typeof eventArg === 'object'
+        ? eventArg.messageIndex
+        : (typeof eventArg === 'number' ? eventArg : undefined);
+    try {
+        handleClassSystemSwipeRollback(chat, settings, classChatId, {
+            mode: swipeSource === 'edit' ? 'edit' : 'swipe',
+            messageIndex: eventMessageIndex,
+        });
+    } catch (csErr) {
+        console.warn('[RPG Tracker] Class System swipe rollback failed:', csErr);
+    }
 }
 
 /**
  * Handles memo, relationship, and Lorebook Agent rollback when a message is edited or swiped.
  */
-export async function handleRelationshipSwipeChange() {
+export async function handleRelationshipSwipeChange(eventArg = undefined) {
     const ownsOperation = createChatCommitGuard(getActiveChatId(), getActiveChatId);
     try {
     if (_rpgIsGenerating) {
@@ -3232,15 +3493,7 @@ export async function handleRelationshipSwipeChange() {
 
     // Pin before any await — swipe agent rollback and regex NPC resolve can outlive a chat switch.
     const passChatId = runtimeState.currentChatId;
-
-    // Dynamic Class System swipe/edit rollback (runs deterministically when opted in).
-    if (settings.classSystemEnabled === true && passChatId) {
-        try {
-            handleClassSystemSwipeRollback(chat, settings, passChatId);
-        } catch (csErr) {
-            console.warn('[RPG Tracker] Class System swipe rollback failed:', csErr);
-        }
-    }
+    if (settings.classSystemEnabled === true) maybeRunClassSystemSwipeChange(chat, settings, passChatId, eventArg);
 
     // Find the last AI message
     let lastAiMsg = null;
@@ -4307,7 +4560,12 @@ export async function onGenerationEnded() {
         // Narrator-regex relationship awards are read directly from chat and do not
         // require either agent to run. Apply them before the shared pause boundary.
         if (shouldProcessRegexRelationshipUpdates(settings)) {
-            chatCommitResult(ownsChat, await handleRelationshipSwipeChange());
+            _inGenerationEndedHook = true;
+            try {
+                chatCommitResult(ownsChat, await handleRelationshipSwipeChange());
+            } finally {
+                _inGenerationEndedHook = false;
+            }
         }
 
         // Pausing still suppresses State Tracker, Lorebook Agent, keyword scanning,

@@ -31,7 +31,13 @@ import {
 export function buildTraditionalAgentPrompts(state, unitIds, settings, catalog = getTraditionalActionCatalog(settings).catalog) {
     const payload = buildTraditionalAgentGameState(state, unitIds, catalog, { compact: true });
     const system = String(settings?.traditionalCombatAgentPrompt || DEFAULT_TRADITIONAL_COMBAT_AGENT_PROMPT);
-    const user = `## GAME STATE\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\`\n\nAct for these units in this order: ${unitIds.join(', ')}.\nReturn exactly one JSON object of the form {"actions":[...]} and nothing else.`;
+    const observers = (state?.units || [])
+        .filter(unit => unit && unit.observing === true)
+        .map(unit => `${unit.name} (${unit.id})`);
+    const observerLine = observers.length
+        ? `\nNON-COMBATANT OBSERVER (do NOT target): ${observers.join(', ')}.`
+        : '';
+    const user = `## GAME STATE\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\`${observerLine}\n\nAct for these units in this order: ${unitIds.join(', ')}.\nReturn exactly one JSON object of the form {"actions":[...]} and nothing else.`;
     return { system, user, payload };
 }
 

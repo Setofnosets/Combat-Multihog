@@ -2031,7 +2031,17 @@ export function mergeAgentEncounterPassives(context, agentEncounter, options = {
 export function buildEncounterFromContext(context, settings, options = {}) {
     const selection = selectEncounterEnemies(context, settings, options);
     const { enemies, warnings, agentEncounter, rosterSource } = selection;
-    const playerUnits = (context.playerUnits || []).map(unit => ({ ...unit, side: 'player', source: unit.source || 'memo' }));
+    const pcObserver = String(options.pcParticipation ?? context?.pcParticipation ?? '').trim().toLowerCase() === 'observer';
+    const hasExplicitPc = (context.playerUnits || []).some(unit => unit?.isPlayerCharacter === true);
+    const playerUnits = (context.playerUnits || []).map((unit, index) => {
+        const isPc = hasExplicitPc ? unit?.isPlayerCharacter === true : index === 0;
+        return {
+            ...unit,
+            side: 'player',
+            source: unit.source || 'memo',
+            ...(pcObserver && isPc ? { observing: true } : {}),
+        };
+    });
     if (!playerUnits.length) throw new Error('No living player characters are available for combat.');
     const allies = (context.allies || []).map(unit => ({ ...unit, side: 'ally', source: unit.source || 'memo' }));
     const allUnits = [...playerUnits, ...allies, ...enemies];
@@ -2070,6 +2080,7 @@ export function buildEncounterFromContext(context, settings, options = {}) {
         seed,
         actionCatalog: options.actionCatalog,
         encounterSource: rosterSource,
+        observerAutoControlAllies: Boolean(options.observerAutoControlAllies),
         allowFlee: true,
     });
 

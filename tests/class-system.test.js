@@ -26,6 +26,7 @@ import {
 import {
     DEFAULT_AMBITION_COMPILER_PROMPT,
     DEFAULT_CLASS_COMPILER_PROMPT,
+    DEFAULT_CLASS_DISCOVERY_PROMPT,
     DEFAULT_CLASS_SYSTEM_GM_PROMPT,
     buildClassSystemGmSection,
 } from '../src/features/class-system/class-system-prompts.js';
@@ -47,9 +48,11 @@ import {
 import {
     buildFallbackAmbitionSteps,
     buildFallbackClassCard,
+    buildFallbackClassDiscoveries,
     compileAmbitionChecklistWithAgent,
     compileClassCardWithAgent,
     compilePartyCompanionClasses,
+    discoverClassOptionsWithAgent,
 } from '../src/features/class-system/class-system-compiler.js';
 import {
     buildClassSystemMemoBlock,
@@ -58,9 +61,11 @@ import {
     syncClassSkillsIntoMemo,
 } from '../src/features/class-system/class-system-memo.js';
 import {
+    extractClassLorebookHints,
     formatLorebookEntriesForCompiler,
     getAvailableLorebookNames,
     loadClassCodexLorebooks,
+    loadClassLorebookSummaryForGm,
     summarizeClassLorebookSelection,
 } from '../src/features/class-system/class-system-lorebooks.js';
 import {
@@ -1189,6 +1194,123 @@ describe('Class Codex lorebook injection (multi-select discovery, relevance rank
         expect(ambPromptArg).toContain('Dawn Vigil');
     });
 });
+
+describe('Class Discovery Pass (lorebook GM hints, enriched context & broad-catalog scanner)', () => {
+    beforeEach(() => {
+        sendStateRequest.mockReset();
+    });
+
+    it('extracts concise class/order lorebook hints and injects roster summary + discovery nudge into GM context', async () => {
+        const fakeBooks = {
+            World_Classes: {
+                entries: {
+                    0: { comment: 'Chronomancer Order', key: ['Chronomancer', 'class'], content: 'Time-weaving arcane class trained at the Hourglass Spire.', disable: false },
+                    1: { comment: 'Ironclad Guild', key: ['Ironclad', 'guild'], content: 'Heavy shield-bearers sworn to defend the border forts.', disable: false },
+                    2: { comment: 'Tavern Menu', key: ['ale'], content: 'Ale is two coppers and stew is four.', disable: false },
+                },
+            },
+        };
+        const loadWorldInfo = async (name) => fakeBooks[name] || null;
+
+        // Disabled -> empty
+        expect(await loadClassLorebookSummaryForGm({ classSystemInjectLorebooks: false }, { loadWorldInfo })).toBe('');
+
+        // Enabled -> extracts class/guild entries concisely
+        const hints = await loadClassLorebookSummaryForGm(
+            { classSystemInjectLorebooks: true, classSystemLorebookFilter: ['World_Classes'] },
+            { loadWorldInfo, maxChars: 1200 },
+        );
+        expect(hints).toContain('Chronomancer Order');
+        expect(hints).toContain('Ironclad Guild');
+        expect(hints.length).toBeLessThanOrEqual(1200);
+
+        const extracted = extractClassLorebookHints(
+            [{ bookName: 'World_Classes', title: 'Chronomancer Order', keys: ['class'], content: 'Time-weaving arcane class.' }],
+            { maxChars: 400 },
+        );
+        expect(extracted.count).toBe(1);
+        expect(extracted.text).toContain('Chronomancer Order');
+
+        // GM section includes current roster summary, empty-roster nudge, and lorebook catalog reference
+        const state = createEmptyClassSystemState('chat-disc-gm', 'Warrior');
+        state.roster.promotions = [{ id: 'knight', classId: 'knight', name: 'Knight', status: 'available', condition: 'Swear oath' }];
+        const gm = buildClassSystemGmSection({ classSystemEnabled: true }, state, null, { lorebookHints: hints });
+        expect(gm).toContain('Known Roster');
+        expect(gm).toContain('Knight');
+        expect(gm).toContain('Lorebook Class & Order Reference');
+        expect(gm).toContain('Chronomancer Order');
+        expect(DEFAULT_CLASS_DISCOVERY_PROMPT).toContain('discoverables');
+    });
+
+    it('discovers broad-catalog classes from injected lorebooks & chat, deduplicates existing/lost entries, respects lewd toggle, and falls back offline', async () => {
+        const fakeBooks = {
+            World_Classes: {
+                entries: {
+                    0: { comment: 'Chronomancer', key: ['Chronomancer', 'class'], content: 'Arcane time mage class of the Hourglass Spire.', disable: false },
+                    1: { comment: 'Runesmith', key: ['Runesmith', 'guild'], content: 'Dwarven forge-bound rune crafting class.', disable: false },
+                },
+            },
+        };
+        const loadWorldInfo = async (name) => fakeBooks[name] || null;
+        const settings = makeSettings({
+            classSystemInjectLorebooks: true,
+            classSystemLorebookFilter: ['World_Classes'],
+            classSystemAllowLewdClasses: false,
+        });
+        const state = createEmptyClassSystemState('chat-disc', 'Warrior');
+        state.roster.discoverables = [
+            { id: 'paladin', classId: 'paladin', name: 'Paladin', status: 'lost', reason: 'Broke temple vow' },
+        ];
+
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            discoverables: [
+                { name: 'Warrior', condition: 'Duplicate active class', brief: 'Should be filtered.' },
+                { name: 'Paladin', condition: 'Lost class', brief: 'Must NOT revive lost path.' },
+                { name: 'Seductress', condition: 'Tempt a noble', brief: 'Lewd class when toggle is false.' },
+                { name: 'Chronomancer', condition: 'Study at the Hourglass Spire.', brief: 'Time-weaving mage.' },
+                { name: 'Runesmith', condition: 'Apprentice under a master forge-wright.', brief: 'Rune-forging artisan.' },
+                { name: 'Shadowstalker', condition: 'Pass the Nightwatch trial.', brief: 'Stealth scout.' },
+            ],
+            hybrids: [
+                { name: 'Runeblade', parents: ['Warrior', 'Runesmith'], condition: 'Inscribe runes onto your own blade.', brief: 'Martial runesmith.' },
+            ],
+        }));
+
+        const res = await discoverClassOptionsWithAgent(
+            state,
+            { recentNarrative: 'Aria arrived at the border citadel.', partyClasses: ['Cleric'] },
+            settings,
+            { loadWorldInfo },
+        );
+        expect(res.ok).toBe(true);
+        expect(res.fallback).toBe(false);
+        expect(res.lorebookBooksUsed).toEqual(['World_Classes']);
+        expect(res.discoverables.map(d => d.name)).toEqual(['Chronomancer', 'Runesmith', 'Shadowstalker']);
+        expect(res.discoverables.map(d => d.name)).not.toContain('Warrior');
+        expect(res.discoverables.map(d => d.name)).not.toContain('Paladin');
+        expect(res.discoverables.map(d => d.name)).not.toContain('Seductress');
+        expect(res.hybrids.map(h => h.name)).toEqual(['Runeblade']);
+
+        // Offline fallback mines party classes & lorebook entries deterministically
+        sendStateRequest.mockRejectedValueOnce(new Error('offline'));
+        const fb = await discoverClassOptionsWithAgent(
+            state,
+            { partyClasses: ['Cleric', 'Rogue'] },
+            settings,
+            { loadWorldInfo },
+        );
+        expect(fb.ok).toBe(true);
+        expect(fb.fallback).toBe(true);
+        expect(fb.discoverables.length + fb.hybrids.length).toBeGreaterThan(0);
+
+        const directFb = buildFallbackClassDiscoveries(state, {
+            partyClasses: ['Wizard'],
+            lorebookEntries: [{ bookName: 'World_Classes', title: 'Chronomancer', keys: ['class'], content: 'Time mage order.' }],
+        }, { allowLewdClasses: false });
+        expect(directFb.discoverables.length).toBeGreaterThan(0);
+    });
+});
+
 
 
 

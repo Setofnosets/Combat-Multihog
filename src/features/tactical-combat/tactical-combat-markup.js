@@ -24,6 +24,7 @@ import {
     getEncounterShapeMeta,
     getUnitMovementBudget,
     isBossExtraSlot,
+    isUnitAiControlled,
 } from './tactical-combat-engine.js';
 import { describeResource, hasUses } from './tactical-combat-resources.js';
 import { describePassiveTrigger, isPassiveFlavourOnly, isPassiveRecipePending } from './tactical-combat-passives.js';
@@ -259,7 +260,7 @@ function renderInitiativeRail(state) {
         const extra = isBossExtraSlot(slotId);
         const unitId = baseSlotUnitId(slotId);
         const unit = state.units.find(candidate => candidate.id === unitId);
-        if (!unit) return '';
+        if (!unit || unit.observing) return '';
         const active = state.turnStyle === 'initiative' && activeSlot === slotId && state.status === 'active';
         const score = extra ? Math.floor((Number(unit.initiative) || 0) / 2) : (Number(unit.initiative) || 0);
         const classes = [
@@ -270,6 +271,7 @@ function renderInitiativeRail(state) {
             unit.defeated ? 'is-defeated' : '',
             unit.fled ? 'is-fled' : '',
             unit.downed ? 'is-downed' : '',
+            unit.surrendered ? 'is-surrendered' : '',
         ].filter(Boolean).join(' ');
         const title = extra
             ? `${unit.name} (Boss Extra Activation) — initiative ${score}`
@@ -350,13 +352,16 @@ export function buildCellMarkup(state, unit, x, y, view = {}, corpse = null) {
             'rt-tc-token',
             `rt-tc-side-${liveUnit.side}`,
             liveUnit.downed ? 'is-downed' : '',
+            liveUnit.observing ? 'is-observing' : '',
+            liveUnit.surrendered ? 'is-surrendered' : '',
             liveUnit.isBoss ? 'is-boss' : '',
             selected ? 'is-selected' : '',
             active ? 'is-active' : '',
         ].filter(Boolean).join(' ');
         const hpWidth = pct(liveUnit.hp, liveUnit.maxHp);
         const wpWidth = liveUnit.maxWillpower ? pct(liveUnit.willpower, liveUnit.maxWillpower) : 0;
-        const tokenTitle = `${liveUnit.name}${liveUnit.classLabel ? ` (${liveUnit.classLabel})` : ''}${liveUnit.downed ? ' [Downed]' : ''} — ${liveUnit.hp}/${liveUnit.maxHp} HP${liveUnit.maxWillpower ? `, ${liveUnit.willpower}/${liveUnit.maxWillpower} Willpower` : ''}, AC ${liveUnit.ac}`;
+        const statusTag = liveUnit.observing ? ' [Observer]' : liveUnit.surrendered ? ' [Surrendered]' : liveUnit.downed ? ' [Downed]' : '';
+        const tokenTitle = `${liveUnit.name}${liveUnit.classLabel ? ` (${liveUnit.classLabel})` : ''}${statusTag} — ${liveUnit.hp}/${liveUnit.maxHp} HP${liveUnit.maxWillpower ? `, ${liveUnit.willpower}/${liveUnit.maxWillpower} Willpower` : ''}, AC ${liveUnit.ac}`;
         content += `<span class="${tokenClasses}" style="--tc-unit:${escapeHtml(liveUnit.color || TC_SIDE_COLORS[liveUnit.side])}" data-tc-select-unit="${escapeHtml(liveUnit.id)}" title="${escapeHtml(tokenTitle)}">
             <span class="rt-tc-token-glyph">${escapeHtml(liveUnit.glyph || liveUnit.name.slice(0, 2).toUpperCase())}</span>
             <span class="rt-tc-token-hp" aria-hidden="true"><i style="width:${hpWidth}%"></i></span>
@@ -365,11 +370,12 @@ export function buildCellMarkup(state, unit, x, y, view = {}, corpse = null) {
         </span>`;
     } else if (hasCorpse) {
         const broken = corpseUnit.defeatCause === 'willpower';
-        const corpseTitle = `${corpseUnit.name}${corpseUnit.classLabel ? ` (${corpseUnit.classLabel})` : ''} — ${broken ? 'Willpower broken' : 'defeated'}`;
-        content += `<span class="${broken ? 'rt-tc-broken' : 'rt-tc-corpse'}" title="${escapeHtml(corpseTitle)}" aria-hidden="true">${broken ? 'z' : '✕'}</span>`;
+        const surrendered = corpseUnit.surrendered || corpseUnit.defeatCause === 'surrender';
+        const corpseTitle = `${corpseUnit.name}${corpseUnit.classLabel ? ` (${corpseUnit.classLabel})` : ''} — ${surrendered ? 'surrendered' : broken ? 'Willpower broken' : 'defeated'}`;
+        content += `<span class="${broken ? 'rt-tc-broken' : 'rt-tc-corpse'}" title="${escapeHtml(corpseTitle)}" aria-hidden="true">${surrendered ? '⚑' : broken ? 'z' : '✕'}</span>`;
     }
     const coord = view.showCoords ? `<span class="rt-tc-coords">${x},${y}</span>` : '';
-    const label = `${terrain.label} at ${x},${y}${occupied ? `; ${liveUnit.name}` : hasCorpse ? `; defeated ${corpseUnit.name}` : ''}${reachable ? '; reachable' : ''}${supportTarget ? '; support target' : target ? '; targetable' : ''}${inRange ? '; in ability range' : ''}${isTelegraphed ? '; telegraphed strike danger' : ''}${inArea ? '; area preview' : ''}${areaTarget ? '; area target' : ''}${areaBlocked ? '; blocked' : ''}`;
+    const label = `${terrain.label} at ${x},${y}${occupied ? `; ${liveUnit.name}${liveUnit.observing ? ' (observer)' : ''}` : hasCorpse ? `; ${corpseUnit.surrendered ? 'surrendered' : 'defeated'} ${corpseUnit.name}` : ''}${reachable ? '; reachable' : ''}${supportTarget ? '; support target' : target ? '; targetable' : ''}${inRange ? '; in ability range' : ''}${isTelegraphed ? '; telegraphed strike danger' : ''}${inArea ? '; area preview' : ''}${areaTarget ? '; area target' : ''}${areaBlocked ? '; blocked' : ''}`;
     return `<button type="button" class="${classes}" data-tc-cell="${key}" aria-label="${escapeHtml(label)}" title="${escapeHtml(label)}" style="--tc-terrain:${terrain.color};--tc-terrain-fg:${terrain.textColor}">${content}${coord}</button>`;
 }
 
@@ -474,8 +480,10 @@ function renderUnitCard(state, view) {
         return `<div class="rt-tc-unit-card is-empty"><div class="rt-tc-empty-title">No combatant selected</div><p>Start an encounter and select a unit on the board.</p></div>`;
     }
     const isPlayer = unit.side === 'player';
+    const isAiControlled = isUnitAiControlled(state, unit);
     const isActiveTurn = state.turnStyle !== 'initiative' || view.activeUnitId === unit.id;
     const canAct = state.status === 'active' && !state.deployment?.active && state.phase === 'player' && isPlayer
+        && !isAiControlled && !unit.observing && !unit.surrendered
         && isActiveTurn && !unit.defeated && !unit.fled && !unit.downed && !unit.doneForRound && !view.busy;
     const hpPct = pct(unit.hp, unit.maxHp);
     const wpPct = unit.maxWillpower ? pct(unit.willpower, unit.maxWillpower) : 0;
@@ -600,16 +608,23 @@ function renderUnitCard(state, view) {
     </details>` : '';
 
     const sideBadge = `<span class="rt-tc-side-badge rt-tc-side-${unit.side}">${escapeHtml(TC_SIDE_LABELS[unit.side] || unit.side)}</span>`;
-    const dead = unit.defeated
-        ? (unit.defeatCause === 'willpower'
-            ? `<span class="rt-tc-chip rt-tc-chip-danger">${unit.surrendered ? 'Surrendered' : unit.incapacitated ? 'Incapacitated' : 'Willpower broken'}</span>`
-            : '<span class="rt-tc-chip rt-tc-chip-danger">Defeated</span>')
-        : unit.fled
-            ? `<span class="rt-tc-chip">${unit.willpowerBroken ? 'Fled (Willpower)' : 'Fled'}</span>`
-            : unit.willpowerBroken ? '<span class="rt-tc-chip rt-tc-chip-danger">Willpower broken</span>' : '';
-    const sideChangeChip = unit.sideChanged ? '<span class="rt-tc-chip rt-tc-chip-wp">Changed sides</span>' : '';
+    const dead = unit.surrendered
+        ? '<span class="rt-tc-chip rt-tc-chip-danger">Surrendered</span>'
+        : unit.defeated
+            ? (unit.defeatCause === 'willpower'
+                ? `<span class="rt-tc-chip rt-tc-chip-danger">${unit.incapacitated ? 'Incapacitated' : 'Willpower broken'}</span>`
+                : '<span class="rt-tc-chip rt-tc-chip-danger">Defeated</span>')
+            : unit.fled
+                ? `<span class="rt-tc-chip">${unit.willpowerBroken ? 'Fled (Willpower)' : 'Fled'}</span>`
+                : unit.willpowerBroken ? '<span class="rt-tc-chip rt-tc-chip-danger">Willpower broken</span>' : '';
+    const observerChip = unit.observing ? '<span class="rt-tc-chip rt-tc-chip-wp" title="Non-combatant observer — skipped in turns and cannot be targeted">Observer</span>' : '';
+    const aiAutoChip = isAiControlled && isPlayer && !unit.observing ? '<span class="rt-tc-chip" title="Controlled by AI while PC is observing">AI Auto</span>' : '';
+    const sideChangeChip = unit.switchedSides
+        ? '<span class="rt-tc-chip rt-tc-chip-wp">Switched Sides</span>'
+        : unit.sideChanged ? '<span class="rt-tc-chip rt-tc-chip-wp">Changed sides</span>' : '';
     const transformChip = unit.transform ? '<span class="rt-tc-chip rt-tc-chip-wp">Transformed</span>' : '';
-    const canEndUnit = state.status === 'active' && state.turnStyle === 'initiative' && state.phase === 'player' && view.activeUnitId === unit.id && isPlayer;
+    const canEndUnit = state.status === 'active' && state.turnStyle === 'initiative' && state.phase === 'player'
+        && view.activeUnitId === unit.id && isPlayer && !isAiControlled && !unit.observing && !unit.surrendered;
     const endUnit = canEndUnit
         ? `<button type="button" class="rt-tc-end-unit" data-tc-action="end-turn" ${view.busy ? 'disabled' : ''}>End ${escapeHtml(unit.name)}'s turn</button>`
         : '';
@@ -634,6 +649,8 @@ function renderUnitCard(state, view) {
             <span class="rt-tc-chip">INIT ${Number(unit.initiative) || 0}</span>
             ${unit.maxWillpower ? `<span class="rt-tc-chip rt-tc-chip-wp">WP ${Number(unit.willpower)}/${Number(unit.maxWillpower)}</span>` : '<span class="rt-tc-chip">WP —</span>'}
             ${renderUnitHudChips(unit, state)}
+            ${observerChip}
+            ${aiAutoChip}
             ${dead}
             ${sideChangeChip}
             ${transformChip}
@@ -642,7 +659,7 @@ function renderUnitCard(state, view) {
         <div class="rt-tc-resource-row">
             <span class="${unit.actionUsed ? 'is-used' : ''}">Action ${unit.actionUsed ? 'used' : 'ready'}</span>
             <span class="${unit.bonusUsed ? 'is-used' : ''}">Bonus ${unit.bonusUsed ? 'used' : 'ready'}</span>
-            <span class="${unit.doneForRound ? 'is-used' : ''}">${unit.doneForRound ? 'Finished' : 'Acting'}</span>
+            <span class="${unit.doneForRound ? 'is-used' : ''}">${unit.observing ? 'Observing' : unit.doneForRound ? 'Finished' : 'Acting'}</span>
         </div>
         ${isPlayer && state.status === 'active' && !state.deployment?.active ? `<div class="rt-tc-actions">${actionButtons.join('')}</div>` : ''}
         ${state.deployment?.active ? '<div class="rt-tc-hint">Deployment: select a player unit, then choose a highlighted cell in the left zone. Press Start battle when ready.</div>' : ''}
@@ -686,13 +703,78 @@ function renderLog(state) {
     }).join('');
 }
 
+function findPcUnit(state) {
+    if (!state || !Array.isArray(state.units)) return null;
+    return state.units.find(unit => unit.isPlayerCharacter)
+        || state.units.find(unit => unit.side === 'player')
+        || null;
+}
+
+function renderObserverBanner(state, view) {
+    if (state.status !== 'active') return '';
+    const pc = findPcUnit(state);
+    if (!pc?.observing) return '';
+    const busy = view.busy ? 'disabled' : '';
+    const hasFightingAllies = (state.units || []).some(unit =>
+        unit && unit.id !== pc.id
+        && (unit.side === 'player' || unit.side === 'ally')
+        && !unit.defeated && !unit.fled && !unit.downed && !unit.surrendered && !unit.observing,
+    );
+    const hasControllableAllies = (state.units || []).some(unit =>
+        unit && unit.id !== pc.id && unit.side === 'player'
+        && !unit.defeated && !unit.fled && !unit.downed && !unit.surrendered && !unit.observing,
+    );
+    const aiOn = Boolean(state.observerAutoControlAllies);
+    const subtext = hasFightingAllies
+        ? 'Skipped in turn order and cannot be targeted. You can jump in at any time.'
+        : 'No other friendly combatants are fighting — Join Fight, Surrender, or Switch Sides to continue.';
+    return `<div class="rt-tc-observer-banner" role="status">
+        <div class="rt-tc-observer-info">
+            <strong>Observer Mode — ${escapeHtml(pc.name)} is standing back</strong>
+            <span>${escapeHtml(subtext)}</span>
+        </div>
+        <div class="rt-tc-observer-actions">
+            <button type="button" class="rt-tc-primary" data-tc-action="toggle-observe" ${busy}>Join Fight</button>
+            ${hasControllableAllies ? `<button type="button" class="rt-tc-ghost ${aiOn ? 'is-active' : ''}" data-tc-action="toggle-observer-ai" aria-pressed="${aiOn ? 'true' : 'false'}" ${busy}>${aiOn ? 'AI Allies: On' : 'AI Auto-Control Allies'}</button>` : ''}
+        </div>
+    </div>`;
+}
+
+function renderParticipationControls(state, view) {
+    if (state.status !== 'active') return '';
+    const busy = view.busy ? 'disabled' : '';
+    const pc = findPcUnit(state);
+    const pcLiving = Boolean(pc && !pc.defeated && !pc.fled && !pc.downed && !pc.surrendered);
+    const otherLivingParty = (state.units || []).filter(unit =>
+        unit && unit.side === 'player' && unit.id !== pc?.id
+        && !unit.defeated && !unit.fled && !unit.downed && !unit.surrendered && !unit.observing,
+    );
+    const observeBtn = pcLiving && !pc.observing
+        ? `<button type="button" class="rt-tc-ghost" data-tc-action="toggle-observe" title="Step back as a non-combatant observer — skipped in turn order and untargetable" ${busy}>Stand Back (Observe)</button>`
+        : '';
+    const surrenderBlock = view.surrenderPromptOpen && pcLiving && otherLivingParty.length > 0
+        ? `<div class="rt-tc-surrender-choice" role="group" aria-label="Surrender options">
+            <button type="button" class="rt-tc-ghost rt-tc-action-danger" data-tc-action="surrender-self" ${busy}>Surrender Self</button>
+            <button type="button" class="rt-tc-ghost rt-tc-action-danger" data-tc-action="surrender-party" ${busy}>Surrender Party</button>
+            <button type="button" class="rt-tc-ghost" data-tc-action="surrender-cancel" ${busy}>Cancel</button>
+        </div>`
+        : `<button type="button" class="rt-tc-ghost rt-tc-action-danger" data-tc-action="surrender" title="Lower weapons and surrender" ${busy}>Surrender</button>`;
+    const switchSidesBtn = `<button type="button" class="rt-tc-ghost" data-tc-action="switch-sides" title="Defect to join the opposing faction and resolve narratively" ${busy}>Switch Sides</button>`;
+    return `<div class="rt-tc-participation-bar" aria-label="Combat participation controls">
+        ${observeBtn}
+        ${surrenderBlock}
+        ${switchSidesBtn}
+    </div>`;
+}
+
 function renderTurnControls(state, view) {
     if (state.status === 'active' && state.deployment?.active) {
         const columns = Number(state.deployment.columns) || (Number(state.deployment.maxX) + 1) || 3;
         return `<div class="rt-tc-turnbar">
             <div class="rt-tc-turn-info"><span class="rt-tc-side-dot rt-tc-side-player"></span>Deployment <small>${columns}-column zone</small></div>
             <button type="button" class="rt-tc-primary" data-tc-action="start-battle" ${view.busy ? 'disabled' : ''}>Start battle</button>
-        </div>`;
+        </div>
+        ${renderParticipationControls(state, view)}`;
     }
     if (state.status !== 'active') {
         return `<div class="rt-tc-turnbar">
@@ -706,7 +788,8 @@ function renderTurnControls(state, view) {
             <div class="rt-tc-turn-info"><span class="rt-tc-side-dot rt-tc-side-${state.phase}"></span>${escapeHtml(state.phase === 'enemy' ? 'Enemy phase' : 'Player phase')} <small>Round ${state.round}</small></div>
             <button type="button" class="rt-tc-primary" data-tc-action="end-turn" ${busy}>${state.phase === 'enemy' ? 'Resolve enemy phase' : 'End player phase'}</button>
             <button type="button" class="rt-tc-ghost" data-tc-action="retreat" ${busy}>Retreat</button>
-        </div>`;
+        </div>
+        ${renderParticipationControls(state, view)}`;
     }
     const active = state.units.find(unit => unit.id === view.activeUnitId);
     const activeSlot = state.initiativeOrder?.[state.turnIndex];
@@ -715,7 +798,8 @@ function renderTurnControls(state, view) {
         <div class="rt-tc-turn-info"><span class="rt-tc-side-dot rt-tc-side-${active?.side || 'player'}"></span>${escapeHtml(active ? `${active.name}'s turn${extraSuffix}` : 'Initiative')} <small>Round ${state.round}</small></div>
         <button type="button" class="rt-tc-primary" data-tc-action="end-turn" ${busy}>End turn</button>
         <button type="button" class="rt-tc-ghost" data-tc-action="retreat" ${busy}>Retreat</button>
-    </div>`;
+    </div>
+    ${renderParticipationControls(state, view)}`;
 }
 
 function renderBusy(state, view) {
@@ -731,9 +815,10 @@ function renderPending(state, view) {
     if (state.status !== 'active' || view.busy) return '';
     const pending = Array.isArray(state.pendingAgentUnitIds) ? state.pendingAgentUnitIds : [];
     if (!pending.length || state.phase !== 'enemy') return '';
+    const aiAlliesActive = Boolean(state.observerAutoControlAllies);
     return `<div class="rt-tc-pending">
-        <div><strong>Enemy turn pending.</strong><span>${pending.length} unit${pending.length === 1 ? '' : 's'} still to activate.</span></div>
-        <button type="button" class="rt-tc-primary" data-tc-action="resume-agent">Resolve enemy turn</button>
+        <div><strong>${aiAlliesActive ? 'AI turn pending.' : 'Enemy turn pending.'}</strong><span>${pending.length} unit${pending.length === 1 ? '' : 's'} still to activate.</span></div>
+        <button type="button" class="rt-tc-primary" data-tc-action="resume-agent">${aiAlliesActive ? 'Resolve AI turn' : 'Resolve enemy turn'}</button>
     </div>`;
 }
 
@@ -785,7 +870,7 @@ function renderEmptyState(view) {
  * Full board markup. The UI controller wraps this in `#rt-tactical-combat-overlay`.
  *
  * @param {object|null} state
- * @param {{ selectedUnitId?: string, activeUnitId?: string, mode?: string, selectedSkillId?: string, selectedItemId?: string, reachableCells?: Set<string>|string[], targetCells?: Set<string>|string[], showCoords?: boolean, busy?: boolean, busyLabel?: string, abortable?: boolean, error?: string, dismissResult?: boolean, actionCatalog?: object[] }} view
+ * @param {{ selectedUnitId?: string, activeUnitId?: string, mode?: string, selectedSkillId?: string, selectedItemId?: string, reachableCells?: Set<string>|string[], targetCells?: Set<string>|string[], showCoords?: boolean, busy?: boolean, busyLabel?: string, abortable?: boolean, error?: string, dismissResult?: boolean, surrenderPromptOpen?: boolean, actionCatalog?: object[] }} view
  * @returns {string}
  */
 export function buildTacticalCombatMarkup(state, view = {}) {
@@ -797,6 +882,7 @@ export function buildTacticalCombatMarkup(state, view = {}) {
         busy: false,
         abortable: false,
         dismissResult: false,
+        surrenderPromptOpen: false,
         ...view,
     };
     if (!state) {
@@ -827,6 +913,7 @@ export function buildTacticalCombatMarkup(state, view = {}) {
     const showResult = state.status !== 'active' && !safeView.dismissResult;
     return `<div class="rt-tc-shell">
         ${renderHeader(state, mergedView)}
+        ${renderObserverBanner(state, mergedView)}
         ${renderBusy(state, mergedView)}
         ${renderPending(state, mergedView)}
         ${showResult ? renderOutcome(state) : ''}
