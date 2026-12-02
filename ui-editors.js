@@ -1304,16 +1304,31 @@ export function refreshOrderList() {
 
     const seenTags = new Set(BLOCK_ORDER);
     (s.customFields || []).forEach(f => {
-        let baseTag = f.tag.toUpperCase().replace(/[^A-Z0-9_]/g, '');
+        const prevTag = String(f.tag || '').trim().toUpperCase();
+        let baseTag = prevTag.replace(/[^A-Z0-9_]/g, '');
         if (!baseTag) baseTag = 'CUSTOM';
+        const rootTag = baseTag.replace(/(?:_\d+)+$/, '') || baseTag;
         let finalTag = baseTag;
         let counter = 1;
         while (seenTags.has(finalTag)) {
-            finalTag = `${baseTag}_${counter++}`;
+            finalTag = `${rootTag}_${counter++}`;
         }
         if (f.tag !== finalTag) {
             console.log(`[RPG Tracker] Sanitized tag: ${f.tag} -> ${finalTag}`);
             f.tag = finalTag;
+            // Keep trackerModuleDatabase aligned so syncChatSetupCatalogs cannot
+            // resurrect the colliding prevTag alongside finalTag on the next save.
+            if (Array.isArray(s.trackerModuleDatabase) && prevTag && prevTag !== finalTag) {
+                const dbEntry = s.trackerModuleDatabase.find(item => String(item?.tag || '').trim().toUpperCase() === prevTag);
+                if (dbEntry) {
+                    const alreadyHasFinal = s.trackerModuleDatabase.some(item => String(item?.tag || '').trim().toUpperCase() === finalTag);
+                    if (alreadyHasFinal) {
+                        s.trackerModuleDatabase = s.trackerModuleDatabase.filter(item => item !== dbEntry);
+                    } else {
+                        dbEntry.tag = finalTag;
+                    }
+                }
+            }
         }
         seenTags.add(finalTag);
     });

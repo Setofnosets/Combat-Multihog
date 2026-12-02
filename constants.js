@@ -1726,7 +1726,11 @@ export const BLOCK_ICONS = {
 // (renderer.js), and [BENCHED PARTY] is intentionally never its own top-level tab/card — it
 // always renders folded into PARTY's own section as a compact roster sub-panel, since visually
 // it's a sub-state of party membership, not an independent trackable system.
-export const BLOCK_ORDER = ['COMBAT', 'CHARACTER', 'CLASS_SYSTEM', 'PARTY', 'INVENTORY', 'ABILITIES', 'SPELLS', 'XP', 'TIME', 'QUESTS', 'LEWD'];
+// NOTE: 'CLASS_SYSTEM' is code-owned (opt-in via settings.classSystemEnabled) and
+// deliberately NOT in BLOCK_ORDER so it never collides with user custom Game Systems
+// or clutters the State Tracker LLM stock module list; renderer.js places it right
+// after CHARACTER whenever [CLASS_SYSTEM] is present in the memo.
+export const BLOCK_ORDER = ['COMBAT', 'CHARACTER', 'PARTY', 'INVENTORY', 'ABILITIES', 'SPELLS', 'XP', 'TIME', 'QUESTS', 'LEWD'];
 
 export const PAGE_SIZE = 8;
 

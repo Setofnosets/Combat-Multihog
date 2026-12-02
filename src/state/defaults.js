@@ -321,6 +321,7 @@ export function buildDefaultSettings() {
         classSystemEnabled: false,
         classSystemRequireCapstone: false,
         classSystemAllowLewdClasses: false,
+        classSystemSandboxBypass: false,
         classSystemGmPrompt: "",
         classSystemByChat: {},
 
@@ -728,7 +729,7 @@ You may be asked to use Markers: ((PLS)), ((B)), ((XB)), ((BDG)), ((HGT)). These
 
         fullViewSections: [],
 
-        blockOrder: ['COMBAT', 'CHARACTER', 'CLASS_SYSTEM', 'PARTY', 'INVENTORY', 'ABILITIES', 'SPELLS', 'XP', 'TIME', 'LEWD'],
+        blockOrder: ['COMBAT', 'CHARACTER', 'PARTY', 'INVENTORY', 'ABILITIES', 'SPELLS', 'XP', 'TIME', 'LEWD'],
 
         legacyDiceNaming: false,
 

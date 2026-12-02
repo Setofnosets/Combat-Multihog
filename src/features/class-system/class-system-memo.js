@@ -290,3 +290,94 @@ export function syncClassSkillsIntoMemo(memo, loadout) {
 
     return source.replace(ABILITIES_BLOCK_RX, () => rebuilt);
 }
+
+/**
+ * Extract the player character's name, class name, and level from a State Memo.
+ * Handles both standard Multihog `[CHARACTER]` headers (`Aria (Paladin): 24/24 HP`,
+ * `Korgath Iron-Hide (Dwarven Warrior, Level 3): 32/32 HP`) and key-value lines
+ * (`Name: Aria` / `Class: Paladin (Level 3)`), plus `[XP]` level fallback.
+ *
+ * @param {string} memo
+ * @returns {{ pcName: string, className: string, level: number }}
+ */
+export function extractPcIdentityFromMemo(memo) {
+    const src = String(memo || '');
+    const charMatch = src.match(/\[CHARACTER\]([\s\S]*?)\[\/CHARACTER\]/i);
+    const rawBody = charMatch ? charMatch[1] : '';
+    const body = rawBody
+        .replace(/<[^>]+>/g, '')
+        .replace(/\(\([^)]*\)\)/g, '')
+        .trim();
+
+    const cleanClassCandidate = (raw) => {
+        let cleaned = cleanText(raw);
+        // Strip leading or trailing Level decorations
+        cleaned = cleaned
+            .replace(/^(?:level|lvl|lv\.?)\s*\d+\s*[-:,·/]?\s*/i, '')
+            .replace(/\s*\((?:level|lvl|lv\.?)\s*\d+[^)]*\)\s*$/i, '')
+            .replace(/\s*(?:,|·|-|\/)?\s*(?:level|lvl|lv\.?)\s*\d+\s*$/i, '')
+            .trim();
+        // If comma-separated (e.g. "Human, Paladin" or "Paladin, Level 4"), prefer the last non-level segment or whole phrase if concise
+        if (cleaned.includes(',')) {
+            const parts = cleaned.split(',').map(p => p.trim()).filter(p => p && !/^(?:level|lvl|lv\.?)\s*\d+$/i.test(p));
+            if (parts.length) cleaned = parts[parts.length - 1];
+        }
+        // If slash-separated like "Elf / Wizard" or "Human / Battle Mage", take the class side (last non-empty segment)
+        if (/\s*\/\s*/.test(cleaned)) {
+            const parts = cleaned.split(/\s*\/\s*/).map(p => p.trim()).filter(Boolean);
+            if (parts.length >= 2) cleaned = parts[parts.length - 1];
+        }
+        if (!cleaned || /^(unknown|none|n\/a|hp|ac|pc|player|character)$/i.test(cleaned)) return '';
+        return cleaned.slice(0, 80);
+    };
+
+    let pcName = '';
+    let className = '';
+
+    if (body) {
+        const nameLine = body.match(/(?:^|\n)\s*(?:[-*+•]\s*)?Name\s*:\s*([^\n|]+)/i);
+        if (nameLine && nameLine[1]) {
+            const cand = cleanText(nameLine[1]);
+            if (cand && !/^(character|unknown|user|name)$/i.test(cand)) pcName = cand.slice(0, 60);
+        }
+
+        const classLine = body.match(/(?:^|\n)\s*(?:[-*+•]\s*)?Class\s*[:|]\s*([^\n|]+)/i);
+        if (classLine && classLine[1]) {
+            className = cleanClassCandidate(classLine[1]);
+        }
+
+        // Standard Multihog format on first non-empty line:
+        // "Aria (Paladin): 24/24 HP" or "Korgath Iron-Hide (Dwarven Warrior): 32/32 HP"
+        const firstLine = body.split(/\r?\n/).map(l => l.trim()).find(Boolean) || '';
+        const headerMatch = firstLine.match(/^(?:[-*+•]\s*)?([^(\n:]{1,60}?)\s*\(\s*([^)\n]{2,90}?)\s*\)\s*(?::|$)/);
+        if (headerMatch) {
+            const headerName = cleanText(headerMatch[1]);
+            if (!pcName && headerName && !/^(character|unknown|user|name|willpower|combat|gear|attr|saves|skills|traits|abilities|hd|status)$/i.test(headerName)) {
+                pcName = headerName.slice(0, 60);
+            }
+            if (!className) {
+                className = cleanClassCandidate(headerMatch[2]);
+            }
+        } else if (!pcName) {
+            const plainHeader = firstLine.match(/^(?:[-*+•]\s*)?([^(:\[\n]{2,50}?)\s*:\s*\d+\s*\/\s*\d+\s*HP\b/i);
+            if (plainHeader && plainHeader[1]) {
+                const headerName = cleanText(plainHeader[1]);
+                if (headerName && !/^(character|unknown|user|name)$/i.test(headerName)) {
+                    pcName = headerName.slice(0, 60);
+                }
+            }
+        }
+    }
+
+    const xpMatch = src.match(/\[XP\]([\s\S]*?)\[\/XP\]/i);
+    const levelArea = `${body}\n${xpMatch ? xpMatch[1] : ''}`;
+    const levelMatch = levelArea.match(/\b(?:Level|Lvl|Lv\.?)\s*[:.]?\s*(\d+)\b/i);
+    const level = levelMatch ? Math.max(1, parseInt(levelMatch[1], 10) || 1) : 1;
+
+    return {
+        pcName: pcName || 'Player',
+        className,
+        level,
+    };
+}
+

@@ -2659,6 +2659,12 @@ function formatValueToCurrency(totalCp, detectedCurrency) {
             ...order.filter(k => blocks[k] !== undefined),
             ...stripBenchedPartyTag(Object.keys(blocks).filter(k => !order.includes(k))).sort()
         ];
+        if (blocks['CLASS_SYSTEM'] !== undefined && !order.includes('CLASS_SYSTEM')) {
+            sorted = sorted.filter(tag => tag !== 'CLASS_SYSTEM');
+            const charPos = sorted.indexOf('CHARACTER');
+            if (charPos >= 0) sorted.splice(charPos + 1, 0, 'CLASS_SYSTEM');
+            else sorted.unshift('CLASS_SYSTEM');
+        }
         if (s.xpBarAtBottom === true && !filterTag) {
             sorted = sorted.filter(tag => tag !== 'XP');
         }
@@ -2714,10 +2720,16 @@ function formatValueToCurrency(totalCp, detectedCurrency) {
             </div>`;
         }
 
-        const customField = (getSettings().customFields || []).find(f => f.tag.toUpperCase() === tag);
+        const settings = getSettings();
+        const customField = (settings.customFields || []).find(f => f.tag.toUpperCase() === tag);
+        const isBuiltinClassSystem = tag === 'CLASS_SYSTEM' && settings.classSystemEnabled === true;
         const scriptMeta = resolveScriptCardMeta(tag);
-        const icon = customField?.icon || scriptMeta?.icon || BLOCK_ICONS[tag] || '📄';
-        const displayName = customField?.label || scriptMeta?.label || tag;
+        const icon = isBuiltinClassSystem
+            ? (BLOCK_ICONS.CLASS_SYSTEM || '🎓')
+            : (customField?.icon || scriptMeta?.icon || BLOCK_ICONS[tag] || '📄');
+        const displayName = isBuiltinClassSystem
+            ? 'Class System'
+            : (customField?.label || scriptMeta?.label || (tag === 'CLASS_SYSTEM' ? 'Class System' : tag));
         const items = blockToItems(tag, content);
         const isCollapsed = !uiOptions.bodyOnly && collapsed.has(tag);
         const isPartyCompact = tag === 'PARTY' && loadPartyCompact();
@@ -2732,7 +2744,7 @@ function formatValueToCurrency(totalCp, detectedCurrency) {
             totalValueBadge = `<span class="rt-total-value-badge" style="color: ${badgeColor}; font-weight: bold; background: ${badgeBg}; padding: 2px 8px; border-radius: 12px; border: 1px solid ${badgeBorder}; font-size: 0.85em; white-space: nowrap; text-transform: none; letter-spacing: 0;">${badgeIcon} ${items.totalValueGP}</span>`;
         }
 
-        const renderType = customField?.renderType || tag;
+        const renderType = isBuiltinClassSystem ? 'CLASS_SYSTEM' : (customField?.renderType || tag);
         const fullViewOverride = Array.isArray(uiOptions.fullViewSections)
             ? new Set(uiOptions.fullViewSections.map(value => String(value).toUpperCase()))
             : null;
@@ -2769,7 +2781,7 @@ function formatValueToCurrency(totalCp, detectedCurrency) {
             </button>
         ` : '';
 
-        const classCodexBtn = tag === 'CLASS_SYSTEM'
+        const classCodexBtn = tag === 'CLASS_SYSTEM' && (settings.classSystemEnabled === true || !customField)
             ? `<button type="button" class="rt-class-codex-btn" data-open-class-codex="1" title="Open Dynamic Class Codex">📜 Codex</button>`
             : '';
 
@@ -3041,6 +3053,12 @@ export function renderTabModeView(memo, sectionPages, questsCtx = null) {
         ...order.filter(k => blocks[k] !== undefined),
         ...stripBenchedPartyTag(Object.keys(blocks).filter(k => !order.includes(k))).sort()
     ];
+    if (blocks['CLASS_SYSTEM'] !== undefined && !order.includes('CLASS_SYSTEM')) {
+        sorted = sorted.filter(tag => tag !== 'CLASS_SYSTEM');
+        const charPos = sorted.indexOf('CHARACTER');
+        if (charPos >= 0) sorted.splice(charPos + 1, 0, 'CLASS_SYSTEM');
+        else sorted.unshift('CLASS_SYSTEM');
+    }
     if (s.xpBarAtBottom === true) {
         sorted = sorted.filter(tag => tag !== 'XP');
     }
@@ -3080,10 +3098,11 @@ export function renderTabModeView(memo, sectionPages, questsCtx = null) {
         const tag = entry.tag;
         if (tag === 'QUESTS') return { icon: BLOCK_ICONS.QUESTS || '📋', label: 'Quests' };
         const customField = (s.customFields || []).find(f => f.tag.toUpperCase() === tag);
+        const isBuiltinClassSystem = tag === 'CLASS_SYSTEM' && s.classSystemEnabled === true;
         const scriptMeta = resolveScriptCardMeta(tag);
         return {
-            icon: customField?.icon || scriptMeta?.icon || BLOCK_ICONS[tag] || '📄',
-            label: customField?.label || scriptMeta?.label || tag,
+            icon: isBuiltinClassSystem ? (BLOCK_ICONS.CLASS_SYSTEM || '🎓') : (customField?.icon || scriptMeta?.icon || BLOCK_ICONS[tag] || '📄'),
+            label: isBuiltinClassSystem ? 'Class System' : (customField?.label || scriptMeta?.label || (tag === 'CLASS_SYSTEM' ? 'Class System' : tag)),
         };
     };
 

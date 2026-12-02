@@ -39,6 +39,7 @@ import {
     completeCapstoneTrial,
     computeActiveClassLoadout,
     evaluateAmbitionStatus,
+    evaluateClassTransitionEligibility,
     setClassAmbition,
     syncClassLoadoutToRegistry,
     transitionClass,
@@ -832,4 +833,206 @@ Warrior Strike (Strike with Warrior form., 1/2 per rest)
         expect(state.ambition.status).toBe('active');
     });
 });
+
+describe('Codex transition gating, option_ready unlock, Forced Arc escape hybrids & Sandbox Mode', () => {
+    it('parses and applies option_ready / option_unlocked annotations and preserves gmReady across ambition evaluation', () => {
+        const parsed = parseClassSystemAnnotations([
+            '*(Class option ready: Shadowblade)*',
+            '*(Class option ready: Knight. Reason: Swore the royal oath)*',
+            '*(Class option unlocked: Spellblade — Arcane pact forged)*',
+        ].join('\n'));
+        expect(parsed).toHaveLength(3);
+        expect(parsed[0]).toMatchObject({ type: 'option_ready', className: 'Shadowblade', reason: '' });
+        expect(parsed[1]).toMatchObject({ type: 'option_ready', className: 'Knight', reason: 'Swore the royal oath' });
+        expect(parsed[2]).toMatchObject({ type: 'option_ready', className: 'Spellblade', reason: 'Arcane pact forged' });
+
+        const settings = makeSettings();
+        const state = createEmptyClassSystemState('chat-ready', 'Warrior');
+        applyClassSystemAnnotations(
+            state,
+            '*(Class option revealed: Knight — Promotion Path. Condition: Swear the royal oath)*',
+            settings.skillRegistry,
+        );
+        setClassAmbition(state, 'Knight', {
+            steps: [
+                { id: 'master-warrior', label: 'Master Warrior (100/100)', type: 'mechanical', rule: { kind: 'mastery', classId: 'warrior', min: 100 } },
+                { id: 'oath', label: 'Swear the royal oath', type: 'narrative', rule: null },
+            ],
+        });
+
+        // GM emits option_ready while Warrior is still 40/100: narrative step completes,
+        // Knight retains status:'ready' + gmReady:true even though mechanical step keeps Ambition active,
+        // and unknown Shadowblade is upserted into discoverables as ready!
+        applyMasteryDelta(state, 40, 'Drills');
+        const res = applyClassSystemAnnotations(
+            state,
+            '*(Class option ready: Knight. Reason: Swore the royal oath)*\n*(Class option unlocked: Shadowblade — Earned guild patronage)*',
+            settings.skillRegistry,
+        );
+        expect(res.applied).toHaveLength(2);
+        const knightPromo = state.roster.promotions.find(p => p.classId === 'knight');
+        expect(knightPromo.status).toBe('ready');
+        expect(knightPromo.gmReady).toBe(true);
+        expect(state.ambition.steps.find(s => s.id === 'oath').done).toBe(true);
+        expect(state.ambition.status).toBe('active'); // still needs 100/100 mechanical step
+
+        const shadowDisc = state.roster.discoverables.find(d => d.classId === 'shadowblade');
+        expect(shadowDisc).toMatchObject({ name: 'Shadowblade', status: 'ready', gmReady: true });
+
+        // Normalizing state preserves gmReady
+        const normalized = normalizeClassSystemState(state, 'chat-ready');
+        expect(normalized.roster.promotions.find(p => p.classId === 'knight').gmReady).toBe(true);
+        expect(normalized.roster.discoverables.find(d => d.classId === 'shadowblade').gmReady).toBe(true);
+    });
+
+    it('enforces Promotion, Hybrid, Discoverable, Re-equip, Active Combat, Forced Arc, and Sandbox Bypass rules', () => {
+        const settings = makeSettings();
+        upsertSkillClass(settings, makeClassCard('Warrior', {
+            promotionSeeds: [{ name: 'Knight', condition: 'Earn a knighthood from the Crown.' }],
+        }));
+        const state = createEmptyClassSystemState('chat-gate', 'Warrior');
+        applyClassSystemAnnotations(
+            state,
+            [
+                '*(Class option revealed: Knight — Promotion Path. Condition: Earn a knighthood from the Crown.)*',
+                '*(Potential hybrid discovered: Spellblade — combines Warrior and Wizard. Condition: Weave steel and arcane fire)*',
+                '*(Class option revealed: Rogue — Discoverable. Condition: Train with the thieves guild)*',
+            ].join('\n'),
+            settings.skillRegistry,
+        );
+
+        // 1. Promotion locked below 100/100
+        applyMasteryDelta(state, 45, 'Skirmishes');
+        const promoLocked = evaluateClassTransitionEligibility(state, { kind: 'promotion', className: 'Knight' }, { settings });
+        expect(promoLocked.allowed).toBe(false);
+        expect(promoLocked.locked).toBe(true);
+        expect(promoLocked.missingSummary).toBe('Needs Mastery 100/100 (currently 45/100)');
+
+        // 2. Hybrid locked before Adept (50/100) AND without Wizard exposure
+        const hybridLocked = evaluateClassTransitionEligibility(state, { kind: 'hybrid', className: 'Spellblade' }, { settings });
+        expect(hybridLocked.locked).toBe(true);
+        expect(hybridLocked.reasons).toEqual(expect.arrayContaining([
+            expect.stringContaining('Needs Adept mastery (50/100)'),
+            expect.stringContaining('Needs history or exposure to Wizard'),
+        ]));
+
+        // Reach Adept 55/100 and reveal Wizard exposure -> Hybrid unlocks with soft confirmation reminder!
+        applyMasteryDelta(state, 10, 'More drills');
+        applyClassSystemAnnotations(state, '*(Class option revealed: Wizard — Discoverable. Condition: Study at the tower)*', settings.skillRegistry);
+        const hybridSoft = evaluateClassTransitionEligibility(state, { kind: 'hybrid', className: 'Spellblade' }, { settings });
+        expect(hybridSoft.allowed).toBe(true);
+        expect(hybridSoft.locked).toBe(false);
+        expect(hybridSoft.softWarning).toBe('Weave steel and arcane fire');
+
+        // 3. Discoverable locked when condition exists and not ready/pinned-ready
+        const discLocked = evaluateClassTransitionEligibility(state, { kind: 'discoverable', className: 'Rogue' }, { settings });
+        expect(discLocked.locked).toBe(true);
+        expect(discLocked.missingSummary).toBe('Pin Ambition or unlock in story');
+
+        // GM option_ready unlocks Discoverable cleanly
+        applyClassSystemAnnotations(state, '*(Class option ready: Rogue. Reason: Passed the guild test)*', settings.skillRegistry);
+        const discReady = evaluateClassTransitionEligibility(state, { kind: 'discoverable', className: 'Rogue' }, { settings });
+        expect(discReady.allowed).toBe(true);
+        expect(discReady.locked).toBe(false);
+        expect(discReady.softWarning).toBe('');
+
+        // 4. Promotion at 100/100: unpinned with condition -> allowed with softWarning; pinned incomplete -> locked; pinned ready -> clean
+        completeCapstoneTrial(state, 'Mastered Warrior');
+        const promoSoft = evaluateClassTransitionEligibility(state, { kind: 'promotion', className: 'Knight' }, { settings });
+        expect(promoSoft.allowed).toBe(true);
+        expect(promoSoft.softWarning).toBe('Earn a knighthood from the Crown.');
+
+        setClassAmbition(state, 'Knight', {
+            steps: [
+                { id: 'm1', label: 'Master Warrior (100/100)', type: 'mechanical', rule: { kind: 'mastery', classId: 'warrior', min: 100 } },
+                { id: 'n1', label: 'Earn a knighthood', type: 'narrative', rule: null },
+            ],
+        });
+        const promoAmbLocked = evaluateClassTransitionEligibility(state, { kind: 'promotion', className: 'Knight' }, { settings });
+        expect(promoAmbLocked.locked).toBe(true);
+        expect(promoAmbLocked.missingSummary).toBe('Ambition incomplete (1/2)');
+
+        advanceAmbitionStep(state, 'Knighted by the Crown');
+        const promoAmbReady = evaluateClassTransitionEligibility(state, { kind: 'promotion', className: 'Knight' }, { settings });
+        expect(promoAmbReady.allowed).toBe(true);
+        expect(promoAmbReady.softWarning).toBe('');
+
+        // 5. Active Combat locks ALL manual transitions including Re-equip (via tacticalCombatByChat or live [COMBAT] memo)
+        const combatSettings = makeSettings({
+            tacticalCombatByChat: { 'chat-gate': { status: 'active' } },
+        });
+        const combatLocked = evaluateClassTransitionEligibility(state, { kind: 'reequip', className: 'Warrior' }, { settings: combatSettings });
+        expect(combatLocked.locked).toBe(true);
+        expect(combatLocked.missingSummary).toBe('Unavailable during active combat');
+
+        const memoCombatSettings = makeSettings({
+            currentMemo: '[COMBAT]\nRound 2 — Bandits attacking!\n[/COMBAT]',
+        });
+        expect(evaluateClassTransitionEligibility(state, { kind: 'reequip', className: 'Warrior' }, { settings: memoCombatSettings }).locked).toBe(true);
+
+        const dormantCombatSettings = makeSettings({
+            currentMemo: '[COMBAT]\nCOMBAT STATE: DORMANT\n[/COMBAT]',
+        });
+        expect(evaluateClassTransitionEligibility(state, { kind: 'reequip', className: 'Warrior' }, { settings: dormantCombatSettings }).allowed).toBe(true);
+
+        // 6. Forced Arc locks Re-equip & non-escape classes, while allowing a Forced-Arc Escape Hybrid!
+        transitionClass(state, {
+            type: 'forced',
+            toClassName: 'Maid',
+            cause: 'Cursed collar bound her to the manor',
+            suppressPriorTraits: true,
+        }, settings.skillRegistry);
+        applyClassSystemAnnotations(
+            state,
+            '*(Potential hybrid discovered: Warrior Maid — combines Warrior and Maid. Condition: Retain your steel within service)*',
+            settings.skillRegistry,
+        );
+
+        const reequipForced = evaluateClassTransitionEligibility(state, { kind: 'reequip', className: 'Warrior' }, { settings });
+        expect(reequipForced.locked).toBe(true);
+        expect(reequipForced.missingSummary).toContain('Locked by Forced Arc (Maid)');
+
+        const escapeHybrid = evaluateClassTransitionEligibility(state, { kind: 'hybrid', className: 'Warrior Maid' }, { settings });
+        expect(escapeHybrid.isForcedEscapeHybrid).toBe(true);
+        expect(escapeHybrid.allowed).toBe(true);
+        expect(escapeHybrid.locked).toBe(false);
+        expect(escapeHybrid.softWarning).toBe('Retain your steel within service');
+
+        // 7. Sandbox Bypass overrides EVERY hard lock AND clears soft warnings!
+        const sandboxSettings = makeSettings({
+            classSystemSandboxBypass: true,
+            tacticalCombatByChat: { 'chat-gate': { status: 'active' } },
+        });
+        const sandboxReequip = evaluateClassTransitionEligibility(state, { kind: 'reequip', className: 'Warrior' }, { settings: sandboxSettings });
+        expect(sandboxReequip.allowed).toBe(true);
+        expect(sandboxReequip.locked).toBe(false);
+        expect(sandboxReequip.bypassActive).toBe(true);
+        expect(sandboxReequip.softWarning).toBe('');
+
+        const sandboxHybrid = evaluateClassTransitionEligibility(state, { kind: 'hybrid', className: 'Warrior Maid' }, { settings: { classSystemSandboxBypass: true } });
+        expect(sandboxHybrid.allowed).toBe(true);
+        expect(sandboxHybrid.bypassActive).toBe(true);
+        expect(sandboxHybrid.softWarning).toBe('');
+    });
+
+    it('documents option_ready in GM prompt and injects Forced Arc Hybrid Opportunity nudge only when prior mastery >= 25', () => {
+        expect(DEFAULT_CLASS_SYSTEM_GM_PROMPT).toContain('Class option ready');
+
+        const stateLow = createEmptyClassSystemState('chat-fa-low', 'Warrior');
+        applyMasteryDelta(stateLow, 15, 'Brief training');
+        transitionClass(stateLow, { type: 'forced', toClassName: 'Maid', cause: 'Curse' });
+        const promptLow = buildClassSystemGmSection({ classSystemEnabled: true }, stateLow);
+        expect(promptLow).toContain('Forced Class Arc Active: Maid');
+        expect(promptLow).not.toContain('Forced Arc Hybrid Opportunity');
+
+        const stateHigh = createEmptyClassSystemState('chat-fa-high', 'Warrior');
+        applyMasteryDelta(stateHigh, 60, 'Veteran campaign');
+        transitionClass(stateHigh, { type: 'forced', toClassName: 'Maid', cause: 'Curse' });
+        const promptHigh = buildClassSystemGmSection({ classSystemEnabled: true }, stateHigh);
+        expect(promptHigh).toContain('Forced Arc Hybrid Opportunity');
+        expect(promptHigh).toContain('60/100 in Warrior');
+        expect(promptHigh).toContain('combines Warrior and Maid');
+    });
+});
+
 

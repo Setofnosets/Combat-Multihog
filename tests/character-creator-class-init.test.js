@@ -105,4 +105,34 @@ describe('Character Creator Dynamic Class System auto-initialization', () => {
         expect(skipped.skipped).toBe(true);
         expect(getClassSystemState(mockState.settings, 'chat-other')).toBeNull();
     });
+
+    it('extracts starting class from standard Multihog [CHARACTER] header format (Name (Class): HP) without needing a Class: line', async () => {
+        mockState.settings = {
+            classSystemEnabled: true,
+            classSystemAllowLewdClasses: false,
+            chatLinkEnabled: false,
+            currentMemo: [
+                '[CHARACTER]',
+                'Korgath Iron-Hide (Dwarven Warrior): 32/32 HP',
+                'Willpower: 12/12',
+                '[/CHARACTER]',
+                '[ABILITIES]',
+                '[/ABILITIES]',
+            ].join('\n'),
+            skillRegistry: { version: 2, entries: {}, classes: {} },
+            classSystemByChat: {},
+        };
+
+        const res = await initializeClassSystemForNewCharacter({
+            settings: mockState.settings,
+            chatId: 'chat-multihog-header',
+            canCommit: () => true,
+        });
+
+        expect(res.ok).toBe(true);
+        expect(res.className).toBe('Dwarven Warrior');
+        expect(findSkillClass(mockState.settings, 'Dwarven Warrior')?.compiled).toBe(true);
+        expect(mockState.settings.currentMemo).toContain('[CLASS_SYSTEM]');
+        expect(mockState.settings.currentMemo).toContain('Active Class: ((BADGE)) Dwarven Warrior (Novice)');
+    });
 });

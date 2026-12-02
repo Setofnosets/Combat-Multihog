@@ -33,6 +33,7 @@ import {
 import { syncClassLoadoutToRegistry } from './src/features/class-system/class-system-engine.js';
 import {
     buildClassSystemMemoBlock,
+    extractPcIdentityFromMemo,
     replaceClassSystemBlock,
     syncClassSkillsIntoMemo,
 } from './src/features/class-system/class-system-memo.js';
@@ -61,32 +62,6 @@ function assertDirectPromptOwned(result, label = 'Character generation') {
     throw new Error(result?.message || `${label} failed — State Model returned no character sheet. Check your API connection.`);
 }
 
-function extractStartingClassFromMemo(memo) {
-    const src = String(memo || '');
-    const charMatch = src.match(/\[CHARACTER\]([\s\S]*?)\[\/CHARACTER\]/i);
-    if (!charMatch) return '';
-    const body = charMatch[1].replace(/<[^>]+>/g, '').trim();
-    const classLine = body.match(/(?:^|\n)\s*(?:-\s*)?Class\s*[:|]\s*([^\n|\[\(<]+)/i);
-    if (classLine && classLine[1]) {
-        const cleaned = classLine[1]
-            .replace(/\(\([^)]*\)\)/g, '')
-            .replace(/\s*\((?:level|lvl|lv\.?)\s*\d+[^)]*\)\s*$/i, '')
-            .replace(/\s+(?:level|lvl|lv\.?)\s*\d+\s*$/i, '')
-            .trim();
-        if (cleaned && !/^(unknown|none|n\/a)$/i.test(cleaned)) return cleaned;
-    }
-    const firstLine = body.split('\n')[0]?.trim() || '';
-    const paren = firstLine.match(/^[^(\n:]{1,60}\(\s*([^)\n]{2,80}?)\s*\)\s*:/);
-    if (paren && paren[1]) {
-        const cleaned = paren[1]
-            .replace(/^(?:level|lvl|lv\.?)\s*\d+\s+/i, '')
-            .replace(/\s*(?:,|·|-)?\s*(?:level|lvl|lv\.?)\s*\d+$/i, '')
-            .trim();
-        if (cleaned && !/^(unknown|none|n\/a)$/i.test(cleaned)) return cleaned;
-    }
-    return '';
-}
-
 /**
  * Seed Dynamic Class System state and auto-compile the starting Class Card
  * immediately after character creation (both Quick Start and full creator).
@@ -113,12 +88,13 @@ export async function initializeClassSystemForNewCharacter(opts = {}) {
     }
 
     const memo = String(settings.currentMemo || '');
-    const className = extractStartingClassFromMemo(memo) || String(opts.fallbackClassName || '').trim();
+    const parsedIdentity = extractPcIdentityFromMemo(memo);
+    const className = parsedIdentity.className || String(opts.fallbackClassName || '').trim();
     if (!className) {
         return { ok: false, skipped: true };
     }
 
-    const ownerName = String(opts.charName || '').trim() || 'Player';
+    const ownerName = String(opts.charName || '').trim() || parsedIdentity.pcName || 'Player';
     const owners = [{ type: 'character', name: ownerName }];
     const registry = ensureSkillRegistry(settings);
 
@@ -1695,6 +1671,22 @@ ${worldCtx}`;
             throw new Error('PC Import stopped because the active chat changed or the request was cancelled.');
         }
         importSucceeded = true;
+
+        if (s.classSystemEnabled === true && ownsChat()) {
+            try {
+                await initializeClassSystemForNewCharacter({
+                    settings: s,
+                    chatId: passChatId,
+                    canCommit: ownsChat,
+                    charName: extractCharNameFromMemo(s.currentMemo) || name,
+                });
+            } catch (csErr) {
+                console.warn('[PC Import] Class System init failed (non-fatal):', csErr);
+            }
+            if (!ownsChat()) {
+                throw new Error('PC Import stopped because the active chat changed or the request was cancelled.');
+            }
+        }
 
         // Sync the card's avatar as the PC portrait globally so both the State Tracker
         // and Campaign Records immediately reflect the newly imported character's image.
