@@ -1426,14 +1426,49 @@ function getSettingsInternal(extensionSettings) {
         s.combatBalancePacingMigratedV1 = true;
     }
 
-    // One-shot insertion of CLASS_SYSTEM into blockOrder right after CHARACTER
-    // so enabling the Dynamic Class System renders its card in the natural slot.
-    if (!s.classSystemBlockOrderMigrated) {
-        if (Array.isArray(s.blockOrder) && !s.blockOrder.includes('CLASS_SYSTEM')) {
-            const charIdx = s.blockOrder.indexOf('CHARACTER');
-            if (charIdx >= 0) s.blockOrder.splice(charIdx + 1, 0, 'CLASS_SYSTEM');
-            else s.blockOrder.push('CLASS_SYSTEM');
+    // One-shot cleanup for any runaway CLASS_SYSTEM_1 / CLASS_SYSTEM_1_1 clones
+    // created when CLASS_SYSTEM briefly lived in BLOCK_ORDER alongside a user's
+    // pre-existing custom CLASS_SYSTEM Game System module.
+    if (!s.classSystemDuplicateTagCleanupV1) {
+        const isRunawayClone = (tag) => /^CLASS_SYSTEM(?:_\d+)+$/i.test(String(tag || '').trim());
+        const stripClones = (arr) => (Array.isArray(arr)
+            ? arr.filter(item => !isRunawayClone(typeof item === 'string' ? item : item?.tag))
+            : arr);
+
+        if (Array.isArray(s.customFields)) s.customFields = stripClones(s.customFields);
+        if (Array.isArray(s.trackerModuleDatabase)) s.trackerModuleDatabase = stripClones(s.trackerModuleDatabase);
+
+        const hasCustomClassSystem = (Array.isArray(s.customFields) && s.customFields.some(f => String(f?.tag || '').trim().toUpperCase() === 'CLASS_SYSTEM'))
+            || (Array.isArray(s.trackerModuleDatabase) && s.trackerModuleDatabase.some(f => String(f?.tag || '').trim().toUpperCase() === 'CLASS_SYSTEM'));
+
+        const cleanOrder = (order) => {
+            if (!Array.isArray(order)) return order;
+            return order.filter(tag => {
+                const upper = String(tag || '').trim().toUpperCase();
+                if (isRunawayClone(upper)) return false;
+                if (upper === 'CLASS_SYSTEM' && !hasCustomClassSystem) return false;
+                return true;
+            });
+        };
+
+        if (Array.isArray(s.blockOrder)) s.blockOrder = cleanOrder(s.blockOrder);
+        if (s.chatStates && typeof s.chatStates === 'object') {
+            for (const snap of Object.values(s.chatStates)) {
+                if (!snap || typeof snap !== 'object') continue;
+                if (Array.isArray(snap.customFields)) snap.customFields = stripClones(snap.customFields);
+                if (Array.isArray(snap.blockOrder)) snap.blockOrder = cleanOrder(snap.blockOrder);
+                if (snap.setup && typeof snap.setup === 'object') {
+                    if (Array.isArray(snap.setup.customFields)) snap.setup.customFields = stripClones(snap.setup.customFields);
+                    if (Array.isArray(snap.setup.blockOrder)) snap.setup.blockOrder = cleanOrder(snap.setup.blockOrder);
+                    if (snap.setup.customFieldStates && typeof snap.setup.customFieldStates === 'object') {
+                        for (const key of Object.keys(snap.setup.customFieldStates)) {
+                            if (isRunawayClone(key)) delete snap.setup.customFieldStates[key];
+                        }
+                    }
+                }
+            }
         }
+        s.classSystemDuplicateTagCleanupV1 = true;
         s.classSystemBlockOrderMigrated = true;
     }
 

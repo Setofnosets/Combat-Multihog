@@ -5,7 +5,7 @@ import { createEmptySkillRegistry } from './src/features/skill-registry/skill-re
 import { buildDirectPromptSystemPrompt, DIRECT_PROMPT_SYSTEM_MODES } from './src/state/direct-prompt-system.js';
 import { diffTextLines, diffHasChanges } from './prompt-diff.js';
 import { sendStateRequest, fetchOllamaModels, fetchOpenAIModels, testOpenAIConnection, getConnectionProfiles, getCurrentCompletionPreset, setCompletionPreset, syncCombatProfile, resetCombatProfileOverride, isCombatEngaged } from './llm-client.js';
-import { getDiceToolName, getDiceCommandName, getDiceCommandAliases, doDiceRoll, registerDiceFunctionTool, syncLocationMappingRuntime, syncDiceFunctionToolForRngContext, registerDiceSlashCommand, installInterceptor, getNarrativeBlocks, onGenerationStarted, onGenerationEnded, onMapArchitectAssistantMessage, handleRelationshipSwipeChange, applyStateTrackerRelationshipCommands, resetRouterTick, getRouterTick, getMapUpdaterTick, resetRouterAutoTick, getRouterSchedulerInternals, makeRngQueue, buildRngBlock, RNG_QUEUE_LEN, syncTacticalCombatToolRegistration, syncTraditionalCombatToolRegistration, syncLewdCombatToolRegistration, ensureChatClassSystemState, extractPcClassAndLevelFromMemo, syncClassSystemIntoMemoAndPersist } from './narrative-hooks.js';
+import { getDiceToolName, getDiceCommandName, getDiceCommandAliases, doDiceRoll, registerDiceFunctionTool, syncLocationMappingRuntime, syncDiceFunctionToolForRngContext, registerDiceSlashCommand, installInterceptor, getNarrativeBlocks, onGenerationStarted, onGenerationEnded, onMapArchitectAssistantMessage, handleRelationshipSwipeChange, applyStateTrackerRelationshipCommands, resetRouterTick, getRouterTick, getMapUpdaterTick, resetRouterAutoTick, getRouterSchedulerInternals, makeRngQueue, buildRngBlock, RNG_QUEUE_LEN, syncTacticalCombatToolRegistration, syncTraditionalCombatToolRegistration, syncLewdCombatToolRegistration, ensureChatClassSystemState, extractPcClassAndLevelFromMemo, syncClassSystemIntoMemoAndPersist, bootstrapClassSystemForActiveChat, scheduleMissingClassCompilations } from './narrative-hooks.js';
 import { deduplicateMemo, mergeMemo, computeDelta, escapeHtml, escapeRegex, highlightParens, cleanToolCallMessage, cleanMessageContent, getLastUserAction, buildLorebookContext, buildModulesInstructionText, buildModuleFormatInstruction, parseQuestsFromMemo, syncQuestsFromMemo, syncQuestsToMemo, writeQuestsToMemo, getQuestMood, extractCurrentTimeStr, stripArchivedQuestsFromMemo, stripCompletedQuestsFromMemo, applyQuestSyncAndStripMemo, isArchivedQuestStatus, removeArchivedQuest, parseInWorldTime, formatInWorldTime, sanitizeLorebookRecordContent, memoForTrackerContext, memoForGmContext } from './memo-processor.js';
 import { renderSubFieldByRule, tryRenderMarker, renderCustomBlockLine, stripMemoHtml, escapeHtmlWithColor, parseMemoBlocks, getPageSize, loadCollapsed, saveCollapsed, loadDetached, saveDetached, loadPartyCompact, savePartyCompact, blockToItems, renderMemoAsCards, renderTabModeView, renderBottomXpBar, renderQuestLog, renderLorebookTerminal, loadActiveTab, saveActiveTab, getTimeOfDayInfo, renderDayNightBadge, MARKER_TYPE_MAP, getMarkerLibraryKeys, loadBenchedExpanded, saveBenchedExpanded } from './renderer.js';
 import { unregisterLogQuestTool, checkQuestDeadlines, renderQuestsAsPlainText } from './quests.js';
@@ -113,6 +113,7 @@ import {
     applyCombatMasteryTick,
     applyLevelUpMasteryTick,
 } from './src/features/class-system/class-system-engine.js';
+import { stripClassSystemBlock } from './src/features/class-system/class-system-memo.js';
 import { ensureSkillRegistry } from './src/features/skill-registry/skill-registry.js';
 import { mirrorSkillRegistryToLorebook } from './src/features/skill-registry/skill-lorebook.js';
 import { applyLewdCombatTrigger } from './src/features/lewd-combat/lewd-combat-trigger.js';
@@ -2785,6 +2786,9 @@ async function onChatChanged(newChatId) {
         try { syncCombatModeSettingsUi({ settings: s }); } catch (error) { console.warn('[RPG Tracker] Combat mode settings refresh skipped:', error); }
         try { syncLewdCombatSettingsUi(s); } catch (error) { console.warn('[RPG Tracker] Lewd Combat settings refresh skipped:', error); }
         try { syncClassSystemSettingsUi(getClassSystemUiDeps()); } catch (error) { console.warn('[RPG Tracker] Class System settings refresh skipped:', error); }
+        if (s.classSystemEnabled === true) {
+            try { bootstrapClassSystemForActiveChat(s, resolvedId, { save: false }); } catch (_) { /* boot */ }
+        }
         try { syncCombatHeaderButton(); } catch (_) { /* boot */ }
         try { void onScriptChatChanged(); } catch (error) { console.warn('[RPG Tracker] Game Scripts chat refresh skipped:', error); }
         try { refreshScriptsUi(); } catch (_) { /* boot */ }
@@ -3072,6 +3076,9 @@ async function onChatChanged(newChatId) {
     try { void onScriptChatChanged(); } catch (error) { console.warn('[RPG Tracker] Game Scripts post-load sync skipped:', error); }
     try { refreshScriptsUi(); } catch (_) { /* boot */ }
     try { syncClassSystemSettingsUi(getClassSystemUiDeps()); } catch (_) { /* boot */ }
+    if (s.classSystemEnabled === true) {
+        try { bootstrapClassSystemForActiveChat(s, resolvedId, { save: false }); } catch (_) { /* boot */ }
+    }
     if (migratedPortraitScope) void saveSettings(true);
 
     // Persist only after the arriving partition has been projected. Saving the
@@ -3463,6 +3470,7 @@ async function runStateModelPass(narrativeOutput, isFullContext = false, overrid
                             );
                         }
                         syncClassSystemIntoMemoAndPersist(settings, passChatId, csState, { save: false, updateUi: false });
+                        scheduleMissingClassCompilations(settings, passChatId, csState, narrativeOutput || settings.currentMemo);
                     }
                 } catch (csErr) {
                     console.warn('[RPG Tracker] Class System memo sync failed:', csErr);
@@ -3748,6 +3756,27 @@ function getClassSystemUiDeps() {
         renderTracker: () => {
             if (typeof syncMemoView === 'function') syncMemoView();
             if (typeof refreshRenderedView === 'function') refreshRenderedView();
+        },
+        onStateChanged: ({ settings, reason } = {}) => {
+            if (reason !== 'toggle_enabled') return;
+            const s = settings || getSettings();
+            const chatId = getActiveChatId();
+            if (!s || !chatId) return;
+            if (s.classSystemEnabled === true) {
+                bootstrapClassSystemForActiveChat(s, chatId, { forceSync: true });
+            } else {
+                const hasEnabledCustom = (s.customFields || []).some(
+                    f => f?.enabled && String(f?.tag || '').trim().toUpperCase() === 'CLASS_SYSTEM',
+                );
+                if (!hasEnabledCustom && /\[CLASS_SYSTEM\]/i.test(String(s.currentMemo || ''))) {
+                    s.currentMemo = stripClassSystemBlock(s.currentMemo);
+                    if (typeof updateUIMemo === 'function') updateUIMemo(s.currentMemo);
+                    if (typeof syncMemoView === 'function') syncMemoView();
+                    if (typeof refreshRenderedView === 'function') refreshRenderedView();
+                    void saveSettings();
+                    if (s.chatLinkEnabled) saveChatState(chatId);
+                }
+            }
         },
         mirrorSkillRegistryToLorebook,
     };

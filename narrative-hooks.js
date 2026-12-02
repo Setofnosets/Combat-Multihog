@@ -61,6 +61,7 @@ import {
 } from './src/features/class-system/class-system-engine.js';
 import {
     buildClassSystemMemoBlock,
+    extractPcIdentityFromMemo,
     replaceClassSystemBlock,
     syncClassSkillsIntoMemo,
 } from './src/features/class-system/class-system-memo.js';
@@ -2799,18 +2800,7 @@ export function isClassesOocCommand(text) {
  * @returns {{ className: string, level: number, pcName: string }}
  */
 export function extractPcClassAndLevelFromMemo(memo) {
-    const src = String(memo || '');
-    const charMatch = src.match(/\[CHARACTER\]([\s\S]*?)\[\/CHARACTER\]/i);
-    const body = charMatch ? charMatch[1] : src;
-    const classMatch = body.match(/^\s*Class\s*:\s*([^\n|]+)/im);
-    const levelMatch = body.match(/\b(?:Level|Lvl|Lv\.?)\s*[:.]?\s*(\d+)/i);
-    const nameMatch = body.match(/^\s*Name\s*:\s*([^\n|]+)/im);
-    let className = classMatch ? classMatch[1].replace(/\(\([^)]*\)\)/g, '').trim() : '';
-    // Strip trailing "(Level N)" or "Lv. 3" decorations from the Class field
-    className = className.replace(/\s*\((?:level|lvl|lv\.?)\s*\d+[^)]*\)\s*$/i, '').replace(/\s+(?:level|lvl|lv\.?)\s*\d+\s*$/i, '').trim();
-    const level = levelMatch ? Math.max(1, parseInt(levelMatch[1], 10) || 1) : 1;
-    const pcName = nameMatch ? nameMatch[1].replace(/\(\([^)]*\)\)/g, '').trim() : 'Player';
-    return { className, level, pcName };
+    return extractPcIdentityFromMemo(memo);
 }
 
 /**
@@ -2830,6 +2820,34 @@ export function ensureChatClassSystemState(settings, chatId) {
         setClassSystemState(settings, chatId, state);
     }
     return state;
+}
+
+/**
+ * Immediately seed `[CLASS_SYSTEM]` for the active chat from `[CHARACTER]`
+ * (if not yet present), display it on the State Tracker, and trigger
+ * non-blocking Class Card / Ambition / Companion compilation.
+ *
+ * @param {object} settings
+ * @param {string} chatId
+ * @param {{ save?: boolean, updateUi?: boolean, recentNarrative?: string }} [options]
+ * @returns {{ ok: boolean, state: object|null }}
+ */
+export function bootstrapClassSystemForActiveChat(settings, chatId, options = {}) {
+    if (!settings || settings.classSystemEnabled !== true || !chatId) {
+        return { ok: false, state: null };
+    }
+    const state = ensureChatClassSystemState(settings, chatId);
+    if (!state) return { ok: false, state: null };
+    const memo = String(settings.currentMemo || '');
+    const needsMemoSync = !/\[CLASS_SYSTEM\]/i.test(memo) || options.forceSync === true;
+    if (needsMemoSync) {
+        syncClassSystemIntoMemoAndPersist(settings, chatId, state, {
+            save: options.save !== false,
+            updateUi: options.updateUi !== false,
+        });
+    }
+    scheduleMissingClassCompilations(settings, chatId, state, options.recentNarrative || memo);
+    return { ok: true, state };
 }
 
 /**
@@ -2898,7 +2916,7 @@ function extractPartyCompanionsFromMemo(memo) {
  * @param {object} state
  * @param {string} recentNarrative
  */
-function scheduleMissingClassCompilations(settings, chatId, state, recentNarrative = '') {
+export function scheduleMissingClassCompilations(settings, chatId, state, recentNarrative = '') {
     if (!settings || settings.classSystemEnabled !== true || !chatId || !state) return;
     const registry = ensureSkillRegistry(settings);
     const activeExisting = state.activeClassName

@@ -73,7 +73,7 @@ describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Clas
         expect(defaults.classSystemEnabled).toBe(false);
         expect(defaults.classSystemRequireCapstone).toBe(false);
         expect(defaults.classSystemAllowLewdClasses).toBe(false);
-        expect(defaults.blockOrder).toContain('CLASS_SYSTEM');
+        expect(defaults.blockOrder).not.toContain('CLASS_SYSTEM');
 
         const fresh = getSettings();
         expect(fresh.tacticalCombatTurnStyle).toBe('initiative');
@@ -81,7 +81,7 @@ describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Clas
         expect(fresh.classSystemEnabled).toBe(false);
     });
 
-    it('preserves existing users tacticalCombatTurnStyle and user-edited prompts while refreshing unmodified shipped legacy prompts', () => {
+    it('preserves existing users tacticalCombatTurnStyle and user-edited prompts while cleaning up runaway CLASS_SYSTEM_1 clones', () => {
         testExtensionSettings.rpg_tracker = {
             settingsVersion: '2026.8.80',
             tacticalCombatEnabled: true,
@@ -91,15 +91,46 @@ describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Clas
             tacticalCombatEncounterPrompt: '1. Enemy count: 2-6. Match the party.\n2. Stats: HP 8-60, AC 11-19.',
             // User-customized traditional encounter prompt (must NOT be overwritten!)
             traditionalCombatEncounterPrompt: 'My custom homebrew grimdark encounter prompt.',
-            blockOrder: ['COMBAT', 'CHARACTER', 'PARTY'],
+            blockOrder: ['COMBAT', 'CHARACTER', 'CLASS_SYSTEM', 'CLASS_SYSTEM_1', 'CLASS_SYSTEM_1_1', 'PARTY'],
+            customFields: [
+                { tag: 'CLASS_SYSTEM', label: 'Class System', enabled: true },
+                { tag: 'CLASS_SYSTEM_1', label: 'Class System', enabled: false },
+                { tag: 'CLASS_SYSTEM_1_1', label: 'Class System', enabled: false },
+                { tag: 'CLASS_SYSTEM_1_1_1', label: 'Class System', enabled: false },
+                { tag: 'CORRUPTION', label: 'Corruption', enabled: true },
+            ],
+            trackerModuleDatabase: [
+                { tag: 'CLASS_SYSTEM', label: 'Class System' },
+                { tag: 'CLASS_SYSTEM_1', label: 'Class System' },
+                { tag: 'CLASS_SYSTEM_1_1', label: 'Class System' },
+                { tag: 'CORRUPTION', label: 'Corruption' },
+            ],
+            chatStates: {
+                'chat-1': {
+                    setup: {
+                        blockOrder: ['COMBAT', 'CHARACTER', 'CLASS_SYSTEM_1', 'CLASS_SYSTEM_1_1'],
+                        customFieldStates: {
+                            CLASS_SYSTEM: true,
+                            CLASS_SYSTEM_1: false,
+                            CLASS_SYSTEM_1_1: false,
+                        },
+                    },
+                },
+            },
         };
 
         const migrated = getSettings();
         expect(migrated.tacticalCombatTurnStyle).toBe('phase');
         expect(migrated.tacticalCombatEncounterPrompt).not.toContain('Enemy count: 2-6');
         expect(migrated.traditionalCombatEncounterPrompt).toBe('My custom homebrew grimdark encounter prompt.');
-        expect(migrated.blockOrder).toEqual(['COMBAT', 'CHARACTER', 'CLASS_SYSTEM', 'PARTY']);
         expect(migrated.combatBalancePacingMigratedV1).toBe(true);
+        expect(migrated.classSystemDuplicateTagCleanupV1).toBe(true);
+        // Runaway clones stripped across customFields, trackerModuleDatabase, blockOrder, and chatStates
+        expect(migrated.customFields.map(f => f.tag)).toEqual(['CLASS_SYSTEM', 'CORRUPTION']);
+        expect(migrated.trackerModuleDatabase.map(f => f.tag)).toEqual(['CLASS_SYSTEM', 'CORRUPTION']);
+        expect(migrated.blockOrder).toEqual(['COMBAT', 'CHARACTER', 'CLASS_SYSTEM', 'PARTY']);
+        expect(migrated.chatStates['chat-1'].setup.blockOrder).toEqual(['COMBAT', 'CHARACTER']);
+        expect(Object.keys(migrated.chatStates['chat-1'].setup.customFieldStates)).toEqual(['CLASS_SYSTEM']);
     });
 
     it('keeps classSystemAllowLewdClasses completely independent of lewdCombatEnabled', () => {
@@ -152,24 +183,53 @@ describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Clas
         expect(html).toContain('Win a duel at sunrise');
     });
 
-    it('detects CLASSES OOC command and parses PC class/level from [CHARACTER] memo', () => {
+    it('detects CLASSES OOC command and parses PC class/level from both Multihog header and key-value [CHARACTER] memos', () => {
         expect(isClassesOocCommand('CLASSES')).toBe(true);
         expect(isClassesOocCommand('/classes')).toBe(true);
         expect(isClassesOocCommand('I walk into the tavern.')).toBe(false);
 
-        const parsed = extractPcClassAndLevelFromMemo('[CHARACTER]\nName: Aria\nClass: Battle-Mage (Level 5)\nHP: 34/34\n[/CHARACTER]');
-        expect(parsed.className).toBe('Battle-Mage');
-        expect(parsed.level).toBe(5);
-        expect(parsed.pcName).toBe('Aria');
+        const kvParsed = extractPcClassAndLevelFromMemo('[CHARACTER]\nName: Aria\nClass: Battle-Mage (Level 5)\nHP: 34/34\n[/CHARACTER]');
+        expect(kvParsed.className).toBe('Battle-Mage');
+        expect(kvParsed.level).toBe(5);
+        expect(kvParsed.pcName).toBe('Aria');
+
+        const multihogParsed = extractPcClassAndLevelFromMemo(
+            '[CHARACTER]\nKorgath Iron-Hide (Dwarven Warrior): 32/32 HP\nWillpower: 12/12\n[/CHARACTER]\n[XP]\nLevel 3 (450/900)\n[/XP]',
+        );
+        expect(multihogParsed.pcName).toBe('Korgath Iron-Hide');
+        expect(multihogParsed.className).toBe('Dwarven Warrior');
+        expect(multihogParsed.level).toBe(3);
+
+        const slashParsed = extractPcClassAndLevelFromMemo(
+            '[CHARACTER]\nLyra (High Elf / Shadowblade, Lv. 4): 28/28 HP\n[/CHARACTER]',
+        );
+        expect(slashParsed.pcName).toBe('Lyra');
+        expect(slashParsed.className).toBe('Shadowblade');
+        expect(slashParsed.level).toBe(4);
     });
 
-    it('renders Codex header button on the [CLASS_SYSTEM] tracker card', () => {
-        const memo = `[CLASS_SYSTEM]
+    it('renders [CLASS_SYSTEM] card right after [CHARACTER] with Codex button even though CLASS_SYSTEM is not in BLOCK_ORDER', () => {
+        testExtensionSettings.rpg_tracker = { classSystemEnabled: true };
+        const memo = `[CHARACTER]
+Aria (Warrior): 28/28 HP
+[/CHARACTER]
+[INVENTORY]
+- Longsword
+[/INVENTORY]
+[CLASS_SYSTEM]
 Active Class: ((BADGE)) Warrior (Apprentice)
 Mastery: ((XPBAR)) 30/100
 [/CLASS_SYSTEM]`;
-        const html = renderMemoAsCards(memo, 'CLASS_SYSTEM');
+        const html = renderMemoAsCards(memo, null, {});
         expect(html).toContain('data-open-class-codex');
         expect(html).toContain('Codex');
+        expect(html).toContain('Class System');
+        // Positioned after CHARACTER and before INVENTORY
+        const charIdx = html.indexOf('data-tag="CHARACTER"');
+        const classIdx = html.indexOf('data-tag="CLASS_SYSTEM"');
+        const invIdx = html.indexOf('data-tag="INVENTORY"');
+        expect(charIdx).toBeGreaterThan(-1);
+        expect(classIdx).toBeGreaterThan(charIdx);
+        expect(invIdx).toBeGreaterThan(classIdx);
     });
 });

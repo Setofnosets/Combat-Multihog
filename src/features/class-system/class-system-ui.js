@@ -36,6 +36,7 @@ import {
 } from './class-system-compiler.js';
 import {
     buildClassSystemMemoBlock,
+    extractPcIdentityFromMemo,
     replaceClassSystemBlock,
     syncClassSkillsIntoMemo,
 } from './class-system-memo.js';
@@ -757,51 +758,16 @@ function ensureFallbackStyles() {
 }
 
 function extractOwnerNameFromMemo(memo) {
-    const source = String(memo || '');
-    const block = source.match(/\[CHARACTER\]([\s\S]*?)\[\/CHARACTER\]/i);
-    if (block) {
-        const firstLine = block[1].replace(/<[^>]+>/g, '').trim().split('\n')[0]?.trim() || '';
-        const match = firstLine.match(/^([^(:\[\n]{2,50}?)(?:\s*\(|\s*:)/);
-        if (match && match[1]) {
-            const candidate = match[1].trim();
-            if (candidate && !/^(character|unknown|user|name)$/i.test(candidate)) return candidate;
-        }
-    }
-    return 'Player';
+    return extractPcIdentityFromMemo(memo).pcName || 'Player';
 }
 
 function extractLevelFromMemo(memo) {
-    const source = String(memo || '');
-    const xpBlock = source.match(/\[XP\]([\s\S]*?)\[\/XP\]/i);
-    const searchArea = xpBlock ? xpBlock[1] : source;
-    const match = searchArea.match(/\b(?:Level|Lv\.?|Lvl)\s*(\d+)\b/i);
-    if (!match) return undefined;
-    const lvl = parseInt(match[1], 10);
+    const lvl = extractPcIdentityFromMemo(memo).level;
     return Number.isFinite(lvl) && lvl > 0 ? lvl : undefined;
 }
 
 function extractClassFromMemo(memo) {
-    const source = String(memo || '');
-    const block = source.match(/\[CHARACTER\]([\s\S]*?)\[\/CHARACTER\]/i);
-    if (!block) return '';
-    const body = block[1].replace(/<[^>]+>/g, '').trim();
-    const classLine = body.match(/(?:^|\n)\s*(?:-\s*)?Class\s*[:|]\s*([^\n|\[\(<]+)/i);
-    if (classLine && classLine[1]) {
-        const candidate = cleanStr(classLine[1], 80);
-        if (candidate && !/^(unknown|none|n\/a)$/i.test(candidate)) return candidate;
-    }
-    const firstLine = body.split('\n')[0]?.trim() || '';
-    const paren = firstLine.match(/^[^(\n:]{1,60}\(\s*([^)\n]{2,80}?)\s*\)\s*:/);
-    if (paren && paren[1]) {
-        const cleaned = cleanStr(
-            paren[1]
-                .replace(/^(?:level|lvl|lv\.?)\s*\d+\s+/i, '')
-                .replace(/\s*(?:,|·|-)?\s*(?:level|lvl|lv\.?)\s*\d+$/i, ''),
-            80,
-        );
-        if (cleaned && !/^(unknown|none|n\/a)$/i.test(cleaned)) return cleaned;
-    }
-    return '';
+    return extractPcIdentityFromMemo(memo).className || '';
 }
 
 function seedPromotionsFromCard(state, classCard) {

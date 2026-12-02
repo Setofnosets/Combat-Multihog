@@ -238,7 +238,7 @@ If the party is traveling through a dangerous area, you can narrate enemy encoun
         expect(scalingHint).toContain('max 3 attacks per round');
 
         expect(BLOCK_ICONS.CLASS_SYSTEM).toBe('🎓');
-        expect(BLOCK_ORDER.indexOf('CLASS_SYSTEM')).toBe(BLOCK_ORDER.indexOf('CHARACTER') + 1);
+        expect(BLOCK_ORDER).not.toContain('CLASS_SYSTEM');
         expect(BLOCK_ORDER[BLOCK_ORDER.length - 1]).toBe('LEWD');
         expect(NO_PAGINATE.has('CLASS_SYSTEM')).toBe(true);
         expect(DEFAULT_STOCK_PROMPTS.class_system).toContain('[CLASS_SYSTEM]');
