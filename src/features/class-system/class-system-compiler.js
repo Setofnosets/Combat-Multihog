@@ -13,8 +13,10 @@ import { CLASS_KINDS } from './class-system-constants.js';
 import {
     AMBITION_STEPS_JSON_SCHEMA,
     CLASS_CARD_JSON_SCHEMA,
+    CLASS_DISCOVERY_JSON_SCHEMA,
     DEFAULT_AMBITION_COMPILER_PROMPT,
     DEFAULT_CLASS_COMPILER_PROMPT,
+    DEFAULT_CLASS_DISCOVERY_PROMPT,
 } from './class-system-prompts.js';
 import {
     findSkillClass,
@@ -23,7 +25,7 @@ import {
     slugifySkill,
     upsertSkillClass,
 } from '../skill-registry/skill-registry.js';
-import { loadClassCodexLorebooks } from './class-system-lorebooks.js';
+import { extractClassLorebookHints, loadClassCodexLorebooks } from './class-system-lorebooks.js';
 
 const MAX_COMPILER_RETRIES = 1;
 const VALID_RULE_KINDS = new Set(['mastery', 'level', 'mastered_count', 'has_class']);
@@ -844,3 +846,497 @@ export async function compilePartyCompanionClasses(partyUnits = [], context = {}
 
     return { compiled, cached, skipped };
 }
+
+const LEWD_DISCOVERY_RE = /\b(succubus|incubus|seductress|temptress|courtesan|harlot|concubine|maid|thrall|slave|servitude|whore|prostitute|erotic|lewd|lust|seduction|seductive|sensual|boudoir|brothel|harem|dominatrix)\b/i;
+const LOREBOOK_CLASS_MINING_RE = /(\b(class|classes|archetype|profession|tradition|calling|vocation|order|guild|sect|school|academy|sanctum|temple|citadel|knight|paladin|mage|wizard|sorcerer|warlock|witch|druid|cleric|priest|rogue|assassin|ranger|monk|bard|warrior|berserker|vanguard|warden|templar|scholar|alchemist|artificer|necromancer|samurai|hunter|duelist|shaman|oracle|champion|sentinel|crusader|acolyte|initiate|courtesan|succubus|maid|mastery|rank|initiation|oath|ritual|trial)\b|(blade|mage|knight|mancer|weaver|hunter|warden|walker|caster|caller|smith|slayer|keeper|breaker)\b)/i;
+const LOREBOOK_CONDITION_SENTENCE_RE = /\b(swear|trial|vigil|initiat|join|train|study|earn|prove|oath|ritual|seek|sanctum|guild|order|master|pass|survive|pledge|apprentice)\b/i;
+
+function isLewdDiscoveryCandidate(text, allowLewdClasses = false) {
+    if (allowLewdClasses === true) return false;
+    return LEWD_DISCOVERY_RE.test(String(text || ''));
+}
+
+function addExcludedName(set, value) {
+    const clean = cleanStr(value, 120);
+    if (!clean) return;
+    const slug = slugifySkill(clean, '');
+    const key = normalizeSkillKey(clean);
+    if (slug) set.add(slug);
+    if (key) set.add(key);
+}
+
+function isExcludedName(set, value) {
+    const clean = cleanStr(value, 120);
+    if (!clean) return true;
+    const slug = slugifySkill(clean, '');
+    const key = normalizeSkillKey(clean);
+    return (slug && set.has(slug)) || (key && set.has(key));
+}
+
+function collectDiscoveryExcludedSet(state = null, context = {}) {
+    const excluded = new Set();
+    if (state && typeof state === 'object') {
+        addExcludedName(excluded, state.activeClassName);
+        addExcludedName(excluded, state.activeClassId);
+        const roster = state.roster && typeof state.roster === 'object' ? state.roster : {};
+        for (const bucket of ['promotions', 'hybrids', 'discoverables']) {
+            for (const item of Array.isArray(roster[bucket]) ? roster[bucket] : []) {
+                if (!item) continue;
+                addExcludedName(excluded, item.name);
+                addExcludedName(excluded, item.classId);
+            }
+        }
+    }
+    for (const extra of [
+        ...(Array.isArray(context?.existingClasses) ? context.existingClasses : []),
+        ...(Array.isArray(context?.lostClasses) ? context.lostClasses : []),
+    ]) {
+        addExcludedName(excluded, typeof extra === 'string' ? extra : (extra?.name || extra?.className));
+    }
+    return excluded;
+}
+
+function normalizePartyClassNames(partyClasses = []) {
+    if (!Array.isArray(partyClasses)) return [];
+    const seen = new Set();
+    const out = [];
+    for (const raw of partyClasses) {
+        const name = cleanStr(typeof raw === 'string' ? raw : (raw?.classLabel || raw?.className || raw?.name), 80);
+        if (!name) continue;
+        const key = slugifySkill(name, '') || normalizeSkillKey(name);
+        if (!key || seen.has(key)) continue;
+        seen.add(key);
+        out.push(name);
+    }
+    return out;
+}
+
+function extractLorebookClassName(entry) {
+    const rawTitle = cleanStr(entry?.title || entry?.keys?.[0], 80);
+    if (!rawTitle) return '';
+    const stripped = rawTitle.replace(/\s+(class|classes|archetype|profession|tradition|path)$/i, '').trim();
+    const base = stripped || rawTitle;
+    if (/\s+(order|guild|school|sect)$/i.test(base) && Array.isArray(entry?.keys)) {
+        const prefix = base.replace(/\s+(order|guild|school|sect)$/i, '').trim();
+        const matchingKey = entry.keys.find(k => cleanStr(k, 80).toLowerCase() === prefix.toLowerCase());
+        if (matchingKey) return cleanStr(matchingKey, 80);
+    }
+    return base;
+}
+
+function extractLorebookCondition(entry, className) {
+    const bookPart = cleanStr(entry?.bookName, 60);
+    const content = cleanMultilineStr(entry?.content, 1000);
+    const sentences = content
+        .split(/(?<=[.!?])\s+/)
+        .map(s => cleanStr(s, 180))
+        .filter(Boolean);
+    const matching = sentences.find(s => LOREBOOK_CONDITION_SENTENCE_RE.test(s));
+    if (matching) return matching;
+    const titleLabel = cleanStr(entry?.title || className, 80);
+    return cleanStr(
+        bookPart
+            ? `Seek out ${titleLabel} (${bookPart}) and complete their initiation or proving trial.`
+            : `Seek out ${titleLabel} and complete their initiation or proving trial.`,
+        200,
+    );
+}
+
+/**
+ * Deterministic offline discovery fallback mining loaded lorebook entries,
+ * `[PARTY]` companion classes, past class history, and the active class so
+ * the Class Discovery Pass always yields grounded candidates when material exists.
+ *
+ * @param {object|null} [state]
+ * @param {{ lorebookEntries?: Array<{ bookName?: string, title?: string, keys?: string[], content?: string }>, partyClasses?: Array<string|object>, existingClasses?: string[], lostClasses?: string[], allowLewdClasses?: boolean }} [context]
+ * @param {{ allowLewdClasses?: boolean }} [options]
+ * @returns {{ discoverables: Array<{ name: string, condition: string, brief: string }>, hybrids: Array<{ name: string, parents: string[], condition: string, brief: string }> }}
+ */
+export function buildFallbackClassDiscoveries(state = null, context = {}, options = {}) {
+    const allowLewdClasses = options?.allowLewdClasses === true || context?.allowLewdClasses === true;
+    const excluded = collectDiscoveryExcludedSet(state, context);
+    const discoverables = [];
+    const hybrids = [];
+
+    const pushDiscoverable = (name, condition, brief) => {
+        if (discoverables.length >= 6) return false;
+        const cleanName = cleanStr(name, 80);
+        const cleanCondition = cleanStr(condition, 200);
+        const cleanBrief = cleanStr(brief, 200);
+        if (!cleanName || !cleanCondition) return false;
+        if (isExcludedName(excluded, cleanName)) return false;
+        if (isLewdDiscoveryCandidate(`${cleanName} ${cleanCondition} ${cleanBrief}`, allowLewdClasses)) return false;
+        addExcludedName(excluded, cleanName);
+        discoverables.push({
+            name: cleanName,
+            condition: cleanCondition,
+            brief: cleanBrief || `Specialized ${cleanName} calling shaped by the world.`,
+        });
+        return true;
+    };
+
+    const pushHybrid = (name, parents, condition, brief) => {
+        if (hybrids.length >= 2) return false;
+        const cleanName = cleanStr(name, 80);
+        const cleanParents = (Array.isArray(parents) ? parents : []).map(p => cleanStr(p, 80)).filter(Boolean);
+        const cleanCondition = cleanStr(condition, 200);
+        const cleanBrief = cleanStr(brief, 200);
+        if (!cleanName || cleanParents.length < 2 || !cleanCondition) return false;
+        if (isExcludedName(excluded, cleanName)) return false;
+        if (isLewdDiscoveryCandidate(`${cleanName} ${cleanParents.join(' ')} ${cleanCondition} ${cleanBrief}`, allowLewdClasses)) return false;
+        addExcludedName(excluded, cleanName);
+        hybrids.push({
+            name: cleanName,
+            parents: cleanParents.slice(0, 2),
+            condition: cleanCondition,
+            brief: cleanBrief || `Hybrid synthesis combining ${cleanParents[0]} and ${cleanParents[1]}.`,
+        });
+        return true;
+    };
+
+    // 1. Mine loaded lorebook entries for world-canon classes, orders, and guilds
+    const lorebookEntries = Array.isArray(context?.lorebookEntries) ? context.lorebookEntries : [];
+    for (const entry of lorebookEntries) {
+        if (discoverables.length >= 6) break;
+        if (!entry || typeof entry !== 'object') continue;
+        const keysText = Array.isArray(entry.keys) ? entry.keys.join(' ') : '';
+        const combinedText = `${entry.title || ''} ${keysText} ${entry.content || ''}`;
+        if (!LOREBOOK_CLASS_MINING_RE.test(combinedText)) continue;
+        if (isLewdDiscoveryCandidate(combinedText, allowLewdClasses)) continue;
+
+        const candidateName = extractLorebookClassName(entry);
+        if (!candidateName) continue;
+        const condition = extractLorebookCondition(entry, candidateName);
+        const briefSource = cleanStr(entry.content, 160);
+        const brief = briefSource
+            ? (briefSource.length >= 160 ? `${briefSource.slice(0, 157).trimEnd()}...` : briefSource)
+            : `World-canon ${candidateName} tradition from ${cleanStr(entry.bookName, 60) || 'lore'}.`;
+        pushDiscoverable(candidateName, condition, brief);
+    }
+
+    // 2. Mine [PARTY] companion classes into discoverables and active-class hybrids
+    const activeName = cleanStr(state?.activeClassName, 80);
+    const activeSlug = slugifySkill(activeName, '');
+    const partyClasses = normalizePartyClassNames(context?.partyClasses);
+
+    for (const compClass of partyClasses) {
+        pushDiscoverable(
+            compClass,
+            `Train alongside your ${compClass} party companion and study their discipline.`,
+            `Adopt the ${compClass} calling shaped through shared companionship.`,
+        );
+        if (activeName && slugifySkill(compClass, '') !== activeSlug && hybrids.length < 2) {
+            const hybridName = cleanStr(`${activeName} ${compClass}`, 80);
+            pushHybrid(
+                hybridName,
+                [activeName, compClass],
+                `Fight and drill alongside a ${compClass} ally to fuse ${activeName} and ${compClass} techniques.`,
+                `Hybrid style blending ${activeName} mastery with ${compClass} methods.`,
+            );
+        }
+    }
+
+    // 3. Mine past classes in history for potential hybrids
+    if (activeName && hybrids.length < 2 && state?.history && typeof state.history === 'object') {
+        for (const past of Object.values(state.history)) {
+            if (hybrids.length >= 2) break;
+            const pastName = cleanStr(past?.name, 80);
+            if (!pastName || slugifySkill(pastName, '') === activeSlug) continue;
+            const hybridName = cleanStr(`${activeName} ${pastName}`, 80);
+            pushHybrid(
+                hybridName,
+                [activeName, pastName],
+                `Unite your prior ${pastName} training with your current ${activeName} discipline in a defining trial.`,
+                `Synthesized path combining ${activeName} and ${pastName}.`,
+            );
+        }
+    }
+
+    // 4. Active-class archetype fallback if discoverables or hybrids are still empty
+    if (activeName && (!discoverables.length || !hybrids.length)) {
+        const archetype = inferFallbackArchetype(activeName, allowLewdClasses);
+        const archetypePools = {
+            martial: {
+                discoverables: [
+                    { name: 'Ranger', condition: 'Track a dangerous quarry through the wilds under a seasoned scout.', brief: 'Agile survivalist and sharpshooter of untamed frontiers.' },
+                    { name: 'Scholar', condition: 'Study tactical treatises and arcane histories in an archive or academy.', brief: 'Learned strategist turning field lore into decisive edge.' },
+                ],
+                hybrid: { name: `Spellbound ${activeName}`, secondParent: 'Wizard', condition: `Channel arcane wards into your ${activeName} martial stance during battle.`, brief: `Runic evolution uniting ${activeName} steel with arcane focus.` },
+            },
+            caster: {
+                discoverables: [
+                    { name: 'Spellblade', condition: 'Train with a frontline veteran to bind spellcasting directly to steel.', brief: 'Mobile battle-caster weaving runes into swordplay.' },
+                    { name: 'Alchemist', condition: 'Brew a volatile restorative or elixir from rare field reagents.', brief: 'Methodical crafter wielding tonics, bombs, and transmutation.' },
+                ],
+                hybrid: { name: `Runeblade ${activeName}`, secondParent: 'Warrior', condition: `Hold the vanguard while sustaining ${activeName} spellcraft under melee pressure.`, brief: `Frontline fusion of ${activeName} casting and martial resolve.` },
+            },
+            skirmisher: {
+                discoverables: [
+                    { name: 'Alchemist', condition: 'Master field concoctions, smoke vials, and toxic remedies.', brief: 'Crafty specialist pairing mobility with alchemical tools.' },
+                    { name: 'Duelist', condition: 'Best a renowned fencer or pit champion in single combat.', brief: 'Precise blade-artist thriving on parries and footwork.' },
+                ],
+                hybrid: { name: `Shadow ${activeName}`, secondParent: 'Rogue', condition: `Combine ${activeName} agility with covert infiltration under lethal stakes.`, brief: `Elusive hybrid blending ${activeName} precision and shadowcraft.` },
+            },
+            support: {
+                discoverables: [
+                    { name: 'Paladin', condition: 'Swear a binding vow to defend the vulnerable against overwhelming odds.', brief: 'Armored champion uniting devotion with frontline steel.' },
+                    { name: 'Scholar', condition: 'Uncover ancient doctrines or medical texts in a sanctuary library.', brief: 'Insightful sage amplifying allies through lore and foresight.' },
+                ],
+                hybrid: { name: `Templar ${activeName}`, secondParent: 'Warrior', condition: `Protect companions on the front line without breaking ${activeName} discipline.`, brief: `Steadfast vanguard fusing ${activeName} grace with martial armor.` },
+            },
+            lewd: {
+                discoverables: [
+                    { name: 'Courtesan', condition: 'Navigate high-society intrigue and win leverage over an influential patron.', brief: 'Poised socialite turning allure and whisper-craft into power.' },
+                    { name: 'Duelist', condition: 'Prove razor-sharp poise and lethal grace in an unarmored contest.', brief: 'Flamboyant blade-dancer commanding attention and tempo.' },
+                ],
+                hybrid: { name: `Velvet ${activeName}`, secondParent: 'Rogue', condition: `Blend ${activeName} allure with sharp covert opportunism in a tense intrigue.`, brief: `Seductive shadow-hybrid uniting ${activeName} charm with guile.` },
+            },
+            general: {
+                discoverables: [
+                    { name: 'Warrior', condition: 'Train in disciplined weapon drills and hold the line in real combat.', brief: 'Stalwart frontline combatant forged through steel and grit.' },
+                    { name: 'Mage', condition: 'Study foundational spellcraft under a mentor or arcane tome.', brief: 'Disciplined spellcaster shaping ambient mana into force.' },
+                ],
+                hybrid: { name: `Runic ${activeName}`, secondParent: 'Mage', condition: `Infuse your ${activeName} craft with elemental or runic channeling.`, brief: `Versatile hybrid weaving arcane sparks into ${activeName} skill.` },
+            },
+        };
+        const pool = archetypePools[archetype] || archetypePools.general;
+        if (!discoverables.length) {
+            for (const candidate of pool.discoverables) {
+                pushDiscoverable(candidate.name, candidate.condition, candidate.brief);
+            }
+        }
+        if (!hybrids.length && pool.hybrid) {
+            pushHybrid(
+                pool.hybrid.name,
+                [activeName, pool.hybrid.secondParent],
+                pool.hybrid.condition,
+                pool.hybrid.brief,
+            );
+        }
+    }
+
+    const cappedHybrids = hybrids.slice(0, 2);
+    const cappedDiscoverables = discoverables.slice(0, Math.min(6, 8 - cappedHybrids.length));
+    return {
+        discoverables: cappedDiscoverables,
+        hybrids: cappedHybrids,
+    };
+}
+
+function validateDiscoveryOutput(raw, state, context, { allowLewdClasses = false } = {}) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return { ok: false, discoverables: [], hybrids: [], errors: ['Discovery response must be a JSON object.'] };
+    }
+    if (!Array.isArray(raw.discoverables) && !Array.isArray(raw.hybrids)) {
+        return { ok: false, discoverables: [], hybrids: [], errors: ['Missing discoverables and hybrids arrays.'] };
+    }
+
+    const excluded = collectDiscoveryExcludedSet(state, context);
+    const discoverables = [];
+    const hybrids = [];
+
+    for (const item of Array.isArray(raw.discoverables) ? raw.discoverables : []) {
+        if (discoverables.length >= 6) break;
+        if (!item || typeof item !== 'object') continue;
+        const name = cleanStr(item.name, 80);
+        const condition = cleanStr(item.condition, 200);
+        const brief = cleanStr(item.brief, 200);
+        if (!name || !condition) continue;
+        if (isExcludedName(excluded, name)) continue;
+        if (isLewdDiscoveryCandidate(`${name} ${condition} ${brief}`, allowLewdClasses)) continue;
+        addExcludedName(excluded, name);
+        discoverables.push({
+            name,
+            condition,
+            brief: brief || `Discoverable ${name} path grounded in the world.`,
+        });
+    }
+
+    for (const item of Array.isArray(raw.hybrids) ? raw.hybrids : []) {
+        if (hybrids.length >= 3) break;
+        if (!item || typeof item !== 'object') continue;
+        const name = cleanStr(item.name, 80);
+        const condition = cleanStr(item.condition, 200);
+        const brief = cleanStr(item.brief, 200);
+        const parents = Array.isArray(item.parents)
+            ? [...new Set(item.parents.map(p => cleanStr(p, 80)).filter(Boolean))].slice(0, 2)
+            : [];
+        if (!name || !condition || parents.length < 2) continue;
+        if (isExcludedName(excluded, name)) continue;
+        if (isLewdDiscoveryCandidate(`${name} ${parents.join(' ')} ${condition} ${brief}`, allowLewdClasses)) continue;
+        addExcludedName(excluded, name);
+        hybrids.push({
+            name,
+            parents,
+            condition,
+            brief: brief || `Potential hybrid combining ${parents[0]} and ${parents[1]}.`,
+        });
+    }
+
+    const cappedHybrids = hybrids.slice(0, 3);
+    const cappedDiscoverables = discoverables.slice(0, Math.min(6, 8 - cappedHybrids.length));
+
+    if (!cappedDiscoverables.length && !cappedHybrids.length) {
+        return {
+            ok: false,
+            discoverables: [],
+            hybrids: [],
+            errors: ['No valid non-duplicate discoverables or hybrids returned.'],
+        };
+    }
+
+    return {
+        ok: true,
+        discoverables: cappedDiscoverables,
+        hybrids: cappedHybrids,
+        errors: [],
+    };
+}
+
+/**
+ * Scan active lorebooks, party companions, class history, and recent narrative
+ * for fitting new Discoverables & Potential Hybrids via the LLM compiler,
+ * falling back deterministically to `buildFallbackClassDiscoveries` when offline
+ * or if validation fails.
+ *
+ * @param {object|null} state
+ * @param {{ setting?: string, lorebooks?: string, activeLorebooks?: string, lorebookEntries?: Array<object>, recentNarrative?: string, partyClasses?: Array<string|object>, existingClasses?: string[], lostClasses?: string[] }} [context]
+ * @param {Record<string, any>} [settings]
+ * @param {{ signal?: AbortSignal, skipLorebooks?: boolean, stCtx?: object, loadWorldInfo?: Function, getWorldInfoNames?: Function }} [options]
+ * @returns {Promise<{ ok: boolean, discoverables: Array<{ name: string, condition: string, brief: string }>, hybrids: Array<{ name: string, parents: string[], condition: string, brief: string }>, fallback: boolean, lorebookBooksUsed: string[], warnings: string[] }>}
+ */
+export async function discoverClassOptionsWithAgent(state, context = {}, settings = {}, options = {}) {
+    const allowLewdClasses = settings?.classSystemAllowLewdClasses === true;
+    const systemPrompt = String(settings?.classSystemDiscoveryPrompt || '').trim() || DEFAULT_CLASS_DISCOVERY_PROMPT;
+    const partyClassNames = normalizePartyClassNames(context?.partyClasses);
+
+    const explicitLore = cleanMultilineStr(context?.lorebooks || context?.activeLorebooks, 6000);
+    let lorebookBooksUsed = [];
+    let loadedEntries = Array.isArray(context?.lorebookEntries) ? context.lorebookEntries : [];
+    let combinedLorebooks = explicitLore;
+
+    if (settings?.classSystemInjectLorebooks === true && options.skipLorebooks !== true) {
+        const loaded = await loadClassCodexLorebooks(settings, {
+            queryTerms: [state?.activeClassName, ...partyClassNames, 'class', 'order', 'guild'].filter(Boolean),
+            maxChars: 8000,
+            stCtx: options.stCtx,
+            loadWorldInfo: options.loadWorldInfo,
+            getWorldInfoNames: options.getWorldInfoNames,
+        });
+        if (loaded.loadedBooks?.length) {
+            lorebookBooksUsed = loaded.loadedBooks;
+        }
+        if (Array.isArray(loaded.entries) && loaded.entries.length) {
+            loadedEntries = loaded.entries;
+        }
+        let loreText = loaded.text || '';
+        if (loaded.truncated && loadedEntries.length) {
+            const hintCatalog = extractClassLorebookHints(loadedEntries, { maxChars: 1500, maxEntries: 14 });
+            if (hintCatalog.text) {
+                loreText = `## COMPACT LOREBOOK CLASS CATALOG\n${hintCatalog.text}\n\n${loreText}`;
+            }
+        }
+        if (loreText) {
+            combinedLorebooks = explicitLore ? `${explicitLore}\n\n${loreText}` : loreText;
+        }
+    }
+
+    const roster = state?.roster && typeof state.roster === 'object' ? state.roster : {};
+    const lostClasses = [];
+    for (const bucket of ['promotions', 'hybrids', 'discoverables']) {
+        for (const item of Array.isArray(roster[bucket]) ? roster[bucket] : []) {
+            if (item?.status === 'lost' && item.name) lostClasses.push(item.name);
+        }
+    }
+    for (const extraLost of Array.isArray(context?.lostClasses) ? context.lostClasses : []) {
+        const clean = cleanStr(extraLost, 80);
+        if (clean) lostClasses.push(clean);
+    }
+
+    const pastClasses = state?.history && typeof state.history === 'object'
+        ? Object.values(state.history)
+            .filter(entry => entry && entry.name && slugifySkill(entry.name, '') !== slugifySkill(state.activeClassName || '', ''))
+            .map(entry => ({
+                name: entry.name,
+                mastery: entry.mastered ? 100 : (Number(entry.mastery) || 0),
+                mastered: entry.mastered === true,
+            }))
+        : [];
+
+    const payload = {
+        activeClass: cleanStr(state?.activeClassName, 80),
+        mastery: Number(state?.mastery) || 0,
+        pastClasses,
+        existingRoster: {
+            promotions: (Array.isArray(roster.promotions) ? roster.promotions : []).map(i => ({ name: i.name, status: i.status })),
+            hybrids: (Array.isArray(roster.hybrids) ? roster.hybrids : []).map(i => ({ name: i.name, status: i.status, parents: i.parents || [] })),
+            discoverables: (Array.isArray(roster.discoverables) ? roster.discoverables : []).map(i => ({ name: i.name, status: i.status })),
+        },
+        lostClasses: [...new Set(lostClasses)],
+        partyClasses: partyClassNames,
+        allowLewdClasses,
+        setting: cleanStr(context?.setting, 1200),
+        activeLorebooks: cleanMultilineStr(combinedLorebooks, 8500),
+        recentNarrative: cleanStr(context?.recentNarrative, 1500),
+    };
+
+    const reqSettings = compilerRequestSettings(settings);
+    const warnings = [];
+    let lastError = '';
+
+    for (let attempt = 0; attempt <= MAX_COMPILER_RETRIES; attempt += 1) {
+        const userPrompt = attempt === 0
+            ? `Scan the active lorebooks, party companions, class history, and narrative context to discover fitting new discoverable classes and potential hybrids.\n\nContext:\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\``
+            : `Your previous JSON had validation errors: ${lastError}\nReturn ONLY a corrected single JSON object matching { "discoverables": [...], "hybrids": [...] }.\n\nContext:\n\`\`\`json\n${JSON.stringify(payload, null, 2)}\n\`\`\``;
+        try {
+            const raw = await sendStateRequest(reqSettings, systemPrompt, userPrompt, options.signal || null, {
+                jsonSchema: CLASS_DISCOVERY_JSON_SCHEMA,
+                debugSource: 'Class Discovery',
+            });
+            const extracted = extractCompilerJson(raw);
+            if (!extracted.value) {
+                lastError = extracted.error || 'Could not parse JSON.';
+                warnings.push(`Attempt ${attempt + 1}: ${lastError}`);
+                continue;
+            }
+            const validated = validateDiscoveryOutput(extracted.value, state, context, { allowLewdClasses });
+            if (!validated.ok) {
+                lastError = validated.errors.join(' ');
+                warnings.push(`Attempt ${attempt + 1}: ${lastError}`);
+                continue;
+            }
+            return {
+                ok: true,
+                discoverables: validated.discoverables,
+                hybrids: validated.hybrids,
+                fallback: false,
+                lorebookBooksUsed,
+                warnings,
+            };
+        } catch (err) {
+            lastError = err?.message || String(err);
+            warnings.push(`Attempt ${attempt + 1} failed: ${lastError}`);
+            break;
+        }
+    }
+
+    const fallback = buildFallbackClassDiscoveries(
+        state,
+        {
+            ...context,
+            lorebookEntries: loadedEntries,
+            partyClasses: partyClassNames,
+        },
+        { allowLewdClasses },
+    );
+
+    return {
+        ok: true,
+        discoverables: fallback.discoverables,
+        hybrids: fallback.hybrids,
+        fallback: true,
+        lorebookBooksUsed,
+        warnings,
+    };
+}
+

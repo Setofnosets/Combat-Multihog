@@ -2386,6 +2386,14 @@
                         <div class="rt-tc-settings-note">Applies across Tactical and Traditional encounters (enemy scaling, overkill threshold, morale checks, and hazard lethality).</div>
                     </div>
 
+                    <div class="rt-tc-field">
+                        <label class="checkbox_label" for="rpg_combat_require_pc_involvement">
+                            <input type="checkbox" id="rpg_combat_require_pc_involvement" />
+                            <span>Only auto-start combat when {{user}} is directly involved</span>
+                        </label>
+                        <div class="rt-tc-settings-note">When enabled, the narrator will not auto-open Tactical/Traditional combat for companion-only or bystander skirmishes unless <code>{{user}}</code> attacks, casts a hostile spell, or is directly targeted (you can still open the board manually or observe).</div>
+                    </div>
+
                     <div class="rt-tc-field" id="rpg_combat_active_encounters" style="display: none;">
                         <label>Open encounters</label>
                         <div id="rpg_combat_active_encounters_list" class="rt-tc-open-encounters"></div>
@@ -3163,6 +3171,14 @@
                             <span>Sandbox / Debug Mode (Bypass Codex Transition Gates)</span>
                         </label>
                         <div class="rt-tc-settings-note">For testing or freeform play. Bypasses Mastery, parent-class, Ambition, active-combat, and Forced Arc locks on manual Class Codex transition buttons.</div>
+                    </div>
+
+                    <div class="rt-tc-field">
+                        <label class="checkbox_label" for="rpg_class_system_floating_widget">
+                            <input type="checkbox" id="rpg_class_system_floating_widget" />
+                            <span>Show Floating Class Widget</span>
+                        </label>
+                        <div class="rt-tc-settings-note">Displays a compact, draggable mini-widget outside the State Tracker showing your active class, mastery bar, Ambition pill, and a one-click <b>Codex</b> shortcut (also toggleable via the <code>🎓</code> icon in the tracker header).</div>
                     </div>
 
                     <div class="rt-tc-field">

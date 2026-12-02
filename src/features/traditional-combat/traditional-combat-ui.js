@@ -68,6 +68,11 @@ import {
     getTraditionalActionCatalog,
     hydrateTraditionalEncounterState,
     serializeTraditionalAgentGameState,
+    setObserverAutoControlAllies,
+    setUnitObserving,
+    surrenderEncounter,
+    surrenderUnit,
+    switchSidesEncounter,
 } from './traditional-combat-engine.js';
 import {
     generateTraditionalEncounterWithAgent,
@@ -95,6 +100,7 @@ const ui = {
         abortable: false,
         error: '',
         dismissResult: false,
+        surrenderPromptOpen: false,
     },
     abortController: null,
     passiveController: null,
@@ -145,6 +151,7 @@ function resetViewSelection() {
     ui.view.selectedItemId = '';
     ui.view.targetIds = [];
     ui.view.targetLabels = {};
+    ui.view.surrenderPromptOpen = false;
     ui.view.error = '';
 }
 
@@ -216,9 +223,10 @@ function render() {
     if (state) {
         const selected = state.units.find(unit => unit.id === ui.view.selectedUnitId && !unit.defeated && !unit.fled);
         if (!selected) {
-            const fallback = (active && active.side === 'player' && !active.defeated && !active.fled)
+            const fallback = (active && active.side === 'player' && !active.defeated && !active.fled && !active.observing && !active.surrendered)
                 ? active
-                : state.units.find(unit => unit.side === 'player' && !unit.defeated && !unit.fled);
+                : state.units.find(unit => unit.side === 'player' && !unit.defeated && !unit.fled && !unit.observing && !unit.surrendered)
+                    || state.units.find(unit => unit.side === 'player' && !unit.defeated && !unit.fled);
             ui.view.selectedUnitId = fallback?.id || '';
         }
         const unit = selectedPlayer(state);
@@ -572,6 +580,147 @@ function handleRetreat() {
         : true;
     if (!confirmed) return;
     retreatEncounter(state);
+    ui.view.surrenderPromptOpen = false;
+    persist(state);
+    render();
+    finishEncounter(state, settings);
+}
+
+function findPcUnit(state) {
+    if (!state || !Array.isArray(state.units)) return null;
+    return state.units.find(unit => unit.isPlayerCharacter)
+        || state.units.find(unit => unit.side === 'player')
+        || null;
+}
+
+function handleToggleObserve() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    const pc = findPcUnit(state);
+    if (!pc) return;
+    const res = setUnitObserving(state, pc.id, !pc.observing, createStateRng(state));
+    if (!res.ok) {
+        toast('warning', res.error || 'Could not toggle Observer Mode.');
+        return;
+    }
+    ui.view.surrenderPromptOpen = false;
+    ui.view.mode = '';
+    ui.view.selectedSkillId = '';
+    ui.view.selectedItemId = '';
+    if (res.warning) toast('info', res.warning);
+    persist(state);
+    render();
+    if (state.status !== 'active') {
+        finishEncounter(state, settings);
+        return;
+    }
+    if (!state.deployment?.active
+        && (res.agentUnitIds?.length || (state.phase === 'enemy' && getPendingAgentUnitIds(state).length))) {
+        void runEnemyTurnForState(state, settings);
+    }
+}
+
+function handleToggleObserverAi() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    const nextEnabled = !state.observerAutoControlAllies;
+    const res = setObserverAutoControlAllies(state, nextEnabled, createStateRng(state));
+    if (!res.ok) {
+        toast('warning', res.error || 'Could not toggle AI auto-control for allies.');
+        return;
+    }
+    persist(state);
+    render();
+    if (state.status !== 'active') {
+        finishEncounter(state, settings);
+        return;
+    }
+    if (nextEnabled && !state.deployment?.active
+        && (res.agentUnitIds?.length || (state.phase === 'enemy' && getPendingAgentUnitIds(state).length))) {
+        void runEnemyTurnForState(state, settings);
+    }
+}
+
+function handleSurrender() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    const pc = findPcUnit(state);
+    const pcLiving = Boolean(pc && !pc.defeated && !pc.fled && !pc.downed && !pc.surrendered);
+    const otherLivingParty = (state.units || []).filter(unit =>
+        unit && unit.side === 'player' && unit.id !== pc?.id
+        && !unit.defeated && !unit.fled && !unit.downed && !unit.surrendered && !unit.observing,
+    );
+    if (pcLiving && otherLivingParty.length > 0) {
+        ui.view.surrenderPromptOpen = !ui.view.surrenderPromptOpen;
+        render();
+        return;
+    }
+    const confirmed = typeof globalThis.confirm === 'function'
+        ? globalThis.confirm('Surrender and end this encounter? Your party lowers their weapons.')
+        : true;
+    if (!confirmed) return;
+    if (!surrenderEncounter(state)) return;
+    ui.view.surrenderPromptOpen = false;
+    persist(state);
+    render();
+    finishEncounter(state, settings);
+}
+
+function handleSurrenderSelf() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    const pc = findPcUnit(state);
+    if (!pc) return;
+    ui.view.surrenderPromptOpen = false;
+    const res = surrenderUnit(state, pc.id);
+    if (!res.ok) {
+        toast('warning', res.error || 'Could not surrender.');
+        render();
+        return;
+    }
+    persist(state);
+    render();
+    if (res.ended || state.status !== 'active') {
+        finishEncounter(state, settings);
+        return;
+    }
+    if (!state.deployment?.active
+        && (res.agentUnitIds?.length || (state.phase === 'enemy' && getPendingAgentUnitIds(state).length))) {
+        void runEnemyTurnForState(state, settings);
+    }
+}
+
+function handleSurrenderParty() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    ui.view.surrenderPromptOpen = false;
+    if (!surrenderEncounter(state)) return;
+    persist(state);
+    render();
+    finishEncounter(state, settings);
+}
+
+function handleSurrenderCancel() {
+    if (!ui.view.surrenderPromptOpen) return;
+    ui.view.surrenderPromptOpen = false;
+    render();
+}
+
+function handleSwitchSides() {
+    const state = getState();
+    const settings = getSettings();
+    if (!state || state.status !== 'active' || ui.view.busy) return;
+    const confirmed = typeof globalThis.confirm === 'function'
+        ? globalThis.confirm('Switch sides and defect to the opposing faction? Combat will end so the betrayal resolves narratively.')
+        : true;
+    if (!confirmed) return;
+    ui.view.surrenderPromptOpen = false;
+    if (!switchSidesEncounter(state)) return;
     persist(state);
     render();
     finishEncounter(state, settings);
@@ -1039,8 +1188,10 @@ function applyEncounterOptionsToState(state, settings, options = {}) {
     if (options.reason && !options.description) {
         state.description = `${state.description || ''}\n\nTrigger: ${String(options.reason).slice(0, 300)}`.trim();
     }
+    const pcObserving = String(options.pcParticipation || '').toLowerCase() === 'observer'
+        || (state.units || []).some(unit => unit.isPlayerCharacter && unit.observing);
     let openingNeedsAgent = false;
-    if (settings.traditionalCombatOpeningActions !== false) {
+    if (settings.traditionalCombatOpeningActions !== false && !pcObserving) {
         const opening = buildOpeningRequest(options);
         if (opening) {
             const result = applyOpeningAction(state, opening, { rng: createStateRng(state) });
@@ -1118,6 +1269,8 @@ function finalizeFallbackEncounter(provisional, settings, options = {}) {
             source: options.source || settings.traditionalCombatEncounterSource || 'auto',
             seed: Math.floor(Math.random() * 0x7fffffff),
             actionCatalog: getTraditionalActionCatalog(settings).catalog,
+            pcParticipation: options.pcParticipation,
+            observerAutoControlAllies: options.observerAutoControlAllies,
         });
     } catch (error) {
         console.warn('[RPG Tracker] Local roster fallback failed:', error);
@@ -1260,6 +1413,8 @@ async function runDeferredArchitect(provisional, settings, options = {}) {
             source,
             seed: Math.floor(Math.random() * 0x7fffffff),
             actionCatalog: getTraditionalActionCatalog(settings).catalog,
+            pcParticipation: options.pcParticipation,
+            observerAutoControlAllies: options.observerAutoControlAllies,
         });
         built.warnings.unshift(...passiveWarnings);
         applyPassiveRecipesToState(compileContext, built.state);
@@ -1271,6 +1426,8 @@ async function runDeferredArchitect(provisional, settings, options = {}) {
             const built = buildTraditionalEncounterFromContext(collectStartContext(settings, options), settings, {
                 source: options.source || settings.traditionalCombatEncounterSource || 'auto',
                 seed: Math.floor(Math.random() * 0x7fffffff),
+                pcParticipation: options.pcParticipation,
+                observerAutoControlAllies: options.observerAutoControlAllies,
             });
             return finalizePrepared(latest, built.state, settings, options, built.state, [], String(error?.message || error));
         } catch (fallbackError) {
@@ -1552,6 +1709,8 @@ async function startEncounterFlow(options = {}) {
             source,
             seed: Math.floor(Math.random() * 0x7fffffff),
             actionCatalog: getTraditionalActionCatalog(settings).catalog,
+            pcParticipation: options.pcParticipation,
+            observerAutoControlAllies: options.observerAutoControlAllies,
         });
         warnings.push(...(built.warnings || []));
         const state = built.state;
@@ -1634,6 +1793,8 @@ function useLocalRoster() {
             source: options.source || settings.traditionalCombatEncounterSource || 'auto',
             seed: Math.floor(Math.random() * 0x7fffffff),
             actionCatalog: getTraditionalActionCatalog(settings).catalog,
+            pcParticipation: options.pcParticipation,
+            observerAutoControlAllies: options.observerAutoControlAllies,
         });
         const warnings = [...(built.warnings || [])];
         if (hasPendingSkillIntents(context)) {
@@ -1674,6 +1835,27 @@ function handleOverlayAction(action, element) {
             break;
         case 'retreat':
             handleRetreat();
+            break;
+        case 'toggle-observe':
+            handleToggleObserve();
+            break;
+        case 'toggle-observer-ai':
+            handleToggleObserverAi();
+            break;
+        case 'surrender':
+            handleSurrender();
+            break;
+        case 'surrender-self':
+            handleSurrenderSelf();
+            break;
+        case 'surrender-party':
+            handleSurrenderParty();
+            break;
+        case 'surrender-cancel':
+            handleSurrenderCancel();
+            break;
+        case 'switch-sides':
+            handleSwitchSides();
             break;
         case 'resume-agent': {
             const state = getState();
@@ -1746,7 +1928,11 @@ function handleOverlayAction(action, element) {
                 render();
                 if (state.status !== 'active') finishEncounter(state, settings);
                 else if (state.phase === 'enemy' && getPendingAgentUnitIds(state).length) {
-                    toast('info', 'Setup complete. The enemy acts first.');
+                    if (state.observerAutoControlAllies) {
+                        void runEnemyTurnForState(state, settings);
+                    } else {
+                        toast('info', 'Setup complete. The enemy acts first.');
+                    }
                 }
             }
             break;
@@ -1948,6 +2134,7 @@ export async function startTraditionalCombatFromNarrator(args = {}, options = {}
         surprise: args.surprise,
         enemyNames: args.enemyNames,
         rosterLocked: args.rosterLocked,
+        pcParticipation: args.pcParticipation,
         silentNew: true,
         source: options.source || settings.traditionalCombatEncounterSource || 'auto',
         fromNarrator: true,

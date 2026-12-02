@@ -55,9 +55,13 @@ function numberOr(value, fallback = 0) {
 }
 
 function statusLine(unit) {
+    if (unit?.switchedSides) return 'Switched sides (defected)';
+    if (unit?.surrendered) {
+        if (unit.defeatCause === 'willpower') return 'Defeated (Willpower broken — surrendered)';
+        return 'Surrendered';
+    }
     if (unit?.defeated) {
         if (unit.defeatCause === 'willpower') {
-            if (unit.surrendered) return 'Defeated (Willpower broken — surrendered)';
             if (unit.incapacitated) return 'Defeated (Willpower broken — incapacitated)';
             return 'Defeated (Willpower broken)';
         }
@@ -67,6 +71,7 @@ function statusLine(unit) {
         return unit.stabilized ? 'Unconscious (Stabilized)' : 'Unconscious (Dying)';
     }
     if (unit?.fled) return unit.willpowerBroken ? 'Fled (Willpower broken)' : 'Fled';
+    if (unit?.observing) return 'Non-combatant observer';
     if (unit?.willpowerBroken) return 'Willpower broken';
     return formatStatusLine(unit?.statuses || []);
 }
@@ -399,9 +404,13 @@ export function clearStaleCombatMemo(previousState, settings) {
  */
 function terminalStatusFor(unit) {
     if (!unit) return '';
+    if (unit.switchedSides) return 'Switched sides (defected)';
+    if (unit.surrendered) {
+        if (unit.defeatCause === 'willpower') return 'Defeated (Willpower broken — surrendered)';
+        return 'Surrendered';
+    }
     if (unit.defeated) {
         if (unit.defeatCause === 'willpower') {
-            if (unit.surrendered) return 'Defeated (Willpower broken — surrendered)';
             if (unit.incapacitated) return 'Defeated (Willpower broken — incapacitated)';
             return 'Defeated (Willpower broken)';
         }
@@ -700,8 +709,11 @@ export function buildCombatTrackerReport(state, options = {}) {
     for (const unit of state.units || []) {
         const side = unit.side === 'player' ? 'Player' : unit.side === 'ally' ? 'Ally' : 'Enemy';
         const flags = [
-            unit.defeated ? 'defeated' : '',
+            unit.defeated && unit.defeatCause !== 'surrender' ? 'defeated' : '',
             unit.fled ? 'fled' : '',
+            unit.surrendered ? 'surrendered' : '',
+            unit.observing ? 'non-combatant observer' : '',
+            unit.switchedSides ? 'switched sides / defected' : '',
         ].filter(Boolean).join(', ');
         const status = statusLine(unit);
         lines.push(`- [${side}] ${cleanText(unit.name)}: ${Math.max(0, numberOr(unit.hp))}/${Math.max(1, numberOr(unit.maxHp, 1))} HP; ${Math.max(0, numberOr(unit.willpower))}/${Math.max(0, numberOr(unit.maxWillpower))} WP; Status: ${status}${flags ? `; ${flags}` : ''}`);
@@ -739,6 +751,24 @@ export function buildCombatTrackerReport(state, options = {}) {
     if (ledgerText && ledgerText !== 'None tracked.') {
         lines.push('', 'Resource ledger:');
         lines.push(`- ${ledgerText}`);
+    }
+    if (outcome.observers?.length) {
+        lines.push('', 'Non-combatant observers (did not fight):');
+        for (const entry of outcome.observers.slice(0, 12)) {
+            lines.push(`- ${entry.name} observed without fighting`);
+        }
+    }
+    if (outcome.surrendered?.length) {
+        lines.push('', 'Voluntary surrender:');
+        for (const entry of outcome.surrendered.slice(0, 12)) {
+            lines.push(`- ${entry.name} surrendered`);
+        }
+    }
+    if (outcome.defectors?.length) {
+        lines.push('', 'Switched sides / defected:');
+        for (const entry of outcome.defectors.slice(0, 12)) {
+            lines.push(`- ${entry.name} switched sides / defected to join the opposing faction`);
+        }
     }
     if (outcome.willpowerBreaks?.length) {
         lines.push('', 'Willpower breaks:');

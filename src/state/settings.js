@@ -1380,11 +1380,13 @@ function getSettingsInternal(extensionSettings) {
     // ── Combat Balance, Pacing & Dynamic Class System (non-breaking) ─────────
     const pacingRaw = String(s.combatPacingPreset || '').trim().toLowerCase();
     s.combatPacingPreset = ['standard', 'gritty', 'forgiving'].includes(pacingRaw) ? pacingRaw : 'standard';
+    if (typeof s.combatRequirePcInvolvement !== 'boolean') s.combatRequirePcInvolvement = false;
 
     if (typeof s.classSystemEnabled !== 'boolean') s.classSystemEnabled = false;
     if (typeof s.classSystemRequireCapstone !== 'boolean') s.classSystemRequireCapstone = false;
     if (typeof s.classSystemAllowLewdClasses !== 'boolean') s.classSystemAllowLewdClasses = false;
     if (typeof s.classSystemSandboxBypass !== 'boolean') s.classSystemSandboxBypass = false;
+    if (typeof s.classSystemFloatingWidget !== 'boolean') s.classSystemFloatingWidget = false;
     if (typeof s.classSystemInjectLorebooks !== 'boolean') s.classSystemInjectLorebooks = false;
     if (!Array.isArray(s.classSystemLorebookFilter)) {
         s.classSystemLorebookFilter = [];
@@ -1734,6 +1736,7 @@ export const CHAT_STATE_GLOBAL_UI_KEYS = [
     // projected from/into a chatStates partition.
     'combatStyle',
     'combatPacingPreset',
+    'combatRequirePcInvolvement',
     'combatBalancePacingMigratedV1',
     'tacticalCombatEnabled',
     'tacticalCombatGridPreset',
@@ -1829,6 +1832,7 @@ export const CHAT_STATE_GLOBAL_UI_KEYS = [
     'classSystemRequireCapstone',
     'classSystemAllowLewdClasses',
     'classSystemSandboxBypass',
+    'classSystemFloatingWidget',
     'classSystemInjectLorebooks',
     'classSystemLorebookFilter',
     'classSystemGmPrompt',

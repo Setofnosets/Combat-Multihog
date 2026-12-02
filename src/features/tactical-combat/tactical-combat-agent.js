@@ -985,7 +985,13 @@ export function buildAgentPrompts(state, unitIds, settings, catalog, options = {
     const system = String(mode === 'traditional'
         ? (settings?.traditionalCombatAgentPrompt || DEFAULT_TRADITIONAL_COMBAT_AGENT_PROMPT)
         : (settings?.tacticalCombatAgentPrompt || DEFAULT_TACTICAL_COMBAT_AGENT_PROMPT));
-    const user = `## GAME STATE\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\`\n\nAct for these units in this order: ${unitIds.join(', ')}.\nReturn exactly one JSON object of the form {"actions":[...]} and nothing else.`;
+    const observers = (state?.units || [])
+        .filter(unit => unit && unit.observing === true)
+        .map(unit => `${unit.name} (${unit.id})`);
+    const observerLine = observers.length
+        ? `\nNON-COMBATANT OBSERVER (do NOT target): ${observers.join(', ')}.`
+        : '';
+    const user = `## GAME STATE\n\`\`\`json\n${JSON.stringify(payload)}\n\`\`\`${observerLine}\n\nAct for these units in this order: ${unitIds.join(', ')}.\nReturn exactly one JSON object of the form {"actions":[...]} and nothing else.`;
     return { system, user, payload };
 }
 
@@ -1200,7 +1206,7 @@ export function normalizeSpecialEffects(value, state, options = {}) {
         const type = String(raw.type || '').toLowerCase();
         if (type === 'damage' || type === 'drain' || type === 'heal' || type === 'status' || type === 'cure') {
             const target = state.units.find(unit => unit.id === String(raw.targetId || ''));
-            if (!target || target.defeated || target.fled) {
+            if (!target || target.defeated || target.fled || target.observing || target.surrendered) {
                 rejected.push(`Unknown target "${raw.targetId || ''}".`);
                 continue;
             }
@@ -1266,7 +1272,7 @@ export function normalizeSpecialEffects(value, state, options = {}) {
         }
         if (type === 'defeat') {
             const target = state.units.find(unit => unit.id === String(raw.targetId || ''));
-            if (!target || target.defeated || target.fled) {
+            if (!target || target.defeated || target.fled || target.observing || target.surrendered) {
                 rejected.push(`Unknown target "${raw.targetId || ''}".`);
                 continue;
             }
@@ -1296,7 +1302,7 @@ export function normalizeSpecialEffects(value, state, options = {}) {
         }
         if (type === 'transform') {
             const target = state.units.find(unit => unit.id === String(raw.targetId || ''));
-            if (!target || target.defeated || target.fled) {
+            if (!target || target.defeated || target.fled || target.observing || target.surrendered) {
                 rejected.push(`Unknown target "${raw.targetId || ''}".`);
                 continue;
             }
@@ -2445,8 +2451,8 @@ export function buildLocalAiActions(state, unitIds, options = {}) {
     const canUse = (type) => !catalog || catalog.some(entry => entry.type === type && entry.enabled !== false);
     for (const unitId of ids) {
         const unit = state.units.find(candidate => candidate.id === unitId);
-        if (!unit || unit.defeated || unit.fled || unit.downed || unit.doneForRound) continue;
-        const allTargets = livingUnits(state).filter(target => target.id !== unit.id && hostileTo(unit, target));
+        if (!unit || unit.defeated || unit.fled || unit.downed || unit.doneForRound || unit.observing || unit.surrendered) continue;
+        const allTargets = livingUnits(state).filter(target => target.id !== unit.id && !target.observing && !target.surrendered && hostileTo(unit, target));
         if (!allTargets.length) {
             if (canUse('wait')) actions.push({ type: 'wait', unitId: unit.id });
             continue;
@@ -2486,6 +2492,8 @@ export function buildLocalAiActions(state, unitIds, options = {}) {
                 && other.downed
                 && !other.defeated
                 && !other.fled
+                && !other.observing
+                && !other.surrendered
                 && !other.stabilized
                 && !hostileTo(unit, other)
                 && (theater || chebyshev(unit, other) <= 1));
@@ -2733,7 +2741,7 @@ export async function runAgentTurn(state, unitIds, settings, options = {}) {
     const mode = options.mode === 'traditional' ? 'traditional' : 'tactical';
     const ids = (Array.isArray(unitIds) ? unitIds : []).filter(id => {
         const unit = state.units.find(candidate => candidate.id === id);
-        return unit && !unit.defeated && !unit.fled && !unit.downed;
+        return unit && !unit.defeated && !unit.fled && !unit.downed && !unit.observing && !unit.surrendered;
     });
     if (!ids.length) return { source: 'none', applied: [], rejected: [], ended: state.status !== 'active', error: '', attempts: 0 };
 

@@ -8,7 +8,10 @@ vi.mock('../../../../script.js', () => ({
 import { getSettings, CHAT_STATE_GLOBAL_UI_KEYS } from '../src/state/settings.js';
 import { hydrateEncounterState } from '../src/features/tactical-combat/tactical-combat-engine.js';
 import { buildDefaultSettings } from '../src/state/defaults.js';
-import { buildClassCodexMarkup } from '../src/features/class-system/class-system-ui.js';
+import {
+    buildClassCodexMarkup,
+    buildFloatingClassWidgetMarkup,
+} from '../src/features/class-system/class-system-ui.js';
 import {
     captureClassSystemSnapshot,
     createEmptyClassSystemState,
@@ -546,5 +549,54 @@ Mastery: ((XPBAR)) 30/100
         })).toBe(true);
         expect(settings.classSystemByChat[chatId].mastery).toBe(10);
         expect(aiMsg.extra.rpgClassSystemResult['2']).toBeUndefined();
+    });
+
+    it('ships floating Class mini-widget, tracker header toggle, Discover Classes button, and combatRequirePcInvolvement setting', async () => {
+        const defaults = buildDefaultSettings();
+        expect(defaults.classSystemFloatingWidget).toBe(false);
+        expect(defaults.combatRequirePcInvolvement).toBe(false);
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemFloatingWidget');
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('combatRequirePcInvolvement');
+
+        const { readFileSync } = await import('node:fs');
+        const settingsHtml = readFileSync(new URL('../settings.html', import.meta.url), 'utf8');
+        expect(settingsHtml).toContain('id="rpg_class_system_floating_widget"');
+        expect(settingsHtml).toContain('id="rpg_combat_require_pc_involvement"');
+
+        const { buildPanelMarkup } = await import('../src/ui/panel/panel-markup.js');
+        const panelHtml = buildPanelMarkup({ settings: defaults, agentPanelCollapsedClass: '' });
+        expect(panelHtml).toContain('id="rt-class-widget-btn"');
+        expect(panelHtml).toContain('data-class-widget-toggle');
+
+        const state = createEmptyClassSystemState('chat-widget', 'Spellblade');
+        state.mastery = 75;
+        state.tier = 'expert';
+        state.ambition = {
+            targetName: 'Arcane Sovereign',
+            targetClassId: 'arcane-sovereign',
+            kind: 'promotion',
+            status: 'ready',
+            steps: [
+                { id: 's1', label: 'Master Spellblade', type: 'mechanical', done: true },
+                { id: 's2', label: 'Forge bonded blade', type: 'narrative', done: true },
+            ],
+        };
+
+        const expandedWidget = buildFloatingClassWidgetMarkup(state, { classSystemEnabled: true, classSystemFloatingWidget: true }, { collapsed: false });
+        expect(expandedWidget).toContain('Spellblade');
+        expect(expandedWidget).toContain('75/100');
+        expect(expandedWidget).toContain('Arcane Sovereign');
+        expect(expandedWidget).toContain('data-cs-widget-drag="1"');
+        expect(expandedWidget).toContain('data-cs-widget-action="open-codex"');
+        expect(expandedWidget).toContain('data-cs-widget-action="toggle-collapse"');
+        expect(expandedWidget).toContain('data-cs-widget-action="close-widget"');
+        expect(expandedWidget).toContain('rt-cfw-ready-dot');
+
+        const collapsedWidget = buildFloatingClassWidgetMarkup(state, { classSystemEnabled: true, classSystemFloatingWidget: true }, { collapsed: true });
+        expect(collapsedWidget).toContain('is-collapsed');
+
+        const codexHtml = buildClassCodexMarkup(state, createEmptySkillRegistry(), { classSystemEnabled: true });
+        expect(codexHtml).toContain('data-cs-action="discover-classes"');
+        expect(codexHtml).toContain('Discover Classes');
     });
 });
