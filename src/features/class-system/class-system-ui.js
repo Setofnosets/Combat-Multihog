@@ -43,6 +43,11 @@ import {
 } from './class-system-memo.js';
 import { DEFAULT_CLASS_SYSTEM_GM_PROMPT } from './class-system-prompts.js';
 import {
+    getAvailableLorebookNames,
+    normalizeLorebookFilterList,
+    summarizeClassLorebookSelection,
+} from './class-system-lorebooks.js';
+import {
     ensureSkillRegistry,
     findSkillClass,
     normalizeSkillKey,
@@ -677,13 +682,86 @@ function renderMasteredAndHistorySection(state, registry, evalCtx = {}) {
     </section>`;
 }
 
+function renderCodexLorebooksBar(settings = {}, options = {}) {
+    const summary = summarizeClassLorebookSelection(settings);
+    const isOpen = options.lorebooksOpen === true;
+    const isLoading = options.lorebooksLoading === true;
+    const availableBooks = normalizeLorebookFilterList(options.availableLorebooks);
+    const selectedBooks = summary.books;
+    const selectedSet = new Set(selectedBooks);
+    const availableSet = new Set(availableBooks);
+    const allDisplayBooks = [
+        ...availableBooks,
+        ...selectedBooks.filter(book => !availableSet.has(book)),
+    ];
+
+    const badgeClass = summary.enabled ? 'rt-cs-status-ready' : 'rt-cs-status-idle';
+    const selectedPreview = summary.enabled && summary.count > 1
+        ? `<span class="rt-cs-hint">${escapeHtml(summary.books.slice(0, 3).join(', '))}${summary.count > 3 ? ` +${summary.count - 3} more` : ''}</span>`
+        : '';
+
+    let pickerHtml = '';
+    if (isOpen) {
+        let listHtml = '';
+        if (summary.enabled) {
+            if (isLoading) {
+                listHtml = `<div class="rt-cs-empty-inline">Loading available lorebooks…</div>`;
+            } else if (!allDisplayBooks.length) {
+                listHtml = `<div class="rt-cs-empty-inline">No lorebooks found. Click Refresh after adding lorebooks in SillyTavern.</div>`;
+            } else {
+                listHtml = `<div class="rt-cs-lorebook-picker-list">${allDisplayBooks.map(bookName => {
+                    const checked = selectedSet.has(bookName) ? ' checked' : '';
+                    const missingTag = !availableSet.has(bookName)
+                        ? ' <span class="rt-cs-lorebook-missing">(not found)</span>'
+                        : '';
+                    return `<label class="rt-cs-lorebook-option">
+                        <input type="checkbox" data-cs-change="toggle-lorebook-book" data-book="${escapeHtml(bookName)}"${checked} />
+                        <span>${escapeHtml(bookName)}${missingTag}</span>
+                    </label>`;
+                }).join('')}</div>`;
+            }
+        }
+
+        const clearBtn = summary.enabled && summary.count > 0
+            ? `<button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="clear-lorebook-filter">Use All</button>`
+            : '';
+
+        pickerHtml = `<div class="rt-cs-lorebook-picker-body">
+            <div class="rt-cs-lorebook-head-row">
+                <label class="rt-cs-lorebook-option">
+                    <input type="checkbox" data-cs-change="toggle-inject-lorebooks"${summary.enabled ? ' checked' : ''} />
+                    <span><strong>Inject Lorebooks into Class Codex</strong></span>
+                </label>
+                <div class="rt-cs-head-actions">
+                    ${clearBtn}
+                    <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="refresh-lorebooks">↻ Refresh</button>
+                </div>
+            </div>
+            <div class="rt-cs-hint">Selected lorebooks feed into Class Card &amp; Ambition compilation. With none checked, all available lorebooks are included.</div>
+            ${listHtml}
+        </div>`;
+    }
+
+    return `<section class="rt-cs-lorebook-bar" data-cs-lorebook-bar="1">
+        <div class="rt-cs-lorebook-bar-head">
+            <div class="rt-cs-lorebook-bar-summary">
+                <strong>📚 Lorebook Injection:</strong>
+                <span class="rt-cs-status-badge ${badgeClass}">${escapeHtml(summary.label)}</span>
+                ${selectedPreview}
+            </div>
+            <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="toggle-lorebook-panel">${isOpen ? 'Hide Lorebooks' : 'Select Lorebooks'}</button>
+        </div>
+        ${pickerHtml}
+    </section>`;
+}
+
 /**
  * Pure, zero-DOM HTML builder for the Dynamic Class Codex modal content.
  *
  * @param {object|null} state
  * @param {object|null} registry
  * @param {Record<string, any>} [settings]
- * @param {{ editingClassId?: string, inspectedClassId?: string, inspectedClassName?: string, statusMessage?: string, busyMessage?: string, pendingConfirm?: object|null, level?: number, inCombat?: boolean, sandboxBypass?: boolean }} [options]
+ * @param {{ editingClassId?: string, inspectedClassId?: string, inspectedClassName?: string, statusMessage?: string, busyMessage?: string, pendingConfirm?: object|null, level?: number, inCombat?: boolean, sandboxBypass?: boolean, lorebooksOpen?: boolean, lorebooksLoading?: boolean, availableLorebooks?: string[] }} [options]
  * @returns {string}
  */
 export function buildClassCodexMarkup(state, registry, settings = {}, options = {}) {
@@ -740,6 +818,7 @@ export function buildClassCodexMarkup(state, registry, settings = {}, options = 
         ${statusBanner}
         ${confirmBar}
         <div class="rt-cs-body">
+            ${renderCodexLorebooksBar(settings, safeOptions)}
             ${renderActiveClassSection(safeState, registry, safeOptions)}
             ${renderInspectedClassSection(safeState, registry, safeOptions)}
             ${renderAmbitionSection(safeState, evalCtx)}
@@ -909,6 +988,22 @@ function ensureFallbackStyles() {
 :where(.rt-cs-editor-actions) { display: flex; gap: 8px; }
 :where(.rt-cs-subhead) { font-size: 0.82em; text-transform: uppercase; letter-spacing: 0.04em; opacity: 0.7; font-weight: 700; }
 :where(.rt-cs-empty), :where(.rt-cs-empty-inline), :where(.rt-cs-hint) { font-size: 0.88em; opacity: 0.72; }
+:where(.rt-cs-lorebook-bar) {
+    background: rgba(56, 189, 248, 0.06); border: 1px solid rgba(56, 189, 248, 0.22);
+    border-radius: 8px; padding: 9px 12px; display: flex; flex-direction: column; gap: 8px;
+}
+:where(.rt-cs-lorebook-bar-head), :where(.rt-cs-lorebook-head-row) {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+:where(.rt-cs-lorebook-bar-summary) { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 0.88em; }
+:where(.rt-cs-lorebook-picker-body) { display: flex; flex-direction: column; gap: 6px; }
+:where(.rt-cs-lorebook-picker-list) {
+    max-height: 140px; overflow-y: auto; border: 1px solid rgba(255,255,255,0.12);
+    border-radius: 6px; padding: 6px 8px; background: rgba(0,0,0,0.24);
+    display: flex; flex-direction: column; gap: 4px;
+}
+:where(.rt-cs-lorebook-option) { display: flex; align-items: center; gap: 7px; font-size: 0.88em; cursor: pointer; }
+:where(.rt-cs-lorebook-missing) { font-size: 0.8em; opacity: 0.65; font-style: italic; }
 `;
     document.head.appendChild(style);
 }
@@ -971,6 +1066,10 @@ function dispatchClassSystemChanged() {
 export function closeClassCodexModal() {
     if (typeof document !== 'undefined') {
         const overlay = document.getElementById(CODEX_OVERLAY_ID);
+        if (_activeModalSession?.overlay) {
+            if (_activeModalSession.onClick) _activeModalSession.overlay.removeEventListener('click', _activeModalSession.onClick);
+            if (_activeModalSession.onChange) _activeModalSession.overlay.removeEventListener('change', _activeModalSession.onChange);
+        }
         if (overlay) overlay.remove();
         if (_activeKeydownHandler) {
             document.removeEventListener('keydown', _activeKeydownHandler);
@@ -992,6 +1091,7 @@ export function closeClassCodexModal() {
  *   setCurrentMemo?: (memo: string) => any,
  *   renderTracker?: () => any,
  *   mirrorSkillRegistryToLorebook?: (settings: object, options?: object) => Promise<any>|any,
+ *   getAvailableLorebookNames?: () => Promise<string[]>|string[],
  * }} [deps]
  * @returns {HTMLElement|null}
  */
@@ -1017,6 +1117,9 @@ export function openClassCodexModal(deps = {}) {
     const mirrorLorebookFn = typeof safeDeps.mirrorSkillRegistryToLorebook === 'function'
         ? safeDeps.mirrorSkillRegistryToLorebook
         : null;
+    const listLorebooksFn = typeof safeDeps.getAvailableLorebookNames === 'function'
+        ? safeDeps.getAvailableLorebookNames
+        : () => getAvailableLorebookNames();
 
     let overlay = document.getElementById(CODEX_OVERLAY_ID);
     if (!overlay) {
@@ -1034,6 +1137,9 @@ export function openClassCodexModal(deps = {}) {
         busyMessage: '',
         busy: false,
         pendingConfirm: null,
+        lorebooksOpen: false,
+        lorebooksLoading: false,
+        availableLorebooks: [],
     };
 
     const readWorkingContext = () => {
@@ -1065,7 +1171,32 @@ export function openClassCodexModal(deps = {}) {
             pendingConfirm: uiState.pendingConfirm,
             level,
             inCombat,
+            lorebooksOpen: uiState.lorebooksOpen,
+            lorebooksLoading: uiState.lorebooksLoading,
+            availableLorebooks: uiState.availableLorebooks,
         });
+    };
+
+    const refreshModalLorebooks = async () => {
+        uiState.lorebooksLoading = true;
+        renderModal();
+        try {
+            const names = await listLorebooksFn();
+            uiState.availableLorebooks = normalizeLorebookFilterList(names);
+        } catch (_) {
+            uiState.availableLorebooks = [];
+        } finally {
+            uiState.lorebooksLoading = false;
+            renderModal();
+        }
+    };
+
+    const persistLorebookSettingChange = (reason) => {
+        const settings = getSettingsFn() || {};
+        try { saveSettingsFn(); } catch (_) { /* non-fatal */ }
+        syncClassSystemSettingsUi(safeDeps);
+        try { onStateChangedFn({ settings, reason }); } catch (_) { /* non-fatal */ }
+        dispatchClassSystemChanged();
     };
 
     const commitMutation = (state, settings, chatId, reason, opts = {}) => {
@@ -1108,6 +1239,31 @@ export function openClassCodexModal(deps = {}) {
 
         if (action === 'close') {
             closeClassCodexModal();
+            return;
+        }
+
+        if (action === 'toggle-lorebook-panel') {
+            uiState.lorebooksOpen = !uiState.lorebooksOpen;
+            if (uiState.lorebooksOpen) {
+                await refreshModalLorebooks();
+            } else {
+                renderModal();
+            }
+            return;
+        }
+
+        if (action === 'refresh-lorebooks') {
+            await refreshModalLorebooks();
+            return;
+        }
+
+        if (action === 'clear-lorebook-filter') {
+            const settings = getSettingsFn();
+            if (settings && typeof settings === 'object') {
+                settings.classSystemLorebookFilter = [];
+                persistLorebookSettingChange('clear_lorebook_filter');
+            }
+            renderModal();
             return;
         }
 
@@ -1270,9 +1426,12 @@ export function openClassCodexModal(deps = {}) {
                     if (slugifySkill(res.classCard.id || res.classCard.name, '') === state.activeClassId) {
                         seedPromotionsFromCard(state, res.classCard);
                     }
+                    const loreNote = res.lorebookBooksUsed?.length
+                        ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
+                        : '';
                     uiState.statusMessage = res.fallback
                         ? `Compiled ${targetName} using local fallback.`
-                        : `Compiled Class Card for ${targetName}.`;
+                        : `Compiled Class Card for ${targetName}${loreNote}.`;
                     commitMutation(state, settings, chatId, 'compile_class_card', { mirrorLorebook: true });
                 } else {
                     uiState.statusMessage = `Could not compile Class Card for ${targetName}.`;
@@ -1320,9 +1479,12 @@ export function openClassCodexModal(deps = {}) {
                     { force: false },
                 );
                 if (res.ok && res.classCard) {
+                    const loreNote = res.lorebookBooksUsed?.length
+                        ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
+                        : '';
                     uiState.statusMessage = res.fallback
                         ? `Compiled ${res.classCard.name} (local fallback).`
-                        : `Compiled Class Card for ${res.classCard.name}.`;
+                        : `Compiled Class Card for ${res.classCard.name}${loreNote}.`;
                     try { saveSettingsFn(); } catch (_) { /* non-fatal */ }
                     if (mirrorLorebookFn) {
                         try {
@@ -1551,8 +1713,9 @@ export function openClassCodexModal(deps = {}) {
     };
 
     // Replace previous listeners cleanly when reusing an existing overlay.
-    if (_activeModalSession?.overlay === overlay && _activeModalSession.onClick) {
-        overlay.removeEventListener('click', _activeModalSession.onClick);
+    if (_activeModalSession?.overlay === overlay) {
+        if (_activeModalSession.onClick) overlay.removeEventListener('click', _activeModalSession.onClick);
+        if (_activeModalSession.onChange) overlay.removeEventListener('change', _activeModalSession.onChange);
     }
     if (_activeKeydownHandler) {
         document.removeEventListener('keydown', _activeKeydownHandler);
@@ -1570,6 +1733,39 @@ export function openClassCodexModal(deps = {}) {
         void handleAction(actionEl);
     };
 
+    const onChange = (event) => {
+        const changeEl = event.target?.closest?.('[data-cs-change]');
+        if (!changeEl || !overlay.contains(changeEl)) return;
+        const kind = changeEl.dataset.csChange || '';
+        const settings = getSettingsFn();
+        if (!settings || typeof settings !== 'object') return;
+
+        if (kind === 'toggle-inject-lorebooks') {
+            settings.classSystemInjectLorebooks = !!changeEl.checked;
+            persistLorebookSettingChange('toggle_inject_lorebooks');
+            if (settings.classSystemInjectLorebooks && !uiState.availableLorebooks.length) {
+                void refreshModalLorebooks();
+            } else {
+                renderModal();
+            }
+            return;
+        }
+
+        if (kind === 'toggle-lorebook-book') {
+            const book = String(changeEl.dataset.book || '').trim();
+            if (!book) return;
+            const current = normalizeLorebookFilterList(settings.classSystemLorebookFilter);
+            if (changeEl.checked) {
+                if (!current.includes(book)) current.push(book);
+                settings.classSystemLorebookFilter = current;
+            } else {
+                settings.classSystemLorebookFilter = current.filter(name => name !== book);
+            }
+            persistLorebookSettingChange('toggle_lorebook_filter');
+            renderModal();
+        }
+    };
+
     const onKeydown = (event) => {
         if (event.key === 'Escape') {
             closeClassCodexModal();
@@ -1577,9 +1773,10 @@ export function openClassCodexModal(deps = {}) {
     };
 
     overlay.addEventListener('click', onClick);
+    overlay.addEventListener('change', onChange);
     document.addEventListener('keydown', onKeydown);
     _activeKeydownHandler = onKeydown;
-    _activeModalSession = { overlay, onClick };
+    _activeModalSession = { overlay, onClick, onChange };
 
     renderModal();
     return overlay;
@@ -1591,6 +1788,86 @@ function resolveSettingsFromArg(depsOrSettings) {
     if (!depsOrSettings || typeof depsOrSettings !== 'object') return null;
     if (typeof depsOrSettings.getSettings === 'function') return depsOrSettings.getSettings();
     return depsOrSettings;
+}
+
+/**
+ * Populate the multi-select Class Codex lorebook checklist inside Settings,
+ * matching the State Tracker's `#rpg_tracker_lorebook_list` UX.
+ *
+ * @param {object} [deps]
+ * @returns {Promise<string[]>}
+ */
+export async function refreshClassSystemLorebookList(deps = {}) {
+    if (typeof document === 'undefined') return [];
+    const listEl = document.getElementById('rpg_class_system_lorebook_list');
+    if (!listEl) return [];
+
+    const safeDeps = deps && typeof deps === 'object' ? deps : {};
+    const getSettingsFn = typeof safeDeps.getSettings === 'function'
+        ? safeDeps.getSettings
+        : () => resolveSettingsFromArg(safeDeps);
+    const saveSettingsFn = typeof safeDeps.saveSettings === 'function' ? safeDeps.saveSettings : () => {};
+    const onStateChangedFn = typeof safeDeps.onStateChanged === 'function' ? safeDeps.onStateChanged : () => {};
+    const listLorebooksFn = typeof safeDeps.getAvailableLorebookNames === 'function'
+        ? safeDeps.getAvailableLorebookNames
+        : () => getAvailableLorebookNames();
+
+    const settings = getSettingsFn() || {};
+    const selectedBooks = normalizeLorebookFilterList(settings.classSystemLorebookFilter);
+    const selectedSet = new Set(selectedBooks);
+
+    let worldNames = [];
+    try {
+        worldNames = normalizeLorebookFilterList(await listLorebooksFn());
+    } catch (_) {
+        worldNames = [];
+    }
+
+    const availableSet = new Set(worldNames);
+    const allDisplayBooks = [
+        ...worldNames,
+        ...selectedBooks.filter(book => !availableSet.has(book)),
+    ];
+
+    listEl.innerHTML = '';
+
+    if (!allDisplayBooks.length) {
+        listEl.innerHTML = '<i style="opacity:0.6;">No lorebooks found.</i>';
+        return [];
+    }
+
+    for (const bookName of allDisplayBooks) {
+        const label = document.createElement('label');
+        label.className = 'checkbox_label';
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.dataset.book = bookName;
+        input.checked = selectedSet.has(bookName);
+
+        const span = document.createElement('span');
+        span.textContent = !availableSet.has(bookName) ? `${bookName} (not found)` : bookName;
+
+        input.addEventListener('change', () => {
+            const liveSettings = getSettingsFn();
+            if (!liveSettings || typeof liveSettings !== 'object') return;
+            const current = normalizeLorebookFilterList(liveSettings.classSystemLorebookFilter);
+            if (input.checked) {
+                if (!current.includes(bookName)) current.push(bookName);
+                liveSettings.classSystemLorebookFilter = current;
+            } else {
+                liveSettings.classSystemLorebookFilter = current.filter(name => name !== bookName);
+            }
+            try { saveSettingsFn(); } catch (_) { /* non-fatal */ }
+            try { onStateChangedFn({ settings: liveSettings, reason: 'toggle_lorebook_filter' }); } catch (_) { /* non-fatal */ }
+            dispatchClassSystemChanged();
+        });
+
+        label.appendChild(input);
+        label.appendChild(span);
+        listEl.appendChild(label);
+    }
+
+    return worldNames;
 }
 
 /**
@@ -1619,6 +1896,28 @@ export function syncClassSystemSettingsUi(deps = {}) {
     const sandboxEl = document.getElementById('rpg_class_system_sandbox_bypass');
     if (sandboxEl) sandboxEl.checked = settings.classSystemSandboxBypass === true;
 
+    const injectLoreEl = document.getElementById('rpg_class_system_inject_lorebooks');
+    if (injectLoreEl) injectLoreEl.checked = settings.classSystemInjectLorebooks === true;
+
+    const loreGroupEl = document.getElementById('rpg_class_system_lorebook_filter_group');
+    if (loreGroupEl) {
+        loreGroupEl.style.display = settings.classSystemInjectLorebooks === true ? '' : 'none';
+    }
+    if (settings.classSystemInjectLorebooks === true) {
+        const listEl = document.getElementById('rpg_class_system_lorebook_list');
+        if (listEl) {
+            const existingInputs = listEl.querySelectorAll('input[type="checkbox"][data-book]');
+            if (existingInputs.length > 0) {
+                const selectedSet = new Set(normalizeLorebookFilterList(settings.classSystemLorebookFilter));
+                existingInputs.forEach(inp => {
+                    inp.checked = selectedSet.has(String(inp.dataset.book || ''));
+                });
+            } else {
+                void refreshClassSystemLorebookList(deps);
+            }
+        }
+    }
+
     const promptEl = document.getElementById('rpg_class_system_gm_prompt');
     if (promptEl) {
         if ('placeholder' in promptEl) {
@@ -1644,6 +1943,7 @@ export function syncClassSystemSettingsUi(deps = {}) {
  *   setCurrentMemo?: (memo: string) => any,
  *   renderTracker?: () => any,
  *   mirrorSkillRegistryToLorebook?: (settings: object, options?: object) => Promise<any>|any,
+ *   getAvailableLorebookNames?: () => Promise<string[]>|string[],
  * }} [deps]
  */
 export function bindClassSystemSettings(deps = {}) {
@@ -1704,6 +2004,31 @@ export function bindClassSystemSettings(deps = {}) {
             if (!settings) return;
             settings.classSystemSandboxBypass = !!sandboxEl.checked;
             notify('toggle_sandbox_bypass');
+        });
+    }
+
+    const injectLoreEl = document.getElementById('rpg_class_system_inject_lorebooks');
+    if (injectLoreEl && !injectLoreEl._csBound) {
+        injectLoreEl._csBound = true;
+        injectLoreEl.addEventListener('change', async () => {
+            const settings = getSettingsFn();
+            if (!settings) return;
+            settings.classSystemInjectLorebooks = !!injectLoreEl.checked;
+            const loreGroupEl = document.getElementById('rpg_class_system_lorebook_filter_group');
+            if (loreGroupEl) loreGroupEl.style.display = settings.classSystemInjectLorebooks ? '' : 'none';
+            if (settings.classSystemInjectLorebooks) {
+                await refreshClassSystemLorebookList(safeDeps);
+            }
+            notify('toggle_inject_lorebooks');
+        });
+    }
+
+    const refreshLoreBtn = document.getElementById('rpg_class_system_lorebook_refresh');
+    if (refreshLoreBtn && !refreshLoreBtn._csBound) {
+        refreshLoreBtn._csBound = true;
+        refreshLoreBtn.addEventListener('click', async (event) => {
+            event.preventDefault();
+            await refreshClassSystemLorebookList(safeDeps);
         });
     }
 

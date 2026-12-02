@@ -14981,4 +14981,93 @@ body.rt-tc-modal-open {
     flex-shrink: 0;
 }
 
+.rt-cs-lorebook-head-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.rt-cs-lorebook-refresh-btn {
+    font-size: 0.78em !important;
+    padding: 2px 8px !important;
+    margin: 0 !important;
+}
+
+.rt-cs-lorebook-filter-group {
+    margin-top: 6px;
+    max-height: 140px;
+    overflow-y: auto;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 5px;
+    padding: 6px 8px;
+    background: rgba(0, 0, 0, 0.22);
+}
+
+.rt-cs-lorebook-list {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+}
+
+.rt-cs-lorebook-list .checkbox_label {
+    font-size: 0.9em;
+    margin: 0;
+}
+
+.rt-cs-lorebook-bar {
+    background: rgba(56, 189, 248, 0.06);
+    border: 1px solid rgba(56, 189, 248, 0.22);
+    border-radius: 8px;
+    padding: 9px 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+}
+
+.rt-cs-lorebook-bar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.rt-cs-lorebook-bar-summary {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    font-size: 0.88em;
+}
+
+.rt-cs-lorebook-picker-list {
+    max-height: 140px;
+    overflow-y: auto;
+    border: 1px solid rgba(255, 255, 255, 0.12);
+    border-radius: 6px;
+    padding: 6px 8px;
+    background: rgba(0, 0, 0, 0.24);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.rt-cs-lorebook-option {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-size: 0.88em;
+    cursor: pointer;
+    padding: 2px 0;
+}
+
+.rt-cs-lorebook-missing {
+    font-size: 0.8em;
+    opacity: 0.65;
+    font-style: italic;
+}
+
+
 

@@ -60,7 +60,7 @@ export const DEFAULT_CLASS_COMPILER_PROMPT = `You are the Dynamic Class Card Com
 
 Rules:
 - Return ONLY a single valid JSON object. No prose, no markdown fences, no commentary.
-- Ground flavor, progression, skills, and promotion paths in the provided world setting and lorebooks.
+- Ground flavor, progression, skills, and promotion paths in the provided world setting and any injected \`activeLorebooks\` entries. When \`activeLorebooks\` defines specific lore classes, orders, magic systems, techniques, or advancement paths relevant to this class, follow that canon faithfully rather than inventing contradictory boilerplate.
 - Progression profile:
   - \`combatTier\`: one of \`"low"\`, \`"medium"\`, \`"high"\`.
   - \`hitDie\`: one of \`"d6"\`, \`"d8"\`, \`"d10"\`, \`"d12"\`.
@@ -121,11 +121,12 @@ JSON Schema:
   ]
 }`;
 
-export const DEFAULT_AMBITION_COMPILER_PROMPT = `You are the Dynamic Class Ambition Compiler. Given a pinned target class, {{user}}'s active class & history, campaign context, and any known unlock condition, compile 2 to 4 concrete checklist steps required to unlock or transition into that class.
+export const DEFAULT_AMBITION_COMPILER_PROMPT = `You are the Dynamic Class Ambition Compiler. Given a pinned target class, {{user}}'s active class & history, campaign context, any injected \`activeLorebooks\` entries, and any known unlock condition, compile 2 to 4 concrete checklist steps required to unlock or transition into that class.
 
 Rules:
 - Return ONLY a single valid JSON object with a \`steps\` array. No prose, no markdown fences.
 - Produce between 2 and 4 steps mixing mechanical requirements and grounded narrative milestones.
+- When \`activeLorebooks\` is provided, ground narrative milestones in real factions, guilds, mentors, temples, rituals, or prerequisites from those lorebooks whenever relevant.
 - Mechanical steps (\`type: "mechanical"\`) MUST use one of these supported \`rule\` objects:
   - \`{ "kind": "mastery", "classId": "<slug>", "min": 100 }\` (or omit \`classId\` for current active class)
   - \`{ "kind": "level", "min": <number> }\`
