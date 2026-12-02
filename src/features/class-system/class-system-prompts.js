@@ -8,7 +8,7 @@
  */
 
 import { getMasteryTier } from './class-system-constants.js';
-import { findSkillClass } from '../skill-registry/skill-registry.js';
+import { findSkillClass, slugifySkill } from '../skill-registry/skill-registry.js';
 
 export const DEFAULT_CLASS_SYSTEM_GM_PROMPT = `<class_system>
 You are running the Dynamic Class System for {{user}}. Code tracks exact mastery arithmetic, unlock tiers, ambitions, and [CLASS_SYSTEM] state; your role is to narrate growth organically and emit the exact inline OOC annotations below whenever class progression occurs.
@@ -34,6 +34,7 @@ Use these exact italicized inline annotations on their own line or at the end of
 - Hybrid class formed: \`*(Hybrid class formed: <HybridName> — combines <ClassA> and <ClassB>. Reason: <...>)*\`
 - Potential hybrid discovered: \`*(Potential hybrid discovered: <HybridName> — combines <CurrentClass> and <OtherClass>. Condition: <...>)*\`
 - Class option revealed: \`*(Class option revealed: <ClassName> — <Promotion Path|Hybrid|Discoverable>. Condition: <...>)*\`
+- Class option ready / unlocked: \`*(Class option ready: <ClassName>)*\` (or \`*(Class option ready: <ClassName>. Reason: <...>)*\`) when {{user}} fulfills the story condition for a Promotion, Hybrid, or Discoverable class without needing a pinned Ambition.
 - Class option lost: \`*(Class option lost: <ClassName>. Reason: <...>)*\`
 - Class option updated: \`*(Class option updated: <ClassName>. New condition: <...>)*\`
 - Ambition set / cleared / progress:
@@ -220,6 +221,17 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
         }
         if (state.forcedArc?.className) {
             statusLines.push(`Forced Class Arc Active: ${state.forcedArc.className}${state.forcedArc.cause ? ` (Cause: ${state.forcedArc.cause})` : ''}.`);
+            const priorId = state.forcedArc.priorClassId || slugifySkill(state.forcedArc.priorClassName || '', '');
+            const priorHist = (priorId && state.history?.[priorId]) || null;
+            const priorClassName = state.forcedArc.priorClassName || priorHist?.name || '';
+            const priorMastery = priorHist
+                ? (priorHist.mastered ? 100 : (Number(priorHist.mastery) || 0))
+                : 0;
+            if (priorMastery >= 25 && priorClassName) {
+                statusLines.push(
+                    `Forced Arc Hybrid Opportunity: {{user}} previously reached ${priorMastery}/100 in ${priorClassName}. If {{user}} keeps that identity alive during ${state.forcedArc.className}, you may organically reveal a fitting hybrid via *(Potential hybrid discovered: <FittingHybridName> — combines ${priorClassName} and ${state.forcedArc.className}. Condition: <...>)* — only when narratively earned.`,
+                );
+            }
         }
         statusLines.push(`[/CLASS_SYSTEM_CONTEXT]`);
         parts.push(statusLines.join('\n'));

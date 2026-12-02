@@ -117,6 +117,7 @@ function upsertRosterEntry(state, bucket, rawItem) {
         if (rawItem.condition) existing.condition = cleanStr(rawItem.condition, 240);
         if (parents.length) existing.parents = parents;
         if (rawItem.status) existing.status = rawItem.status;
+        if (typeof rawItem.gmReady === 'boolean') existing.gmReady = rawItem.gmReady;
         if (rawItem.reason != null) existing.reason = cleanStr(rawItem.reason, 240);
         if (rawItem.fromClassId) existing.fromClassId = slugifySkill(rawItem.fromClassId, '');
         return existing;
@@ -128,6 +129,7 @@ function upsertRosterEntry(state, bucket, rawItem) {
         condition: cleanStr(rawItem.condition, 240),
         parents,
         status: rawItem.status || 'available',
+        gmReady: rawItem.gmReady === true,
         reason: cleanStr(rawItem.reason, 240),
         fromClassId: rawItem.fromClassId ? slugifySkill(rawItem.fromClassId, '') : '',
         addedAt: Number(rawItem.addedAt) || Date.now(),
@@ -624,6 +626,7 @@ export function advanceAmbitionStep(state, milestoneText = '', stepId = '', opti
 }
 
 function masteryForClass(state, classId) {
+    if (!state || typeof state !== 'object') return 0;
     if (!classId || classId === state.activeClassId) {
         const activeMastery = Number(state.mastery) || 0;
         const histMastery = Number(state.history?.[state.activeClassId]?.mastery) || 0;
@@ -720,7 +723,7 @@ export function evaluateAmbitionStatus(state, context = {}) {
     } else {
         ambition.status = 'active';
         ambition.blockedReason = '';
-        if (rosterHit?.item && rosterHit.item.status === 'ready') {
+        if (rosterHit?.item && rosterHit.item.status === 'ready' && rosterHit.item.gmReady !== true) {
             rosterHit.item.status = 'available';
         }
     }
@@ -1070,6 +1073,7 @@ export function applyClassSystemAnnotations(state, text, registry = null, option
                 const hit = findRosterEntry(state, ann.className);
                 if (hit) {
                     hit.item.status = 'lost';
+                    hit.item.gmReady = false;
                     hit.item.reason = ann.reason || 'Option lost';
                     applied.push({ annotation: ann, result: { ok: true, bucket: hit.bucket, entry: hit.item } });
                 } else {
@@ -1077,6 +1081,7 @@ export function applyClassSystemAnnotations(state, text, registry = null, option
                     const entry = upsertRosterEntry(state, 'discoverables', {
                         name: ann.className,
                         status: 'lost',
+                        gmReady: false,
                         reason: ann.reason || 'Option lost',
                         addedAt: now,
                     });
@@ -1102,6 +1107,50 @@ export function applyClassSystemAnnotations(state, text, registry = null, option
                     });
                     applied.push({ annotation: ann, result: { ok: true, bucket: 'discoverables', entry } });
                 }
+                break;
+            }
+            case 'option_ready': {
+                const hit = findRosterEntry(state, ann.className);
+                let bucket = 'discoverables';
+                let entry = null;
+                if (hit) {
+                    hit.item.status = 'ready';
+                    hit.item.gmReady = true;
+                    if (ann.reason) hit.item.reason = cleanStr(ann.reason, 240);
+                    bucket = hit.bucket;
+                    entry = hit.item;
+                } else {
+                    entry = upsertRosterEntry(state, 'discoverables', {
+                        name: ann.className,
+                        status: 'ready',
+                        gmReady: true,
+                        reason: ann.reason,
+                        addedAt: now,
+                    });
+                }
+                const targetId = slugifySkill(ann.className, '');
+                const targetKey = normalizeSkillKey(ann.className);
+                if (state.ambition && (
+                    (targetId && state.ambition.targetClassId === targetId)
+                    || (targetKey && normalizeSkillKey(state.ambition.targetName) === targetKey)
+                )) {
+                    for (const step of (state.ambition.steps || [])) {
+                        if (step.type === 'narrative' && !step.done) {
+                            step.done = true;
+                            step.completedNote = cleanStr(ann.reason || 'Unlocked in story', 200);
+                        }
+                    }
+                    state.ambition.blockedReason = '';
+                    state.ambition.updatedAt = now;
+                    evaluateAmbitionStatus(state, { level: options.level, registry });
+                }
+                pushEvent(state, {
+                    type: 'option_ready',
+                    className: ann.className,
+                    reason: cleanStr(ann.reason, 200),
+                    at: now,
+                });
+                applied.push({ annotation: ann, result: { ok: !!entry, bucket, entry } });
                 break;
             }
             case 'ambition_set': {
@@ -1415,3 +1464,231 @@ export function syncClassLoadoutToRegistry(settings, state, ownerName = 'Player'
 
     return { synced, shelved, loadout };
 }
+
+function findRosterEntryReadonly(state, nameOrId) {
+    const roster = state?.roster;
+    if (!roster || typeof roster !== 'object') return null;
+    const id = slugifySkill(nameOrId, '');
+    const key = normalizeSkillKey(nameOrId);
+    if (!id && !key) return null;
+    for (const bucket of ['promotions', 'hybrids', 'discoverables']) {
+        const list = Array.isArray(roster[bucket]) ? roster[bucket] : [];
+        const found = list.find(item =>
+            item && ((id && item.classId === id) || (key && normalizeSkillKey(item.name) === key)),
+        );
+        if (found) return { bucket, item: found };
+    }
+    return null;
+}
+
+function matchesClassRef(ref, classId, className) {
+    const refId = slugifySkill(ref, '');
+    const refKey = normalizeSkillKey(ref);
+    if (classId && refId && refId === classId) return true;
+    const nameKey = normalizeSkillKey(className);
+    if (nameKey && refKey && refKey === nameKey) return true;
+    return false;
+}
+
+/**
+ * Purely evaluate whether transitioning to `target` is mechanically and
+ * situationally eligible, returning structured lock reasons, soft warnings,
+ * sandbox bypass state, and forced-arc escape hybrid status.
+ *
+ * @param {object} state
+ * @param {{ kind?: 'promotion'|'hybrid'|'discoverable'|'reequip'|'change', classId?: string, className?: string, status?: string, condition?: string, parents?: string[], reason?: string }} [target]
+ * @param {{ settings?: object, inCombat?: boolean, sandboxBypass?: boolean, registry?: object, level?: number, chatId?: string }} [context]
+ * @returns {{ allowed: boolean, locked: boolean, bypassActive: boolean, softWarning: string, reasons: string[], missingSummary: string, isForcedEscapeHybrid: boolean }}
+ */
+export function evaluateClassTransitionEligibility(state, target = {}, context = {}) {
+    const settings = context?.settings && typeof context.settings === 'object' ? context.settings : null;
+    const registry = context?.registry || settings?.skillRegistry || null;
+    const sandboxBypass = context?.sandboxBypass === true || settings?.classSystemSandboxBypass === true;
+
+    let inCombat = false;
+    if (typeof context?.inCombat === 'boolean') {
+        inCombat = context.inCombat;
+    } else if (settings) {
+        const chatId = context?.chatId || state?.chatId || '';
+        if (chatId && (
+            settings.tacticalCombatByChat?.[chatId]?.status === 'active'
+            || settings.traditionalCombatByChat?.[chatId]?.status === 'active'
+        )) {
+            inCombat = true;
+        } else if (typeof settings.currentMemo === 'string' && settings.currentMemo) {
+            const combatMatch = settings.currentMemo.match(/\[COMBAT\]([\s\S]*?)\[\/COMBAT\]/i);
+            if (combatMatch) {
+                const blockBody = combatMatch[1] || '';
+                if (!/END_COMBAT/i.test(blockBody) && !/COMBAT\s+STATE:\s*DORMANT/i.test(blockBody)) {
+                    inCombat = true;
+                }
+            }
+        }
+    }
+
+    const className = cleanStr(target?.className || '', 80);
+    const classId = slugifySkill(target?.classId || className, '');
+    const rosterHit = state ? findRosterEntryReadonly(state, classId || className) : null;
+    const rosterEntry = rosterHit?.item || null;
+    const registryCard = registry && (classId || className)
+        ? (findSkillClass(registry, classId) || findSkillClass(registry, className))
+        : null;
+
+    const kind = String(
+        target?.kind
+        || (rosterHit?.bucket === 'promotions' ? 'promotion'
+            : rosterHit?.bucket === 'hybrids' ? 'hybrid'
+                : rosterHit?.bucket === 'discoverables' ? 'discoverable'
+                    : 'change'),
+    ).trim().toLowerCase();
+
+    const status = target?.status !== undefined && target?.status !== ''
+        ? String(target.status).trim().toLowerCase()
+        : String(rosterEntry?.status || 'available').trim().toLowerCase();
+    const condition = target?.condition !== undefined
+        ? cleanStr(target.condition, 240)
+        : cleanStr(rosterEntry?.condition || '', 240);
+    const reason = target?.reason !== undefined
+        ? cleanStr(target.reason, 240)
+        : cleanStr(rosterEntry?.reason || '', 240);
+
+    let parents = [];
+    if (Array.isArray(target?.parents) && target.parents.length) {
+        parents = target.parents.map(p => cleanStr(p, 80)).filter(Boolean);
+    } else if (Array.isArray(rosterEntry?.parents) && rosterEntry.parents.length) {
+        parents = rosterEntry.parents.map(p => cleanStr(p, 80)).filter(Boolean);
+    } else if (Array.isArray(registryCard?.parents) && registryCard.parents.length) {
+        parents = registryCard.parents.map(p => cleanStr(p, 80)).filter(Boolean);
+    }
+
+    const targetKey = normalizeSkillKey(className || classId);
+    const ambition = state?.ambition || null;
+    const isPinnedAmbition = Boolean(
+        ambition
+        && ((classId && ambition.targetClassId === classId)
+            || (targetKey && normalizeSkillKey(ambition.targetName) === targetKey)),
+    );
+    const ambitionSteps = Array.isArray(ambition?.steps) ? ambition.steps : [];
+    const doneCount = ambitionSteps.filter(s => s?.done).length;
+    const totalCount = ambitionSteps.length;
+
+    const forcedArc = state?.forcedArc || null;
+    const forcedId = forcedArc ? slugifySkill(forcedArc.classId || forcedArc.className, '') : '';
+    const forcedName = forcedArc?.className || '';
+    const priorId = forcedArc ? slugifySkill(forcedArc.priorClassId || forcedArc.priorClassName, '') : '';
+    const priorName = forcedArc?.priorClassName || '';
+    const historyEntries = Object.values(state?.history || {}).filter(Boolean);
+
+    const isForcedEscapeHybrid = Boolean(
+        forcedArc?.className
+        && kind === 'hybrid'
+        && parents.some(p => matchesClassRef(p, forcedId, forcedName))
+        && (
+            ((priorId || priorName) && parents.some(p => matchesClassRef(p, priorId, priorName)))
+            || parents.some(p =>
+                !matchesClassRef(p, forcedId, forcedName)
+                && historyEntries.some(h =>
+                    !matchesClassRef(h.name || h.classId, forcedId, forcedName)
+                    && matchesClassRef(p, h.classId, h.name),
+                ),
+            )
+        ),
+    );
+
+    const reasons = [];
+    let softWarning = '';
+
+    // Situational locks
+    if (inCombat) {
+        reasons.push('Unavailable during active combat');
+    }
+    if (forcedArc?.className && !isForcedEscapeHybrid) {
+        reasons.push(`Locked by Forced Arc (${forcedArc.className}) — resolve in story or hybridize`);
+    }
+
+    // Status lock
+    if (status === 'lost') {
+        reasons.push(reason ? `Path lost: ${reason}` : 'Path lost');
+    }
+
+    // Category gates
+    if (kind === 'promotion') {
+        const currentMastery = masteryForClass(state, state?.activeClassId);
+        const currentMastered = currentMastery >= 100 || state?.history?.[state?.activeClassId]?.mastered === true;
+        if (!currentMastered) {
+            reasons.push(`Needs Mastery 100/100 (currently ${currentMastery}/100)`);
+        }
+        if (isPinnedAmbition && ambition.status !== 'ready' && status !== 'ready') {
+            reasons.push(`Ambition incomplete (${doneCount}/${totalCount})`);
+        } else if (!isPinnedAmbition && status !== 'ready' && condition) {
+            softWarning = condition;
+        }
+    } else if (kind === 'hybrid') {
+        if (status !== 'ready') {
+            const hasAdeptParent = parents.some(parentName => {
+                const pId = slugifySkill(parentName, '');
+                if (pId && masteryForClass(state, pId) >= 50) return true;
+                return historyEntries.some(h =>
+                    matchesClassRef(parentName, h.classId, h.name)
+                    && (h.mastered ? 100 : (Number(h.mastery) || 0)) >= 50,
+                );
+            });
+            if (!hasAdeptParent) {
+                reasons.push(`Needs Adept mastery (50/100) in ${parents[0] || 'a parent class'}`);
+            }
+
+            if (parents.length >= 2) {
+                const rosterDiscoverables = Array.isArray(state?.roster?.discoverables) ? state.roster.discoverables : [];
+                const rosterPromotions = Array.isArray(state?.roster?.promotions) ? state.roster.promotions : [];
+                for (const parentName of parents) {
+                    const isActive = Boolean(
+                        (state?.activeClassId || state?.activeClassName)
+                        && matchesClassRef(parentName, state.activeClassId, state.activeClassName),
+                    );
+                    const inHistory = historyEntries.some(h => matchesClassRef(parentName, h.classId, h.name));
+                    const isForced = Boolean(
+                        forcedArc?.classId
+                        && matchesClassRef(parentName, forcedArc.classId, forcedArc.className),
+                    );
+                    const inRoster = [...rosterDiscoverables, ...rosterPromotions].some(item =>
+                        item && item.status !== 'lost' && matchesClassRef(parentName, item.classId, item.name),
+                    );
+                    if (!isActive && !inHistory && !isForced && !inRoster) {
+                        reasons.push(`Needs history or exposure to ${parentName}`);
+                    }
+                }
+            }
+        }
+        if (isPinnedAmbition && ambition.status !== 'ready' && status !== 'ready') {
+            reasons.push(`Ambition incomplete (${doneCount}/${totalCount})`);
+        } else if (!isPinnedAmbition && status !== 'ready' && condition) {
+            softWarning = condition;
+        }
+    } else if (kind === 'discoverable' || kind === 'change') {
+        if (condition && status !== 'ready' && !(isPinnedAmbition && ambition.status === 'ready')) {
+            if (isPinnedAmbition) {
+                reasons.push(`Ambition incomplete (${doneCount}/${totalCount})`);
+            } else {
+                reasons.push('Pin Ambition or unlock in story');
+            }
+        }
+    }
+    // 'reequip': no mastery/ambition gate (only situational active-combat / Forced Arc locks apply).
+
+    const hasHardReasons = reasons.length > 0;
+    const bypassActive = sandboxBypass && (hasHardReasons || Boolean(softWarning));
+    const allowed = !hasHardReasons || sandboxBypass;
+    const locked = !allowed;
+    const missingSummary = reasons[0] || '';
+
+    return {
+        allowed,
+        locked,
+        bypassActive,
+        softWarning: sandboxBypass ? '' : softWarning,
+        reasons,
+        missingSummary,
+        isForcedEscapeHybrid,
+    };
+}
+

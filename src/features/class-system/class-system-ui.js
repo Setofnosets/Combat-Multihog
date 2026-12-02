@@ -25,6 +25,7 @@ import {
     completeCapstoneTrial,
     computeActiveClassLoadout,
     evaluateAmbitionStatus,
+    evaluateClassTransitionEligibility,
     setClassAmbition,
     syncClassLoadoutToRegistry,
     transitionClass,
@@ -360,7 +361,35 @@ function renderInspectedClassSection(state, registry, options) {
     </section>`;
 }
 
-function renderAmbitionSection(state) {
+function findRosterItemForEvaluation(state, targetId, targetName, preferredKind = '') {
+    const roster = state?.roster;
+    if (!roster || typeof roster !== 'object') return null;
+    const bucketMap = {
+        promotion: 'promotions',
+        hybrid: 'hybrids',
+        discoverable: 'discoverables',
+    };
+    const allBuckets = ['promotions', 'hybrids', 'discoverables'];
+    const preferredBucket = preferredKind && bucketMap[preferredKind] ? bucketMap[preferredKind] : '';
+    const order = preferredBucket
+        ? [preferredBucket, ...allBuckets.filter(b => b !== preferredBucket)]
+        : allBuckets;
+    const nameKey = normalizeSkillKey(targetName);
+    for (const bucket of order) {
+        const list = Array.isArray(roster[bucket]) ? roster[bucket] : [];
+        const hit = list.find(item =>
+            slugifySkill(item.classId || item.name, '') === targetId
+            || (nameKey && normalizeSkillKey(item.name) === nameKey),
+        );
+        if (hit) {
+            const kind = bucket === 'promotions' ? 'promotion' : (bucket === 'hybrids' ? 'hybrid' : 'discoverable');
+            return { item: hit, kind };
+        }
+    }
+    return null;
+}
+
+function renderAmbitionSection(state, evalCtx = {}) {
     const ambition = state?.ambition;
     if (!ambition || !ambition.targetName) {
         return `<section class="rt-cs-section rt-cs-ambition-section">
@@ -408,9 +437,41 @@ function renderAmbitionSection(state) {
         }).join('')}</div>`
         : `<div class="rt-cs-empty">No checklist steps compiled yet.</div>`;
 
-    const readyTransitionBtn = status === 'ready'
-        ? `<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="transition-class" data-class-id="${escapeHtml(targetId)}" data-class-name="${escapeHtml(ambition.targetName)}" data-transition-type="${escapeHtml(transitionType)}">Transition (Safe Zone)</button>`
-        : '';
+    let readyTransitionBtn = '';
+    if (status === 'ready') {
+        const ambKind = ['promotion', 'hybrid', 'discoverable'].includes(ambition.kind)
+            ? ambition.kind
+            : 'change';
+        const rosterHit = findRosterItemForEvaluation(state, targetId, ambition.targetName, ambKind);
+        const ambParents = Array.isArray(rosterHit?.item?.parents) ? rosterHit.item.parents.filter(Boolean) : [];
+        const ambElig = evaluateClassTransitionEligibility(state, {
+            kind: rosterHit?.kind || ambKind,
+            classId: targetId,
+            className: ambition.targetName,
+            status: rosterHit?.item?.status || 'ready',
+            condition: rosterHit?.item?.condition || '',
+            parents: ambParents,
+            reason: rosterHit?.item?.reason || '',
+        }, evalCtx) || { allowed: true, locked: false, bypassActive: false, softWarning: '', reasons: [], missingSummary: '' };
+        const ambDisabledAttr = ambElig.locked ? ' disabled' : '';
+        const ambSoftWarnAttr = ambElig.allowed && ambElig.softWarning
+            ? ` data-soft-warning="${escapeHtml(ambElig.softWarning)}"`
+            : '';
+        const ambTitleAttr = ambElig.locked
+            ? ` title="${escapeHtml((ambElig.reasons || []).join(' · '))}"`
+            : (ambElig.bypassActive
+                ? ' title="Sandbox Mode: transition gates bypassed"'
+                : (ambElig.allowed && ambElig.softWarning
+                    ? ` title="${escapeHtml('Narrative condition: ' + ambElig.softWarning)}"`
+                    : ''));
+        const ambParentsAttr = ambParents.length
+            ? ` data-parents="${escapeHtml(ambParents.join('|'))}"`
+            : '';
+        const ambGateChip = ambElig.locked && ambElig.missingSummary
+            ? `<span class="rt-cs-gate-chip">🔒 ${escapeHtml(ambElig.missingSummary)}</span>`
+            : '';
+        readyTransitionBtn = `${ambGateChip}<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="transition-class" data-class-id="${escapeHtml(targetId)}" data-class-name="${escapeHtml(ambition.targetName)}" data-transition-type="${escapeHtml(transitionType)}" data-roster-kind="${escapeHtml(rosterHit?.kind || ambKind)}"${ambParentsAttr}${ambDisabledAttr}${ambSoftWarnAttr}${ambTitleAttr}>Transition (Safe Zone)</button>`;
+    }
 
     return `<section class="rt-cs-section rt-cs-ambition-section">
         <div class="rt-cs-section-head">
@@ -429,7 +490,7 @@ function renderAmbitionSection(state) {
     </section>`;
 }
 
-function renderRosterBucket(title, items, bucketKind, transitionType, includeParents) {
+function renderRosterBucket(title, items, bucketKind, transitionType, includeParents, state = null, evalCtx = {}) {
     const list = Array.isArray(items) ? items : [];
     const rowsHtml = list.length
         ? list.map(item => {
@@ -446,7 +507,36 @@ function renderRosterBucket(title, items, bucketKind, transitionType, includePar
             const conditionHtml = conditionText
                 ? `<div class="rt-cs-roster-cond">${escapeHtml(conditionText)}</div>`
                 : '';
-            const disabledAttr = status === 'lost' ? ' disabled' : '';
+            const elig = evaluateClassTransitionEligibility(state, {
+                kind: bucketKind,
+                classId,
+                className: item.name,
+                status,
+                condition: item.condition,
+                parents,
+                reason: item.reason,
+            }, evalCtx) || {
+                allowed: status !== 'lost',
+                locked: status === 'lost',
+                bypassActive: false,
+                softWarning: '',
+                reasons: [],
+                missingSummary: '',
+            };
+            const disabledAttr = elig.locked ? ' disabled' : '';
+            const softWarnAttr = elig.allowed && elig.softWarning
+                ? ` data-soft-warning="${escapeHtml(elig.softWarning)}"`
+                : '';
+            const titleAttr = elig.locked
+                ? ` title="${escapeHtml((elig.reasons || []).join(' · '))}"`
+                : (elig.bypassActive
+                    ? ' title="Sandbox Mode: transition gates bypassed"'
+                    : (elig.allowed && elig.softWarning
+                        ? ` title="${escapeHtml('Narrative condition: ' + elig.softWarning)}"`
+                        : ''));
+            const gateChipHtml = elig.locked && elig.missingSummary
+                ? `<div class="rt-cs-gate-chip">🔒 ${escapeHtml(elig.missingSummary)}</div>`
+                : '';
 
             return `<div class="rt-cs-roster-item rt-cs-roster-status-${escapeHtml(status)}" data-class-id="${escapeHtml(classId)}">
                 <div class="rt-cs-roster-info">
@@ -456,11 +546,12 @@ function renderRosterBucket(title, items, bucketKind, transitionType, includePar
                     </div>
                     ${parentsHtml}
                     ${conditionHtml}
+                    ${gateChipHtml}
                 </div>
                 <div class="rt-cs-roster-actions">
                     <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="pin-ambition" data-class-id="${escapeHtml(classId)}" data-class-name="${escapeHtml(item.name)}" data-roster-kind="${escapeHtml(bucketKind)}" data-condition="${escapeHtml(item.condition || '')}" data-parents="${escapeHtml(parents.join('|'))}">Pin Ambition</button>
                     <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="inspect-class" data-class-id="${escapeHtml(classId)}" data-class-name="${escapeHtml(item.name)}" data-roster-kind="${escapeHtml(bucketKind)}" data-parents="${escapeHtml(parents.join('|'))}">Inspect / Compile</button>
-                    <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="transition-class" data-class-id="${escapeHtml(classId)}" data-class-name="${escapeHtml(item.name)}" data-transition-type="${escapeHtml(transitionType)}" data-parents="${escapeHtml(parents.join('|'))}"${disabledAttr}>Transition (Safe Zone)</button>
+                    <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="transition-class" data-class-id="${escapeHtml(classId)}" data-class-name="${escapeHtml(item.name)}" data-transition-type="${escapeHtml(transitionType)}" data-roster-kind="${escapeHtml(bucketKind)}" data-parents="${escapeHtml(parents.join('|'))}"${disabledAttr}${softWarnAttr}${titleAttr}>Transition (Safe Zone)</button>
                 </div>
             </div>`;
         }).join('')
@@ -472,17 +563,17 @@ function renderRosterBucket(title, items, bucketKind, transitionType, includePar
     </div>`;
 }
 
-function renderRosterSection(state) {
+function renderRosterSection(state, evalCtx = {}) {
     const roster = state?.roster || { promotions: [], hybrids: [], discoverables: [] };
     return `<section class="rt-cs-section rt-cs-roster-section">
         <div class="rt-cs-section-head"><h3>Living Class Roster</h3></div>
-        ${renderRosterBucket('Promotion Paths', roster.promotions, 'promotion', 'promotion', false)}
-        ${renderRosterBucket('Hybrid Classes', roster.hybrids, 'hybrid', 'hybrid', true)}
-        ${renderRosterBucket('Discoverable Classes', roster.discoverables, 'discoverable', 'change', false)}
+        ${renderRosterBucket('Promotion Paths', roster.promotions, 'promotion', 'promotion', false, state, evalCtx)}
+        ${renderRosterBucket('Hybrid Classes', roster.hybrids, 'hybrid', 'hybrid', true, state, evalCtx)}
+        ${renderRosterBucket('Discoverable Classes', roster.discoverables, 'discoverable', 'change', false, state, evalCtx)}
     </section>`;
 }
 
-function renderMasteredAndHistorySection(state, registry) {
+function renderMasteredAndHistorySection(state, registry, evalCtx = {}) {
     const loadout = computeActiveClassLoadout(state, registry);
     const capstoneByClass = new Map(
         (loadout.capstoneSkills || []).map(skill => [skill.sourceClassId, skill]),
@@ -541,6 +632,25 @@ function renderMasteredAndHistorySection(state, registry) {
     const pastHtml = pastClasses.length
         ? `<div class="rt-cs-past-list">${pastClasses.map(entry => {
             const tier = getMasteryTier(entry.mastery);
+            const elig = evaluateClassTransitionEligibility(state, {
+                kind: 'reequip',
+                classId: entry.classId,
+                className: entry.name,
+            }, evalCtx) || {
+                allowed: true,
+                locked: false,
+                bypassActive: false,
+                softWarning: '',
+                reasons: [],
+                missingSummary: '',
+            };
+            const disabledAttr = elig.locked ? ' disabled' : '';
+            const titleAttr = elig.locked
+                ? ` title="${escapeHtml((elig.reasons || []).join(' · '))}"`
+                : (elig.bypassActive ? ' title="Sandbox Mode: transition gates bypassed"' : '');
+            const gateChipHtml = elig.locked && elig.missingSummary
+                ? `<span class="rt-cs-gate-chip">🔒 ${escapeHtml(elig.missingSummary)}</span>`
+                : '';
             return `<div class="rt-cs-past-item" data-class-id="${escapeHtml(entry.classId)}">
                 <div class="rt-cs-past-info">
                     <strong>${escapeHtml(entry.name)}</strong>
@@ -548,8 +658,9 @@ function renderMasteredAndHistorySection(state, registry) {
                     <span class="rt-cs-tier-badge rt-cs-tier-${escapeHtml(tier.id)}">${escapeHtml(tier.label)}</span>
                     ${entry.mastered ? '<span class="rt-cs-mini-badge">Mastered</span>' : ''}
                     ${entry.suppressed ? '<span class="rt-cs-mini-badge rt-cs-badge-warn">Suppressed</span>' : ''}
+                    ${gateChipHtml}
                 </div>
-                <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="reequip-class" data-class-id="${escapeHtml(entry.classId)}" data-class-name="${escapeHtml(entry.name)}">Re-equip</button>
+                <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="reequip-class" data-class-id="${escapeHtml(entry.classId)}" data-class-name="${escapeHtml(entry.name)}"${disabledAttr}${titleAttr}>Re-equip</button>
             </div>`;
         }).join('')}</div>`
         : `<div class="rt-cs-empty-inline">No past classes recorded yet.</div>`;
@@ -572,7 +683,7 @@ function renderMasteredAndHistorySection(state, registry) {
  * @param {object|null} state
  * @param {object|null} registry
  * @param {Record<string, any>} [settings]
- * @param {{ editingClassId?: string, inspectedClassId?: string, inspectedClassName?: string, statusMessage?: string, busyMessage?: string }} [options]
+ * @param {{ editingClassId?: string, inspectedClassId?: string, inspectedClassName?: string, statusMessage?: string, busyMessage?: string, pendingConfirm?: object|null, level?: number, inCombat?: boolean, sandboxBypass?: boolean }} [options]
  * @returns {string}
  */
 export function buildClassCodexMarkup(state, registry, settings = {}, options = {}) {
@@ -583,9 +694,35 @@ export function buildClassCodexMarkup(state, registry, settings = {}, options = 
         : (safeOptions.statusMessage
             ? `<div class="rt-cs-status-banner">${escapeHtml(safeOptions.statusMessage)}</div>`
             : '');
+    const isSandboxMode = safeOptions.sandboxBypass === true || settings?.classSystemSandboxBypass === true;
+    const sandboxBanner = isSandboxMode
+        ? `<div class="rt-cs-banner rt-cs-banner-sandbox">🧪 <strong>Sandbox / Debug Mode</strong> — Codex transition gates are bypassed for testing.</div>`
+        : '';
     const disabledBanner = settings && settings.classSystemEnabled === false
         ? `<div class="rt-cs-banner rt-cs-banner-warn">Dynamic Class System is currently disabled in settings. Enable it to track automatic progression.</div>`
         : '';
+    const pendingConfirm = safeOptions.pendingConfirm && typeof safeOptions.pendingConfirm === 'object'
+        ? safeOptions.pendingConfirm
+        : null;
+    const confirmBar = pendingConfirm
+        ? `<div class="rt-cs-confirm-bar" role="alert">
+            <div class="rt-cs-confirm-text">
+                <strong>Confirm Transition${pendingConfirm.className ? ` to ${escapeHtml(pendingConfirm.className)}` : ''}:</strong>
+                <span>${escapeHtml(pendingConfirm.warning || 'Narrative condition not yet fulfilled. Proceed anyway?')}</span>
+            </div>
+            <div class="rt-cs-confirm-actions">
+                <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="confirm-transition" data-class-id="${escapeHtml(pendingConfirm.classId || '')}" data-class-name="${escapeHtml(pendingConfirm.className || '')}">Confirm Transition</button>
+                <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="cancel-confirm">Cancel</button>
+            </div>
+        </div>`
+        : '';
+    const evalCtx = {
+        settings,
+        registry,
+        level: safeOptions.level,
+        inCombat: safeOptions.inCombat,
+        ...(safeOptions.sandboxBypass !== undefined ? { sandboxBypass: safeOptions.sandboxBypass } : {}),
+    };
 
     return `<div class="rt-class-codex-modal" role="dialog" aria-modal="true" aria-label="Dynamic Class Codex">
         <div class="rt-cs-header">
@@ -598,14 +735,16 @@ export function buildClassCodexMarkup(state, registry, settings = {}, options = 
             </div>
             <button type="button" class="rt-cs-close-btn rt-class-codex-close" data-cs-action="close" aria-label="Close Class Codex">✕</button>
         </div>
+        ${sandboxBanner}
         ${disabledBanner}
         ${statusBanner}
+        ${confirmBar}
         <div class="rt-cs-body">
             ${renderActiveClassSection(safeState, registry, safeOptions)}
             ${renderInspectedClassSection(safeState, registry, safeOptions)}
-            ${renderAmbitionSection(safeState)}
-            ${renderRosterSection(safeState)}
-            ${renderMasteredAndHistorySection(safeState, registry)}
+            ${renderAmbitionSection(safeState, evalCtx)}
+            ${renderRosterSection(safeState, evalCtx)}
+            ${renderMasteredAndHistorySection(safeState, registry, evalCtx)}
         </div>
     </div>`;
 }
@@ -727,7 +866,24 @@ function ensureFallbackStyles() {
 :where(.rt-cs-banner-forced), :where(.rt-cs-banner-blocked) {
     border-color: rgba(231, 76, 60, 0.5); background: rgba(231, 76, 60, 0.14);
 }
+:where(.rt-cs-banner-sandbox) {
+    border-color: rgba(56, 189, 248, 0.5); background: rgba(56, 189, 248, 0.14);
+    margin: 8px 14px 0;
+}
 :where(.rt-cs-banner-text) { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+:where(.rt-cs-gate-chip) {
+    display: inline-flex; align-items: center; gap: 4px; padding: 2px 7px; border-radius: 999px;
+    font-size: 0.78em; font-weight: 600; color: #fca5a5;
+    background: rgba(231, 76, 60, 0.16); border: 1px solid rgba(231, 76, 60, 0.42);
+    margin-top: 3px;
+}
+:where(.rt-cs-confirm-bar) {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 9px 14px; background: rgba(241, 196, 15, 0.14);
+    border-bottom: 1px solid rgba(241, 196, 15, 0.45);
+}
+:where(.rt-cs-confirm-text) { display: flex; flex-direction: column; gap: 2px; flex: 1; }
+:where(.rt-cs-confirm-actions) { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 :where(.rt-cs-status-banner) {
     padding: 7px 14px; font-size: 0.85em; background: rgba(56, 189, 248, 0.15); border-bottom: 1px solid rgba(56, 189, 248, 0.3);
 }
@@ -877,6 +1033,7 @@ export function openClassCodexModal(deps = {}) {
         statusMessage: '',
         busyMessage: '',
         busy: false,
+        pendingConfirm: null,
     };
 
     const readWorkingContext = () => {
@@ -891,17 +1048,23 @@ export function openClassCodexModal(deps = {}) {
         }
         const level = extractLevelFromMemo(memo);
         const ownerName = extractOwnerNameFromMemo(memo);
-        return { settings, registry, chatId, memo, state, level, ownerName };
+        const inCombat = typeof safeDeps.isInCombat === 'function'
+            ? !!safeDeps.isInCombat()
+            : (typeof safeDeps.inCombat === 'boolean' ? safeDeps.inCombat : undefined);
+        return { settings, registry, chatId, memo, state, level, ownerName, inCombat };
     };
 
     const renderModal = () => {
-        const { settings, registry, state } = readWorkingContext();
+        const { settings, registry, state, level, inCombat } = readWorkingContext();
         overlay.innerHTML = buildClassCodexMarkup(state, registry, settings, {
             editingClassId: uiState.editingClassId,
             inspectedClassId: uiState.inspectedClassId,
             inspectedClassName: uiState.inspectedClassName,
             statusMessage: uiState.statusMessage,
             busyMessage: uiState.busyMessage,
+            pendingConfirm: uiState.pendingConfirm,
+            level,
+            inCombat,
         });
     };
 
@@ -948,6 +1111,13 @@ export function openClassCodexModal(deps = {}) {
             return;
         }
 
+        if (action === 'cancel-confirm') {
+            uiState.pendingConfirm = null;
+            uiState.statusMessage = '';
+            renderModal();
+            return;
+        }
+
         if (action === 'cancel-edit') {
             uiState.editingClassId = '';
             uiState.statusMessage = '';
@@ -973,7 +1143,7 @@ export function openClassCodexModal(deps = {}) {
         }
 
         const ctx = readWorkingContext();
-        const { settings, registry, chatId, state, level } = ctx;
+        const { settings, registry, chatId, state, level, inCombat } = ctx;
 
         if (action === 'complete-capstone') {
             completeCapstoneTrial(state, 'Capstone trial completed via Class Codex', {
@@ -1235,14 +1405,93 @@ export function openClassCodexModal(deps = {}) {
             return;
         }
 
-        if (action === 'transition-class' || action === 'reequip-class') {
-            const targetName = cleanStr(actionEl.dataset.className || '', 80);
-            const targetId = slugifySkill(actionEl.dataset.classId || targetName, '');
-            if (!targetName || !targetId) return;
-            const transitionType = action === 'reequip-class'
-                ? 'change'
-                : (cleanStr(actionEl.dataset.transitionType || 'change', 20) || 'change');
-            const parents = parseParentsAttr(actionEl.dataset.parents);
+        if (action === 'transition-class' || action === 'confirm-transition' || action === 'reequip-class') {
+            const isConfirm = action === 'confirm-transition';
+            const isReequip = action === 'reequip-class';
+            let targetName = '';
+            let targetId = '';
+            let transitionType = 'change';
+            let rosterKind = '';
+            let parents = [];
+
+            if (isConfirm) {
+                const pending = uiState.pendingConfirm;
+                uiState.pendingConfirm = null;
+                if (!pending) {
+                    renderModal();
+                    return;
+                }
+                targetName = cleanStr(pending.className || '', 80);
+                targetId = slugifySkill(pending.classId || targetName, '');
+                transitionType = cleanStr(pending.transitionType || 'change', 20) || 'change';
+                rosterKind = cleanStr(pending.rosterKind || '', 24);
+                parents = Array.isArray(pending.parents) ? pending.parents.filter(Boolean) : [];
+            } else {
+                uiState.pendingConfirm = null;
+                targetName = cleanStr(actionEl.dataset.className || '', 80);
+                targetId = slugifySkill(actionEl.dataset.classId || targetName, '');
+                transitionType = isReequip
+                    ? 'change'
+                    : (cleanStr(actionEl.dataset.transitionType || 'change', 20) || 'change');
+                rosterKind = isReequip
+                    ? 'reequip'
+                    : cleanStr(actionEl.dataset.rosterKind || '', 24);
+                parents = parseParentsAttr(actionEl.dataset.parents);
+            }
+
+            if (!targetName || !targetId) {
+                renderModal();
+                return;
+            }
+
+            const rosterHit = isReequip
+                ? null
+                : findRosterItemForEvaluation(state, targetId, targetName, rosterKind);
+            const effectiveKind = isReequip
+                ? 'reequip'
+                : (rosterHit?.kind || rosterKind || (transitionType === 'promotion' ? 'promotion' : (transitionType === 'hybrid' ? 'hybrid' : 'change')));
+            const effectiveParents = parents.length
+                ? parents
+                : (Array.isArray(rosterHit?.item?.parents) ? rosterHit.item.parents.filter(Boolean) : []);
+            const evalTarget = {
+                kind: effectiveKind,
+                classId: targetId,
+                className: targetName,
+                status: rosterHit?.item?.status || (state.ambition?.targetClassId === targetId ? state.ambition.status : 'available'),
+                condition: rosterHit?.item?.condition || '',
+                parents: effectiveParents,
+                reason: rosterHit?.item?.reason || '',
+            };
+            const evalCtx = { settings, registry, level, inCombat };
+            const elig = evaluateClassTransitionEligibility(state, evalTarget, evalCtx) || {
+                allowed: true,
+                locked: false,
+                bypassActive: false,
+                softWarning: '',
+                reasons: [],
+                missingSummary: '',
+            };
+
+            if (elig.locked) {
+                uiState.pendingConfirm = null;
+                uiState.statusMessage = (Array.isArray(elig.reasons) && elig.reasons[0]) || 'Transition requirements not met.';
+                renderModal();
+                return;
+            }
+
+            if (action === 'transition-class' && elig.softWarning) {
+                uiState.pendingConfirm = {
+                    classId: targetId,
+                    className: targetName,
+                    transitionType,
+                    rosterKind: effectiveKind,
+                    parents: effectiveParents,
+                    warning: elig.softWarning,
+                };
+                uiState.statusMessage = '';
+                renderModal();
+                return;
+            }
 
             uiState.busy = true;
             uiState.busyMessage = `Transitioning to ${targetName}…`;
@@ -1253,11 +1502,16 @@ export function openClassCodexModal(deps = {}) {
                         targetName,
                         {
                             kind: transitionType === 'change' ? 'base' : transitionType,
-                            parents,
+                            parents: effectiveParents,
                         },
                         settings,
                         { force: false },
                     ).catch(() => {});
+                }
+                const recheckElig = evaluateClassTransitionEligibility(state, evalTarget, evalCtx);
+                if (recheckElig?.locked) {
+                    uiState.statusMessage = (Array.isArray(recheckElig.reasons) && recheckElig.reasons[0]) || 'Transition requirements not met.';
+                    return;
                 }
                 const res = transitionClass(
                     state,
@@ -1265,8 +1519,8 @@ export function openClassCodexModal(deps = {}) {
                         type: transitionType,
                         toClassId: targetId,
                         toClassName: targetName,
-                        parents,
-                        reason: action === 'reequip-class'
+                        parents: effectiveParents,
+                        reason: isReequip
                             ? 'Re-equipped past class at safe zone'
                             : 'Safe-zone transition via Class Codex',
                     },
@@ -1274,15 +1528,17 @@ export function openClassCodexModal(deps = {}) {
                     {
                         requireCapstone: settings.classSystemRequireCapstone === true,
                         level,
+                        sandboxBypass: settings.classSystemSandboxBypass === true,
                     },
                 );
                 if (res.ok) {
+                    uiState.pendingConfirm = null;
                     uiState.inspectedClassId = '';
                     uiState.editingClassId = '';
-                    uiState.statusMessage = action === 'reequip-class'
+                    uiState.statusMessage = isReequip
                         ? `Re-equipped ${targetName} (restored ${res.restoredMastery}/100 mastery).`
                         : `Transitioned to ${targetName}.`;
-                    commitMutation(state, settings, chatId, action === 'reequip-class' ? 'reequip_class' : 'transition_class', {
+                    commitMutation(state, settings, chatId, isReequip ? 'reequip_class' : 'transition_class', {
                         mirrorLorebook: true,
                     });
                 }
@@ -1360,6 +1616,9 @@ export function syncClassSystemSettingsUi(deps = {}) {
     const allowLewdEl = document.getElementById('rpg_class_system_allow_lewd_classes');
     if (allowLewdEl) allowLewdEl.checked = settings.classSystemAllowLewdClasses === true;
 
+    const sandboxEl = document.getElementById('rpg_class_system_sandbox_bypass');
+    if (sandboxEl) sandboxEl.checked = settings.classSystemSandboxBypass === true;
+
     const promptEl = document.getElementById('rpg_class_system_gm_prompt');
     if (promptEl) {
         if ('placeholder' in promptEl) {
@@ -1434,6 +1693,17 @@ export function bindClassSystemSettings(deps = {}) {
             if (!settings) return;
             settings.classSystemAllowLewdClasses = !!allowLewdEl.checked;
             notify('toggle_allow_lewd_classes');
+        });
+    }
+
+    const sandboxEl = document.getElementById('rpg_class_system_sandbox_bypass');
+    if (sandboxEl && !sandboxEl._csBound) {
+        sandboxEl._csBound = true;
+        sandboxEl.addEventListener('change', () => {
+            const settings = getSettingsFn();
+            if (!settings) return;
+            settings.classSystemSandboxBypass = !!sandboxEl.checked;
+            notify('toggle_sandbox_bypass');
         });
     }
 

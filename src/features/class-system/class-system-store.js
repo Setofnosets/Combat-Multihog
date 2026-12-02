@@ -72,6 +72,7 @@ function normalizeRosterItem(raw) {
         condition: cleanStr(raw.condition, 240),
         parents,
         status: ROSTER_STATUS_SET.has(statusRaw) ? statusRaw : 'available',
+        gmReady: raw.gmReady === true,
         reason: cleanStr(raw.reason, 240),
         fromClassId: raw.fromClassId ? slugifySkill(raw.fromClassId, '') : '',
         addedAt: clampInt(raw.addedAt, 0, Number.MAX_SAFE_INTEGER, 0),

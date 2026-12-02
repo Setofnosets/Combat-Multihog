@@ -5,7 +5,7 @@ vi.mock('../../../../script.js', () => ({
     getRequestHeaders: () => ({}),
 }));
 
-import { getSettings } from '../src/state/settings.js';
+import { getSettings, CHAT_STATE_GLOBAL_UI_KEYS } from '../src/state/settings.js';
 import { hydrateEncounterState } from '../src/features/tactical-combat/tactical-combat-engine.js';
 import { buildDefaultSettings } from '../src/state/defaults.js';
 import { buildClassCodexMarkup } from '../src/features/class-system/class-system-ui.js';
@@ -13,12 +13,18 @@ import { createEmptyClassSystemState } from '../src/features/class-system/class-
 import { buildClassSystemGmSection } from '../src/features/class-system/class-system-prompts.js';
 import { buildFallbackClassCard } from '../src/features/class-system/class-system-compiler.js';
 import { createEmptySkillRegistry, upsertSkillClass } from '../src/features/skill-registry/skill-registry.js';
-import { isClassesOocCommand, extractPcClassAndLevelFromMemo } from '../narrative-hooks.js';
+import {
+    isClassesOocCommand,
+    extractPcClassAndLevelFromMemo,
+    processClassSystemForAssistantMessage,
+} from '../narrative-hooks.js';
+import { configureRuntimeActions } from '../src/app/runtime-bridge.js';
 import { renderMemoAsCards } from '../renderer.js';
 
 describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Class Toggle', () => {
     beforeEach(() => {
         for (const key of Object.keys(testExtensionSettings)) delete testExtensionSettings[key];
+        configureRuntimeActions({ saveSettings: vi.fn() });
     });
 
     it('hydrates legacy saved combat boards safely with saves, affinities, row, downed, and lifted WP cap', () => {
@@ -73,12 +79,15 @@ describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Clas
         expect(defaults.classSystemEnabled).toBe(false);
         expect(defaults.classSystemRequireCapstone).toBe(false);
         expect(defaults.classSystemAllowLewdClasses).toBe(false);
+        expect(defaults.classSystemSandboxBypass).toBe(false);
         expect(defaults.blockOrder).not.toContain('CLASS_SYSTEM');
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemSandboxBypass');
 
         const fresh = getSettings();
         expect(fresh.tacticalCombatTurnStyle).toBe('initiative');
         expect(fresh.combatPacingPreset).toBe('standard');
         expect(fresh.classSystemEnabled).toBe(false);
+        expect(fresh.classSystemSandboxBypass).toBe(false);
     });
 
     it('preserves existing users tacticalCombatTurnStyle and user-edited prompts while cleaning up runaway CLASS_SYSTEM_1 clones', () => {
@@ -159,10 +168,32 @@ describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Clas
         expect(skills.some(s => s?.mechanics?.resource === 'willpower')).toBe(true);
     });
 
-    it('renders pure Class Codex markup with Active Class, Ambition, Living Roster, and Past Classes', () => {
+    it('renders pure Class Codex markup with gating chips, sandbox banner, soft warning, and confirmation bar', () => {
         const state = createEmptyClassSystemState('chat-1', 'Blade Dancer');
         state.mastery = 55;
         state.tier = 'adept';
+        state.history['blade-dancer'].mastery = 55;
+        state.history.rogue = {
+            classId: 'rogue',
+            name: 'Rogue',
+            mastery: 35,
+            mastered: false,
+            capstoneUnlocked: false,
+            suppressed: false,
+            kind: 'base',
+            lastActiveAt: Date.now() - 1000,
+        };
+        state.roster.promotions = [
+            {
+                id: 'dawnblade',
+                name: 'Dawnblade',
+                classId: 'dawnblade',
+                condition: 'Win a duel at sunrise',
+                parents: ['Blade Dancer'],
+                status: 'available',
+                reason: '',
+            },
+        ];
         state.ambition = {
             targetName: 'Dawnblade',
             targetClassId: 'dawnblade',
@@ -176,11 +207,46 @@ describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Clas
         const registry = createEmptySkillRegistry();
         upsertSkillClass(registry, buildFallbackClassCard('Blade Dancer'));
 
-        const html = buildClassCodexMarkup(state, registry, { classSystemEnabled: true });
-        expect(html).toContain('Blade Dancer');
-        expect(html).toContain('55/100');
-        expect(html).toContain('Dawnblade');
-        expect(html).toContain('Win a duel at sunrise');
+        // Locked Promotion (55/100 < 100/100) renders gate chip and disabled transition button
+        const lockedHtml = buildClassCodexMarkup(state, registry, { classSystemEnabled: true });
+        expect(lockedHtml).toContain('Blade Dancer');
+        expect(lockedHtml).toContain('55/100');
+        expect(lockedHtml).toContain('Dawnblade');
+        expect(lockedHtml).toContain('Win a duel at sunrise');
+        expect(lockedHtml).toContain('rt-cs-gate-chip');
+        expect(lockedHtml).toContain('Needs Mastery 100/100 (currently 55/100)');
+        expect(lockedHtml).toMatch(/data-cs-action="transition-class"[^>]*disabled/);
+        expect(lockedHtml).not.toContain('rt-cs-banner-sandbox');
+
+        // Active combat locks Re-equip as well
+        const combatHtml = buildClassCodexMarkup(state, registry, { classSystemEnabled: true }, { inCombat: true });
+        expect(combatHtml).toContain('Unavailable during active combat');
+        expect(combatHtml).toMatch(/data-cs-action="reequip-class"[^>]*disabled/);
+
+        // Pending confirmation strip renders confirm-transition & cancel-confirm actions
+        const confirmHtml = buildClassCodexMarkup(state, registry, { classSystemEnabled: true }, {
+            pendingConfirm: {
+                classId: 'dawnblade',
+                className: 'Dawnblade',
+                transitionType: 'promotion',
+                rosterKind: 'promotion',
+                warning: 'Win a duel at sunrise',
+            },
+        });
+        expect(confirmHtml).toContain('rt-cs-confirm-bar');
+        expect(confirmHtml).toContain('data-cs-action="confirm-transition"');
+        expect(confirmHtml).toContain('data-cs-action="cancel-confirm"');
+
+        // Sandbox Mode shows banner and bypasses disabled locks & gate chips
+        const sandboxHtml = buildClassCodexMarkup(state, registry, {
+            classSystemEnabled: true,
+            classSystemSandboxBypass: true,
+        }, { inCombat: true });
+        expect(sandboxHtml).toContain('rt-cs-banner-sandbox');
+        expect(sandboxHtml).toContain('Sandbox / Debug Mode');
+        expect(sandboxHtml).not.toContain('rt-cs-gate-chip');
+        expect(sandboxHtml).not.toMatch(/data-cs-action="transition-class"[^>]*disabled/);
+        expect(sandboxHtml).not.toMatch(/data-cs-action="reequip-class"[^>]*disabled/);
     });
 
     it('detects CLASSES OOC command and parses PC class/level from both Multihog header and key-value [CHARACTER] memos', () => {
@@ -206,6 +272,73 @@ describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Clas
         expect(slashParsed.pcName).toBe('Lyra');
         expect(slashParsed.className).toBe('Shadowblade');
         expect(slashParsed.level).toBe(4);
+    });
+
+    it('applies narrative class annotations, updates [CLASS_SYSTEM] memo, and emits capped fail-safe toasts', () => {
+        const settings = {
+            classSystemEnabled: true,
+            classSystemRequireCapstone: false,
+            classSystemAllowLewdClasses: true,
+            classSystemByChat: {},
+            skillRegistry: createEmptySkillRegistry(),
+            currentMemo: '[CHARACTER]\nAria (Warrior): 28/28 HP\n[/CHARACTER]',
+            modules: { abilities: true },
+        };
+        const chat = [
+            { is_user: true, mes: 'I touch the cursed collar.' },
+            {
+                is_user: false,
+                swipe_id: 0,
+                mes: [
+                    'The obsidian collar snaps shut around Aria\'s neck.',
+                    '*(Forced class change: Warrior → Maid. Cause: Cursed collar bound her to service)*',
+                    '*(Potential hybrid discovered: Warrior Maid — combines Warrior and Maid. Condition: Keep your martial discipline while serving)*',
+                    '*(Class option ready: Shadow Dancer. Reason: Unlocked hidden manor passage)*',
+                    '*(Class mastery progress: Maid +10 — Endured first evening of service)*',
+                ].join('\n'),
+            },
+        ];
+
+        const prevToastr = globalThis.toastr;
+        const calls = [];
+        globalThis.toastr = {
+            info: (msg, title) => calls.push({ level: 'info', msg, title }),
+            success: (msg, title) => calls.push({ level: 'success', msg, title }),
+            warning: (msg, title) => calls.push({ level: 'warning', msg, title }),
+        };
+        try {
+            const res = processClassSystemForAssistantMessage(chat, settings, 'chat-toast-1');
+            expect(res.changed).toBe(true);
+            expect(res.applied).toBe(4);
+            expect(settings.classSystemByChat['chat-toast-1'].activeClassName).toBe('Maid');
+            expect(settings.classSystemByChat['chat-toast-1'].forcedArc?.className).toBe('Maid');
+            expect(settings.currentMemo).toContain('[CLASS_SYSTEM]');
+            expect(settings.currentMemo).toContain('Maid');
+            // Capped at 3 toasts per turn!
+            expect(calls).toHaveLength(3);
+            expect(calls[0]).toMatchObject({ level: 'warning', title: 'Class System' });
+            expect(calls[0].msg).toContain('Forced Class Change: Warrior → Maid');
+            expect(calls[1].msg).toContain('Class Option Discovered: Warrior Maid');
+            expect(calls[2].msg).toContain('Class Option Ready: Shadow Dancer');
+        } finally {
+            globalThis.toastr = prevToastr;
+        }
+
+        // Fail-safe when globalThis.toastr is absent
+        delete globalThis.toastr;
+        try {
+            chat.push({
+                is_user: false,
+                swipe_id: 0,
+                mes: 'Aria drills quietly. *(Class mastery progress: Maid +15 — Secret midnight drills)*',
+            });
+            const res2 = processClassSystemForAssistantMessage(chat, settings, 'chat-toast-1');
+            expect(res2.changed).toBe(true);
+            expect(res2.applied).toBe(1);
+            expect(settings.classSystemByChat['chat-toast-1'].mastery).toBe(25);
+        } finally {
+            globalThis.toastr = prevToastr;
+        }
     });
 
     it('renders [CLASS_SYSTEM] card right after [CHARACTER] with Codex button even though CLASS_SYSTEM is not in BLOCK_ORDER', () => {

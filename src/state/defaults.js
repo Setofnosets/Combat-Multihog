@@ -321,6 +321,7 @@ export function buildDefaultSettings() {
         classSystemEnabled: false,
         classSystemRequireCapstone: false,
         classSystemAllowLewdClasses: false,
+        classSystemSandboxBypass: false,
         classSystemGmPrompt: "",
         classSystemByChat: {},
 

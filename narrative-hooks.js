@@ -3030,6 +3030,87 @@ export function scheduleMissingClassCompilations(settings, chatId, state, recent
 }
 
 /**
+ * Emit concise, non-intrusive toast notifications for automatically applied
+ * Class System annotations (capped at 3 toasts per assistant message).
+ * @param {object} result
+ * @param {object} state
+ */
+function notifyClassSystemAppliedEvents(result, state) {
+    try {
+        const toastr = globalThis.toastr;
+        if (typeof toastr?.info !== 'function') return;
+        const entries = Array.isArray(result?.applied) ? result.applied : [];
+        if (!entries.length) return;
+
+        const callToast = (level, msg) => {
+            const fn = typeof toastr[level] === 'function' ? toastr[level] : toastr.info;
+            fn.call(toastr, msg, 'Class System');
+        };
+
+        let sent = 0;
+        for (const entry of entries) {
+            if (sent >= 3) break;
+            const ann = entry?.annotation;
+            if (!ann || entry?.result?.ok === false) continue;
+
+            switch (ann.type) {
+                case 'forced_class_change':
+                    callToast('warning', `Forced Class Change: ${ann.oldClass} → ${ann.newClass}`);
+                    sent += 1;
+                    break;
+                case 'hybrid_formed':
+                    callToast('success', `Hybrid Class Formed: ${ann.className}`);
+                    sent += 1;
+                    break;
+                case 'class_change':
+                    callToast('success', `Class Changed: ${ann.oldClass} → ${ann.newClass}`);
+                    sent += 1;
+                    break;
+                case 'mastery_achieved':
+                    callToast('success', `Class Mastered (100/100): ${ann.className}`);
+                    sent += 1;
+                    break;
+                case 'mastery_progress': {
+                    if (entry.result?.newlyMastered) {
+                        callToast('success', `Class Mastered (100/100): ${ann.className}`);
+                    } else if (entry.result?.newlyUnlockedTiers?.length) {
+                        callToast('success', `${ann.className}: reached ${entry.result.tier} (${entry.result.mastery}/100)`);
+                    } else {
+                        const appliedDelta = (Number.isFinite(entry.result?.mastery) && Number.isFinite(entry.result?.previousMastery))
+                            ? (entry.result.mastery - entry.result.previousMastery)
+                            : (entry.result?.delta ?? ann.amount);
+                        callToast('info', `${ann.className} Mastery +${appliedDelta} (${entry.result?.mastery ?? state?.mastery ?? 0}/100)`);
+                    }
+                    sent += 1;
+                    break;
+                }
+                case 'option_ready':
+                    callToast('success', `Class Option Ready: ${ann.className}`);
+                    sent += 1;
+                    break;
+                case 'potential_hybrid':
+                case 'option_revealed':
+                    callToast('info', `Class Option Discovered: ${ann.className}`);
+                    sent += 1;
+                    break;
+                case 'ambition_progress':
+                    if (entry.result?.status === 'ready') {
+                        callToast('success', `Ambition Ready: ${ann.className}`);
+                    } else {
+                        callToast('info', `Ambition Progress: ${ann.className}`);
+                    }
+                    sent += 1;
+                    break;
+                default:
+                    break;
+            }
+        }
+    } catch (_) {
+        // Non-fatal UI notification failure must never block narrative processing.
+    }
+}
+
+/**
  * Scan the latest assistant message for Dynamic Class System inline annotations,
  * persist a pre-apply snapshot for swipe rollback, apply transitions/ticks,
  * and refresh `[CLASS_SYSTEM]` in the State Memo.
@@ -3074,11 +3155,13 @@ export function processClassSystemForAssistantMessage(chat, settings, chatId) {
         level,
     });
 
-    if (result.applied > 0) {
+    const appliedCount = Array.isArray(result?.applied) ? result.applied.length : (Number(result?.applied) || 0);
+    if (appliedCount > 0) {
         saveClassSystemSnapshot(state, lastAiIdx);
         syncClassSystemIntoMemoAndPersist(settings, chatId, state);
         scheduleMissingClassCompilations(settings, chatId, state, text);
-        return { applied: result.applied, changed: true, result };
+        notifyClassSystemAppliedEvents(result, state);
+        return { applied: appliedCount, changed: true, result };
     }
 
     // Even with zero annotations, ensure an active state still mirrors [CLASS_SYSTEM]

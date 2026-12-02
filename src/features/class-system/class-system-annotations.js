@@ -363,6 +363,25 @@ function parseSingleAnnotation(span) {
         }
     }
 
+    // 9b. Class option ready / unlocked:
+    // *(Class option ready: <ClassName>)*
+    // *(Class option ready: <ClassName>. Reason: <...>)*
+    // *(Class option ready: <ClassName> — <reason>)*
+    // *(Class option unlocked: <ClassName>)*
+    match = body.match(/^class\s+option\s+(?:ready|unlocked)\s*:\s*(.+)$/i);
+    if (match) {
+        const { name: className, detail: reason } = splitNameAndDetail(match[1], ['reason', 'cause']);
+        if (className) {
+            return {
+                type: 'option_ready',
+                className,
+                reason,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
     // 10. Ambition set:
     // *(Ambition set: <ClassName>)*
     match = body.match(/^ambition\s+set\s*:\s*(.+)$/i);

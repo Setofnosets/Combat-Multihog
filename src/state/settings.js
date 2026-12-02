@@ -1384,6 +1384,7 @@ function getSettingsInternal(extensionSettings) {
     if (typeof s.classSystemEnabled !== 'boolean') s.classSystemEnabled = false;
     if (typeof s.classSystemRequireCapstone !== 'boolean') s.classSystemRequireCapstone = false;
     if (typeof s.classSystemAllowLewdClasses !== 'boolean') s.classSystemAllowLewdClasses = false;
+    if (typeof s.classSystemSandboxBypass !== 'boolean') s.classSystemSandboxBypass = false;
     if (typeof s.classSystemGmPrompt !== 'string') s.classSystemGmPrompt = '';
     if (!s.classSystemByChat || typeof s.classSystemByChat !== 'object' || Array.isArray(s.classSystemByChat)) {
         s.classSystemByChat = {};
@@ -1819,6 +1820,7 @@ export const CHAT_STATE_GLOBAL_UI_KEYS = [
     'classSystemEnabled',
     'classSystemRequireCapstone',
     'classSystemAllowLewdClasses',
+    'classSystemSandboxBypass',
     'classSystemGmPrompt',
     'classSystemByChat',
     'classSystemBlockOrderMigrated',
