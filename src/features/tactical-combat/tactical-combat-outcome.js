@@ -241,9 +241,58 @@ export function buildNarrationBlock(settings, chatId = getActiveChatId()) {
         ? ' The player character switched sides / defected to join the opposing faction; narrate the betrayal and immediate shift in allegiance rather than replaying combat.'
         : outcome.status === 'surrender'
             ? ' The party voluntarily surrendered and laid down their arms; narrate the surrender, terms, or capture rather than replaying combat.'
-            : '';
-    const bridge = `[${label}]\nA ${isTraditional ? 'traditional turn-based' : 'tactical'} encounter triggered by the player's previous message has just been resolved on the board. Combat is OVER; this is the post-combat aftermath. That previous message is not a new action and must not be replayed. Treat the result below as authoritative over stale State Memo or chat-history assumptions.${participationNote} The fight is over unless the result explicitly leaves enemies standing, and the State Tracker must never re-open [COMBAT] for defeated, fled, surrendered, or withdrawn enemies from this result.\n[/${label}]\n\n`;
+            : outcome.status === 'defeat'
+                ? ' The party was defeated; combat is OVER even though surviving enemies remain standing. Narrate the defeat aftermath (unconsciousness, capture, mercy, rescue, or fallout) rather than restarting combat.'
+                : outcome.status === 'retreat'
+                    ? ' The party retreated from the encounter; combat is OVER even though surviving enemies remain behind. Narrate the escape and aftermath rather than restarting combat.'
+                    : '';
+    const bridge = `[${label}]\nA ${isTraditional ? 'traditional turn-based' : 'tactical'} encounter triggered by the player's previous message has just been resolved on the board. Combat is OVER — even if enemies remain standing; this is the post-combat aftermath. That previous message is not a new action and must not be replayed. Treat the result below as authoritative over stale State Memo or chat-history assumptions.${participationNote} Do not restart combat; the State Tracker must close [COMBAT] with [COMBAT]END_COMBAT[/COMBAT] (or omit [COMBAT]), or at most record still-present surviving enemies as COMBAT STATE: DORMANT — never ACTIVE or HOSTILE — and must never re-open [COMBAT] for defeated, fled, surrendered, or withdrawn enemies from this result.\n[/${label}]\n\n`;
     return `${bridge}${rendered}\n\n`;
+}
+
+/**
+ * Build State Tracker options for the immediate post-aftermath pass right after
+ * the narrator consumes a board combat outcome. Ensures the tracker knows the
+ * fight already concluded, clamps any accidental ACTIVE/HOSTILE block to DORMANT,
+ * and prevents defeated/fled foes from being resurrected into [COMBAT].
+ *
+ * @param {object} payload
+ * @returns {{ extraContext: string, extraInstruction: string, clampCombatToDormant: boolean, excludedCombatEnemies: string[] } | null}
+ */
+export function buildPostAftermathTrackerContext(payload) {
+    if (!payload || !payload.outcome) return null;
+    if (payload.kind !== 'tactical' && payload.kind !== 'traditional') return null;
+    const outcome = payload.outcome;
+    const modeLabel = payload.kind === 'traditional' ? 'Traditional' : 'Tactical';
+    const title = String(payload.title || outcome.title || `${modeLabel} encounter`).trim();
+    const statusLabel = String(outcome.label || outcome.status || 'Ended').trim();
+    const surviving = (outcome.enemySurvivors || []).map(unit => unit?.name).filter(Boolean);
+    const resolved = [
+        ...(outcome.defeatedEnemies || []).map(unit => unit?.name),
+        ...(outcome.enemyFled || []).map(unit => unit?.name),
+    ].filter(Boolean);
+
+    const lines = [
+        `## POST-COMBAT AFTERMATH GUARD (${modeLabel.toUpperCase()} BOARD CONCLUDED)`,
+        `The ${modeLabel.toLowerCase()} encounter "${title}" has ALREADY ENDED on the board (Outcome: ${statusLabel}).`,
+        'Combat is OVER — even if surviving enemies remain physically present in the aftermath scene.',
+    ];
+    if (surviving.length) {
+        lines.push(`Surviving enemies from the concluded fight: ${surviving.join(', ')}.`);
+    }
+    if (resolved.length) {
+        lines.push(`Already defeated/fled enemies (NEVER list in [COMBAT]): ${resolved.join(', ')}.`);
+    }
+    lines.push(
+        'Do NOT write COMBAT STATE: ACTIVE or COMBAT STATE: HOSTILE.',
+        'Either omit [COMBAT] / output [COMBAT]END_COMBAT[/COMBAT], or — ONLY if surviving enemies are still physically present in an ongoing scene — list only those surviving enemies under COMBAT STATE: DORMANT (with no COMBAT ROUND).',
+    );
+    return {
+        extraContext: lines.join('\n'),
+        extraInstruction: 'This message is post-combat aftermath from a concluded board encounter. Do NOT set COMBAT STATE: ACTIVE or HOSTILE. Close [COMBAT] (or omit it), or at most list surviving still-present enemies as COMBAT STATE: DORMANT.',
+        clampCombatToDormant: true,
+        excludedCombatEnemies: resolved,
+    };
 }
 
 /**

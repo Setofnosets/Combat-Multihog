@@ -3282,6 +3282,8 @@ async function runStateModelPass(narrativeOutput, isFullContext = false, overrid
     const settings = getSettings();
     const extraContext = String(options.extraContext || '').trim();
     const extraInstruction = String(options.extraInstruction || '').trim();
+    const clampCombatToDormant = options.clampCombatToDormant === true;
+    const excludedCombatEnemies = Array.isArray(options.excludedCombatEnemies) ? options.excludedCombatEnemies : [];
     const timeoutMs = Math.max(0, Number(options.timeoutMs) || 0);
     let stateTimeout = null;
     // Capture before any await: after a chat switch the shared settings object
@@ -3576,15 +3578,17 @@ async function runStateModelPass(narrativeOutput, isFullContext = false, overrid
                 } else {
                     cleanedOutput = cleanedOutput.replace(/<\/?memo>/gi, '').trim();
                 }
-                // While a board is active, [COMBAT] belongs to the board.
+                // While a board is active or finalizing, [COMBAT] belongs to the board.
                 // Let the tracker update CHARACTER/PARTY/EVENT and everything else,
-                // but never let stale prose replace the live roster.
+                // but never let stale prose replace the live roster or pollute
+                // memoHistory with COMBAT STATE: ACTIVE during finalization.
                 const tacticalBoard = settings.tacticalCombatByChat?.[passChatId];
                 const traditionalBoard = settings.traditionalCombatByChat?.[passChatId];
-                const activeBoard = tacticalBoard?.status === 'active'
-                    ? tacticalBoard
-                    : (traditionalBoard?.status === 'active' ? traditionalBoard : null);
-                if (activeBoard) {
+                const boardActive = tacticalBoard?.status === 'active' || traditionalBoard?.status === 'active';
+                const boardOwnsCombat = boardActive
+                    || !!tacticalBoard?.finalization?.finalizing
+                    || !!traditionalBoard?.finalization?.finalizing;
+                if (boardOwnsCombat) {
                     cleanedOutput = cleanedOutput
                         .replace(/\[COMBAT\][\s\S]*?\[\/COMBAT\]/gi, '')
                         .replace(/\n{3,}/g, '\n\n')
@@ -3609,7 +3613,12 @@ async function runStateModelPass(narrativeOutput, isFullContext = false, overrid
                     cleanedOutput = cleanedOutput.replace(/\n{3,}/g, '\n\n').trim();
                 }
 
-                const merged = mergeMemo(memoBeforeThisChunk, cleanedOutput);
+                const merged = mergeMemo(memoBeforeThisChunk, cleanedOutput, {
+                    chatId: passChatId,
+                    allowActiveCombatState: boardActive,
+                    clampCombatToDormant,
+                    excludedCombatEnemies,
+                });
 
                 if (settings.debugMode) {
                     console.log(`[RPG Tracker] Memo ${merged !== memoBeforeThisChunk ? 'updated' : 'unchanged'} after chunk ${i + 1}.`);
