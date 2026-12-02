@@ -80,14 +80,20 @@ describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Clas
         expect(defaults.classSystemRequireCapstone).toBe(false);
         expect(defaults.classSystemAllowLewdClasses).toBe(false);
         expect(defaults.classSystemSandboxBypass).toBe(false);
+        expect(defaults.classSystemInjectLorebooks).toBe(false);
+        expect(defaults.classSystemLorebookFilter).toEqual([]);
         expect(defaults.blockOrder).not.toContain('CLASS_SYSTEM');
         expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemSandboxBypass');
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemInjectLorebooks');
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemLorebookFilter');
 
         const fresh = getSettings();
         expect(fresh.tacticalCombatTurnStyle).toBe('initiative');
         expect(fresh.combatPacingPreset).toBe('standard');
         expect(fresh.classSystemEnabled).toBe(false);
         expect(fresh.classSystemSandboxBypass).toBe(false);
+        expect(fresh.classSystemInjectLorebooks).toBe(false);
+        expect(fresh.classSystemLorebookFilter).toEqual([]);
     });
 
     it('preserves existing users tacticalCombatTurnStyle and user-edited prompts while cleaning up runaway CLASS_SYSTEM_1 clones', () => {
@@ -364,5 +370,49 @@ Mastery: ((XPBAR)) 30/100
         expect(charIdx).toBeGreaterThan(-1);
         expect(classIdx).toBeGreaterThan(charIdx);
         expect(invIdx).toBeGreaterThan(classIdx);
+    });
+
+    it('renders Class Codex multi-select lorebook injection bar and exposes matching controls in settings.html', async () => {
+        const { readFileSync } = await import('node:fs');
+        const settingsHtml = readFileSync(new URL('../settings.html', import.meta.url), 'utf8');
+        expect(settingsHtml).toContain('id="rpg_class_system_inject_lorebooks"');
+        expect(settingsHtml).toContain('id="rpg_class_system_lorebook_refresh"');
+        expect(settingsHtml).toContain('id="rpg_class_system_lorebook_filter_group"');
+        expect(settingsHtml).toContain('id="rpg_class_system_lorebook_list"');
+
+        // Settings normalization deduplicates and trims classSystemLorebookFilter
+        testExtensionSettings.rpg_tracker = {
+            classSystemEnabled: true,
+            classSystemInjectLorebooks: true,
+            classSystemLorebookFilter: [' Classes_Lore ', 'Magic_Orders', 'Classes_Lore', ''],
+        };
+        const normalized = getSettings();
+        expect(normalized.classSystemInjectLorebooks).toBe(true);
+        expect(normalized.classSystemLorebookFilter).toEqual(['Classes_Lore', 'Magic_Orders']);
+
+        // Codex markup renders summary pill + expanded multi-select checkboxes including missing saved books
+        const state = createEmptyClassSystemState('chat-lore', 'Warrior');
+        const registry = createEmptySkillRegistry();
+        const collapsedHtml = buildClassCodexMarkup(state, registry, normalized);
+        expect(collapsedHtml).toContain('Lorebook Injection:');
+        expect(collapsedHtml).toContain('2 selected');
+        expect(collapsedHtml).toContain('Classes_Lore, Magic_Orders');
+        expect(collapsedHtml).toContain('data-cs-action="toggle-lorebook-panel"');
+
+        const openHtml = buildClassCodexMarkup(state, registry, {
+            ...normalized,
+            classSystemLorebookFilter: ['Classes_Lore', 'Archived_Book'],
+        }, {
+            lorebooksOpen: true,
+            availableLorebooks: ['Classes_Lore', 'Magic_Orders', 'World_Atlas'],
+        });
+        expect(openHtml).toContain('data-cs-change="toggle-inject-lorebooks" checked');
+        expect(openHtml).toContain('data-cs-change="toggle-lorebook-book" data-book="Classes_Lore" checked');
+        expect(openHtml).toContain('data-cs-change="toggle-lorebook-book" data-book="Magic_Orders"');
+        expect(openHtml).not.toContain('data-book="Magic_Orders" checked');
+        expect(openHtml).toContain('data-book="Archived_Book" checked');
+        expect(openHtml).toContain('(not found)');
+        expect(openHtml).toContain('data-cs-action="clear-lorebook-filter"');
+        expect(openHtml).toContain('data-cs-action="refresh-lorebooks"');
     });
 });

@@ -23,6 +23,7 @@ import {
     slugifySkill,
     upsertSkillClass,
 } from '../skill-registry/skill-registry.js';
+import { loadClassCodexLorebooks } from './class-system-lorebooks.js';
 
 const MAX_COMPILER_RETRIES = 1;
 const VALID_RULE_KINDS = new Set(['mastery', 'level', 'mastered_count', 'has_class']);
@@ -30,6 +31,10 @@ const VALID_CLASS_KINDS = new Set(CLASS_KINDS);
 
 function cleanStr(value, max = 240) {
     return String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function cleanMultilineStr(value, max = 6500) {
+    return String(value ?? '').replace(/\r\n?/g, '\n').trim().slice(0, max);
 }
 
 function compilerRequestSettings(settings = {}) {
@@ -597,13 +602,30 @@ export async function compileClassCardWithAgent(className, context = {}, setting
     // Strictly controlled by classSystemAllowLewdClasses — NEVER checks lewdCombatEnabled.
     const allowLewdClasses = settings?.classSystemAllowLewdClasses === true;
     const systemPrompt = String(settings?.classSystemCompilerPrompt || '').trim() || DEFAULT_CLASS_COMPILER_PROMPT;
+    const explicitLore = cleanMultilineStr(context?.lorebooks || context?.activeLorebooks, 6000);
+    let lorebookBooksUsed = [];
+    let combinedLorebooks = explicitLore;
+    if (settings?.classSystemInjectLorebooks === true && options.skipLorebooks !== true) {
+        const loaded = await loadClassCodexLorebooks(settings, {
+            queryTerms: [cleanName, ...(Array.isArray(context?.parents) ? context.parents : [])],
+            maxChars: 6000,
+            stCtx: options.stCtx,
+            loadWorldInfo: options.loadWorldInfo,
+            getWorldInfoNames: options.getWorldInfoNames,
+        });
+        if (loaded.text) {
+            lorebookBooksUsed = loaded.loadedBooks;
+            combinedLorebooks = explicitLore ? `${explicitLore}\n\n${loaded.text}` : loaded.text;
+        }
+    }
+
     const basePayload = {
         className: cleanName,
         kind: context?.kind || (Array.isArray(context?.parents) && context.parents.length >= 2 ? 'hybrid' : 'base'),
         parents: Array.isArray(context?.parents) ? context.parents : [],
         allowLewdClasses,
         setting: cleanStr(context?.setting, 1200),
-        activeLorebooks: cleanStr(context?.lorebooks || context?.activeLorebooks, 2000),
+        activeLorebooks: cleanMultilineStr(combinedLorebooks, 6500),
         recentNarrative: cleanStr(context?.recentNarrative, 1500),
         existingClasses: Array.isArray(context?.existingClasses) ? context.existingClasses.slice(0, 20) : [],
     };
@@ -646,6 +668,7 @@ export async function compileClassCardWithAgent(className, context = {}, setting
                 classCard: validated.classCard,
                 fromCache: false,
                 fallback: false,
+                lorebookBooksUsed,
                 warnings,
             };
         } catch (err) {
@@ -669,6 +692,7 @@ export async function compileClassCardWithAgent(className, context = {}, setting
         classCard: fallbackCard,
         fromCache: false,
         fallback: true,
+        lorebookBooksUsed,
         warnings,
     };
 }
@@ -678,28 +702,49 @@ export async function compileClassCardWithAgent(className, context = {}, setting
  * falling back cleanly to `buildFallbackAmbitionSteps` if the LLM is unavailable.
  *
  * @param {string|{ name: string, kind?: string, condition?: string, parents?: string[] }} targetClass
- * @param {{ currentClass?: string|object, history?: object, level?: number, setting?: string, recentNarrative?: string, condition?: string, kind?: string }} [context]
+ * @param {{ currentClass?: string|object, history?: object, level?: number, setting?: string, lorebooks?: string, activeLorebooks?: string, recentNarrative?: string, condition?: string, kind?: string }} [context]
  * @param {Record<string, any>} [settings]
- * @param {{ signal?: AbortSignal }} [options]
- * @returns {Promise<{ ok: boolean, steps: object[], fallback: boolean, warnings: string[] }>}
+ * @param {{ signal?: AbortSignal, skipLorebooks?: boolean, stCtx?: object, loadWorldInfo?: Function, getWorldInfoNames?: Function }} [options]
+ * @returns {Promise<{ ok: boolean, steps: object[], fallback: boolean, lorebookBooksUsed?: string[], warnings: string[] }>}
  */
 export async function compileAmbitionChecklistWithAgent(targetClass, context = {}, settings = {}, options = {}) {
     const targetName = cleanStr(typeof targetClass === 'string' ? targetClass : targetClass?.name, 80);
     if (!targetName) {
-        return { ok: false, steps: [], fallback: true, warnings: ['Target class name is required.'] };
+        return { ok: false, steps: [], fallback: true, lorebookBooksUsed: [], warnings: ['Target class name is required.'] };
     }
 
     const currentClass = context?.currentClass || null;
+    const currentClassName = typeof currentClass === 'string' ? currentClass : (currentClass?.name || '');
+    const parents = typeof targetClass === 'object' && Array.isArray(targetClass?.parents) ? targetClass.parents : [];
     const systemPrompt = String(settings?.classSystemAmbitionPrompt || '').trim() || DEFAULT_AMBITION_COMPILER_PROMPT;
+
+    const explicitLore = cleanMultilineStr(context?.lorebooks || context?.activeLorebooks, 4500);
+    let lorebookBooksUsed = [];
+    let combinedLorebooks = explicitLore;
+    if (settings?.classSystemInjectLorebooks === true && options.skipLorebooks !== true) {
+        const loaded = await loadClassCodexLorebooks(settings, {
+            queryTerms: [targetName, currentClassName, ...parents],
+            maxChars: 4500,
+            stCtx: options.stCtx,
+            loadWorldInfo: options.loadWorldInfo,
+            getWorldInfoNames: options.getWorldInfoNames,
+        });
+        if (loaded.text) {
+            lorebookBooksUsed = loaded.loadedBooks;
+            combinedLorebooks = explicitLore ? `${explicitLore}\n\n${loaded.text}` : loaded.text;
+        }
+    }
+
     const payload = {
         targetClass: targetName,
         kind: context?.kind || (typeof targetClass === 'object' ? targetClass?.kind : '') || 'promotion',
         condition: cleanStr(context?.condition || (typeof targetClass === 'object' ? targetClass?.condition : ''), 240),
-        parents: typeof targetClass === 'object' && Array.isArray(targetClass?.parents) ? targetClass.parents : [],
-        currentClass: typeof currentClass === 'string' ? currentClass : (currentClass?.name || ''),
+        parents,
+        currentClass: currentClassName,
         currentClassId: slugifySkill(typeof currentClass === 'string' ? currentClass : (currentClass?.id || currentClass?.name || ''), ''),
         level: Number.isFinite(Number(context?.level)) ? Number(context.level) : null,
         setting: cleanStr(context?.setting, 1000),
+        activeLorebooks: cleanMultilineStr(combinedLorebooks, 4800),
         recentNarrative: cleanStr(context?.recentNarrative, 1200),
     };
 
@@ -728,7 +773,7 @@ export async function compileAmbitionChecklistWithAgent(targetClass, context = {
                 warnings.push(`Attempt ${attempt + 1}: ${lastError}`);
                 continue;
             }
-            return { ok: true, steps: validated.steps, fallback: false, warnings };
+            return { ok: true, steps: validated.steps, fallback: false, lorebookBooksUsed, warnings };
         } catch (err) {
             lastError = err?.message || String(err);
             warnings.push(`Attempt ${attempt + 1} failed: ${lastError}`);
@@ -741,7 +786,7 @@ export async function compileAmbitionChecklistWithAgent(targetClass, context = {
         condition: payload.condition,
         level: payload.level,
     });
-    return { ok: true, steps: fallbackSteps, fallback: true, warnings };
+    return { ok: true, steps: fallbackSteps, fallback: true, lorebookBooksUsed, warnings };
 }
 
 /**

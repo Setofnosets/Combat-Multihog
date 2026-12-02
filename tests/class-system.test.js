@@ -58,6 +58,12 @@ import {
     syncClassSkillsIntoMemo,
 } from '../src/features/class-system/class-system-memo.js';
 import {
+    formatLorebookEntriesForCompiler,
+    getAvailableLorebookNames,
+    loadClassCodexLorebooks,
+    summarizeClassLorebookSelection,
+} from '../src/features/class-system/class-system-lorebooks.js';
+import {
     createEmptySkillRegistry,
     findSkillClass,
     findSkillRegistryEntry,
@@ -1034,5 +1040,155 @@ describe('Codex transition gating, option_ready unlock, Forced Arc escape hybrid
         expect(promptHigh).toContain('combines Warrior and Maid');
     });
 });
+
+describe('Class Codex lorebook injection (multi-select discovery, relevance ranking & compiler injection)', () => {
+    beforeEach(() => {
+        sendStateRequest.mockReset();
+    });
+
+    it('discovers lorebooks with 3-stage fallback and summarizes multi-select filter states accurately', async () => {
+        // Direct getWorldInfoNames -> sorted & deduplicated
+        const direct = await getAvailableLorebookNames({
+            getWorldInfoNames: () => ['World_Magic', 'Aethelgard_Classes', 'World_Magic', '  '],
+        });
+        expect(direct).toEqual(['Aethelgard_Classes', 'World_Magic']);
+
+        // Empty initially -> invokes updateWorldInfoList and retries
+        let refreshed = false;
+        const afterUpdate = await getAvailableLorebookNames({
+            getWorldInfoNames: () => (refreshed ? ['Orders_Lore', 'Relics_Lore'] : []),
+            updateWorldInfoList: async () => { refreshed = true; },
+        });
+        expect(afterUpdate).toEqual(['Orders_Lore', 'Relics_Lore']);
+
+        // Summary labels
+        expect(summarizeClassLorebookSelection({ classSystemInjectLorebooks: false })).toMatchObject({ enabled: false, label: 'Off' });
+        expect(summarizeClassLorebookSelection({ classSystemInjectLorebooks: true, classSystemLorebookFilter: [] })).toMatchObject({ enabled: true, label: 'All available' });
+        expect(summarizeClassLorebookSelection({ classSystemInjectLorebooks: true, classSystemLorebookFilter: ['Aethelgard_Classes'] })).toMatchObject({ enabled: true, count: 1, label: 'Aethelgard_Classes' });
+        expect(summarizeClassLorebookSelection({ classSystemInjectLorebooks: true, classSystemLorebookFilter: ['Aethelgard_Classes', 'World_Magic'] })).toMatchObject({ enabled: true, count: 2, label: '2 selected' });
+    });
+
+    it('loads only selected multi-select lorebooks (or all when none checked), skips disabled entries, and prioritizes query-relevant entries', async () => {
+        const fakeBooks = {
+            Classes_Lore: {
+                entries: {
+                    0: { comment: 'Spellblade Order', key: ['Spellblade', 'Runeblade'], content: 'Spellblades channel runes through tempered steel.', disable: false },
+                    1: { comment: 'Disabled Draft', key: ['Draft'], content: 'Should never be loaded.', disable: true },
+                },
+            },
+            Magic_Orders: {
+                entries: {
+                    0: { comment: 'Citadel of Silver', key: ['Citadel', 'Arcane'], content: 'Initiates swear the Silver Oath to master spellcraft.', disable: false },
+                },
+            },
+            Unrelated_Book: {
+                entries: {
+                    0: { comment: 'Tavern Recipes', key: ['Food'], content: 'Turnip stew and honeyed bread.', disable: false },
+                },
+            },
+        };
+        const loadWorldInfo = vi.fn(async (name) => fakeBooks[name] || null);
+        const getWorldInfoNames = vi.fn(() => Object.keys(fakeBooks));
+
+        // Disabled -> loads nothing
+        const off = await loadClassCodexLorebooks({ classSystemInjectLorebooks: false, classSystemLorebookFilter: ['Classes_Lore'] }, { loadWorldInfo, getWorldInfoNames });
+        expect(off.enabled).toBe(false);
+        expect(off.text).toBe('');
+        expect(loadWorldInfo).not.toHaveBeenCalled();
+
+        // Multi-selected 2 books -> loads ONLY those 2 and skips disabled entries & Unrelated_Book
+        const filtered = await loadClassCodexLorebooks(
+            { classSystemInjectLorebooks: true, classSystemLorebookFilter: ['Classes_Lore', 'Magic_Orders'] },
+            { loadWorldInfo, getWorldInfoNames, queryTerms: ['Spellblade'] },
+        );
+        expect(filtered.enabled).toBe(true);
+        expect(filtered.loadedBooks).toEqual(['Classes_Lore', 'Magic_Orders']);
+        expect(filtered.text).toContain('Spellblade Order');
+        expect(filtered.text).toContain('Citadel of Silver');
+        expect(filtered.text).not.toContain('Disabled Draft');
+        expect(filtered.text).not.toContain('Tavern Recipes');
+
+        // Enabled with empty filter -> loads ALL available books
+        const all = await loadClassCodexLorebooks(
+            { classSystemInjectLorebooks: true, classSystemLorebookFilter: [] },
+            { loadWorldInfo, getWorldInfoNames },
+        );
+        expect(all.loadedBooks).toEqual(['Classes_Lore', 'Magic_Orders', 'Unrelated_Book']);
+        expect(all.text).toContain('Tavern Recipes');
+
+        // Over budget -> relevance ranking puts Spellblade entry ahead of bulky unrelated filler
+        const hugeFiller = 'Weather and crop prices across the eastern province. '.repeat(35);
+        const formatted = formatLorebookEntriesForCompiler(
+            [
+                { bookName: 'World', title: 'Crop Ledger', keys: ['economy'], content: hugeFiller },
+                { bookName: 'World', title: 'Spellblade Tradition', keys: ['Spellblade'], content: 'Masters of the Spellblade weave steel and frost runes.' },
+            ],
+            { bookNames: ['World'], queryTerms: ['Spellblade'], maxChars: 550 },
+        );
+        expect(formatted.truncated).toBe(true);
+        expect(formatted.text).toContain('Spellblade Tradition');
+    });
+
+    it('injects selected lorebooks into Class Card and Ambition Checklist compiler prompts automatically', async () => {
+        const fakeBooks = {
+            Aethelgard_Classes: {
+                entries: {
+                    0: { comment: 'Dawnblade Tradition', key: ['Dawnblade'], content: 'Dawnblades forge sun-steel blades at the Solarium Sanctum.', disable: false },
+                },
+            },
+            Solarium_Factions: {
+                entries: {
+                    0: { comment: 'Solarium Sanctum', key: ['Solarium'], content: 'Aspirants must survive the Dawn Vigil to join the Sanctum.', disable: false },
+                },
+            },
+        };
+        const loadWorldInfo = async (name) => fakeBooks[name] || null;
+        const settings = makeSettings({
+            classSystemInjectLorebooks: true,
+            classSystemLorebookFilter: ['Aethelgard_Classes', 'Solarium_Factions'],
+        });
+
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            name: 'Dawnblade',
+            brief: 'Sun-steel knight of the Solarium Sanctum.',
+            kind: 'promotion',
+            parents: ['Warrior'],
+            lewdCompatible: false,
+            tags: ['martial', 'solar'],
+            progression: { combatTier: 'high', hitDie: 'd10', favoredSaves: ['fort', 'will'], preferredRow: 'front', primaryStats: ['STR', 'CHA'] },
+            unlocks: {
+                novice: { skill: { name: 'Sun-Steel Stance', brief: 'Passive: blade glows with solar warmth.', passive: true } },
+                apprentice: { skill: { name: 'Solar Slash', brief: 'Radiant strike.', kind: 'attack', damage: '1d8+2', range: 1, maxUses: 2 }, bonus: { type: 'skill', target: 'Athletics', value: 1 } },
+                adept: { skill: { name: 'Aegis of Dawn', brief: 'Solar ward.', kind: 'buff', acBonus: 2, rounds: 2, maxUses: 2 } },
+                expert: { skill: { name: 'Solarium Flare', brief: 'Blinding cleave.', kind: 'attack', damage: '2d6+2', range: 1, maxUses: 1 }, bonus: { type: 'save', target: 'will', value: 1 } },
+                mastered: { skill: { name: 'Sunborn Paragon', brief: 'Passive: enduring solar resolve.', passive: true }, capstoneTrial: 'Complete the Dawn Vigil at the Solarium Sanctum.' },
+            },
+            promotionSeeds: [{ name: 'Solar Archon', condition: 'Lead the Solarium vanguard.', brief: 'Apex dawn champion.' }],
+        }));
+
+        const cardRes = await compileClassCardWithAgent('Dawnblade', { kind: 'promotion', parents: ['Warrior'] }, settings, { loadWorldInfo });
+        expect(cardRes.ok).toBe(true);
+        expect(cardRes.fallback).toBe(false);
+        expect(cardRes.lorebookBooksUsed).toEqual(['Aethelgard_Classes', 'Solarium_Factions']);
+        const classPromptArg = sendStateRequest.mock.calls[0][2];
+        expect(classPromptArg).toContain('Solarium Sanctum');
+        expect(classPromptArg).toContain('Dawn Vigil');
+
+        // Ambition compiler also receives the multi-selected lorebooks
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            steps: [
+                { id: 'm1', label: 'Master Warrior (100/100)', type: 'mechanical', rule: { kind: 'mastery', classId: 'warrior', min: 100 } },
+                { id: 'n1', label: 'Survive the Dawn Vigil at the Solarium Sanctum', type: 'narrative', rule: null },
+            ],
+        }));
+        const ambRes = await compileAmbitionChecklistWithAgent('Dawnblade', { currentClass: 'Warrior' }, settings, { loadWorldInfo });
+        expect(ambRes.ok).toBe(true);
+        expect(ambRes.lorebookBooksUsed).toEqual(['Aethelgard_Classes', 'Solarium_Factions']);
+        const ambPromptArg = sendStateRequest.mock.calls[1][2];
+        expect(ambPromptArg).toContain('Solarium Sanctum');
+        expect(ambPromptArg).toContain('Dawn Vigil');
+    });
+});
+
 
 

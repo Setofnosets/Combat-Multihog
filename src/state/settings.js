@@ -1385,6 +1385,14 @@ function getSettingsInternal(extensionSettings) {
     if (typeof s.classSystemRequireCapstone !== 'boolean') s.classSystemRequireCapstone = false;
     if (typeof s.classSystemAllowLewdClasses !== 'boolean') s.classSystemAllowLewdClasses = false;
     if (typeof s.classSystemSandboxBypass !== 'boolean') s.classSystemSandboxBypass = false;
+    if (typeof s.classSystemInjectLorebooks !== 'boolean') s.classSystemInjectLorebooks = false;
+    if (!Array.isArray(s.classSystemLorebookFilter)) {
+        s.classSystemLorebookFilter = [];
+    } else {
+        s.classSystemLorebookFilter = [...new Set(
+            s.classSystemLorebookFilter.map(name => String(name || '').trim()).filter(Boolean),
+        )];
+    }
     if (typeof s.classSystemGmPrompt !== 'string') s.classSystemGmPrompt = '';
     if (!s.classSystemByChat || typeof s.classSystemByChat !== 'object' || Array.isArray(s.classSystemByChat)) {
         s.classSystemByChat = {};
@@ -1821,6 +1829,8 @@ export const CHAT_STATE_GLOBAL_UI_KEYS = [
     'classSystemRequireCapstone',
     'classSystemAllowLewdClasses',
     'classSystemSandboxBypass',
+    'classSystemInjectLorebooks',
+    'classSystemLorebookFilter',
     'classSystemGmPrompt',
     'classSystemByChat',
     'classSystemBlockOrderMigrated',
