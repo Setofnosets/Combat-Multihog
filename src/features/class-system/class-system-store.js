@@ -416,3 +416,169 @@ export function rollbackClassSystemToMessage(state, messageIndex) {
         state,
     };
 }
+
+/**
+ * Capture a lightweight, snapshots-free deep clone of a class system state
+ * suitable for attaching to `msg.extra` per-swipe rollback/result maps.
+ *
+ * @param {object|null} state
+ * @returns {object|null}
+ */
+export function captureClassSystemSnapshot(state) {
+    if (!state || typeof state !== 'object') return null;
+    const normalized = normalizeClassSystemState(state, state.chatId);
+    return stripSnapshotsForClone(normalized);
+}
+
+/**
+ * Stamp before/after class system snapshots for `swipeId` onto `msg.extra`,
+ * preserving an immutable pre-message baseline (`rpgClassSystemBase`) shared
+ * across all swipes of that message.
+ *
+ * @param {object} msg
+ * @param {number|string} swipeId
+ * @param {object|null} beforeSnap
+ * @param {object|null} afterSnap
+ * @param {{ overwriteBase?: boolean, overwriteBefore?: boolean }} [options]
+ */
+export function stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, afterSnap, options = {}) {
+    if (!msg || typeof msg !== 'object') return;
+    if (!msg.extra || typeof msg.extra !== 'object' || Array.isArray(msg.extra)) {
+        msg.extra = {};
+    }
+    if (!msg.extra.rpgClassSystemRollback || typeof msg.extra.rpgClassSystemRollback !== 'object' || Array.isArray(msg.extra.rpgClassSystemRollback)) {
+        msg.extra.rpgClassSystemRollback = {};
+    }
+    if (!msg.extra.rpgClassSystemResult || typeof msg.extra.rpgClassSystemResult !== 'object' || Array.isArray(msg.extra.rpgClassSystemResult)) {
+        msg.extra.rpgClassSystemResult = {};
+    }
+
+    const numericSwipe = swipeId ?? 0;
+    const key = String(numericSwipe);
+    const cleanBefore = beforeSnap && typeof beforeSnap === 'object' ? captureClassSystemSnapshot(beforeSnap) : null;
+    const cleanAfter = afterSnap && typeof afterSnap === 'object' ? captureClassSystemSnapshot(afterSnap) : null;
+
+    if (cleanBefore) {
+        if (!msg.extra.rpgClassSystemBase || options.overwriteBase === true) {
+            msg.extra.rpgClassSystemBase = cloneJson(cleanBefore);
+        }
+        if (!msg.extra.rpgClassSystemRollback[key] || options.overwriteBefore === true) {
+            msg.extra.rpgClassSystemRollback[key] = cloneJson(cleanBefore);
+        }
+    }
+    if (cleanAfter) {
+        msg.extra.rpgClassSystemResult[key] = cloneJson(cleanAfter);
+    }
+    msg.extra.rpgClassSystemActiveSwipe = numericSwipe;
+}
+
+/**
+ * Restore per-chat class system state when swiping, regenerating, or editing
+ * the latest assistant message. Mirrors `restoreScriptSwipeSnapshot` and
+ * falls back cleanly to `state.snapshots` for legacy messages.
+ *
+ * @param {object} msg
+ * @param {Record<string, any>} settings
+ * @param {string} chatId
+ * @param {{ forceRollbackToBase?: boolean, clearTargetResult?: boolean, markPending?: boolean, messageIndex?: number|null }} [options]
+ * @returns {{ anyChanged: boolean, mode: 'result'|'base'|'snapshot_fallback'|'none', restored: object|null }}
+ */
+export function restoreClassSystemSwipeSnapshot(msg, settings, chatId, options = {}) {
+    const id = String(chatId || '').trim();
+    if (!msg || typeof msg !== 'object' || !settings || typeof settings !== 'object' || !id) {
+        return { anyChanged: false, mode: 'none', restored: null };
+    }
+    if (!msg.extra || typeof msg.extra !== 'object' || Array.isArray(msg.extra)) {
+        msg.extra = {};
+    }
+
+    const swipeId = msg.swipe_id ?? 0;
+    const key = String(swipeId);
+    const prevSwipeId = msg.extra.rpgClassSystemActiveSwipe;
+    const prevKey = prevSwipeId !== undefined && prevSwipeId !== null ? String(prevSwipeId) : null;
+    const resultMap = msg.extra.rpgClassSystemResult && typeof msg.extra.rpgClassSystemResult === 'object'
+        ? msg.extra.rpgClassSystemResult
+        : null;
+    const rollbackMap = msg.extra.rpgClassSystemRollback && typeof msg.extra.rpgClassSystemRollback === 'object'
+        ? msg.extra.rpgClassSystemRollback
+        : null;
+    const baseSnap = msg.extra.rpgClassSystemBase && typeof msg.extra.rpgClassSystemBase === 'object'
+        ? msg.extra.rpgClassSystemBase
+        : null;
+
+    const existingState = getClassSystemState(settings, id);
+    const existingSnapshots = Array.isArray(existingState?.snapshots) ? cloneJson(existingState.snapshots) : [];
+    const msgIdx = Number.isFinite(Number(options.messageIndex)) ? Math.trunc(Number(options.messageIndex)) : null;
+
+    const commitRestored = (targetSnap, mode) => {
+        const normalized = normalizeClassSystemState(cloneJson(targetSnap), id);
+        if (existingSnapshots.length) {
+            normalized.snapshots = msgIdx !== null
+                ? existingSnapshots.filter(entry => Number(entry?.messageIndex) <= msgIdx - 1)
+                : existingSnapshots;
+        }
+        if (msgIdx !== null && mode === 'result') {
+            saveClassSystemSnapshot(normalized, msgIdx);
+        }
+        const persisted = setClassSystemState(settings, id, normalized) || normalized;
+        msg.extra.rpgClassSystemActiveSwipe = options.markPending === true ? null : swipeId;
+        return { anyChanged: true, mode, restored: persisted };
+    };
+
+    const pickBase = () => (
+        baseSnap
+        || (prevKey !== null ? rollbackMap?.[prevKey] : null)
+        || rollbackMap?.[key]
+        || null
+    );
+
+    if (options.forceRollbackToBase === true) {
+        if (options.clearTargetResult === true && resultMap && Object.prototype.hasOwnProperty.call(resultMap, key)) {
+            delete resultMap[key];
+        }
+        const baseline = pickBase();
+        if (baseline && typeof baseline === 'object') {
+            return commitRestored(baseline, 'base');
+        }
+        if (existingState && msgIdx !== null) {
+            const rolled = rollbackClassSystemToMessage(existingState, msgIdx - 1);
+            if (rolled.ok) {
+                const persisted = setClassSystemState(settings, id, existingState) || existingState;
+                msg.extra.rpgClassSystemActiveSwipe = options.markPending === true ? null : swipeId;
+                return { anyChanged: true, mode: 'snapshot_fallback', restored: persisted };
+            }
+        }
+        if (options.markPending === true) {
+            msg.extra.rpgClassSystemActiveSwipe = null;
+        }
+        return { anyChanged: false, mode: 'none', restored: null };
+    }
+
+    const swipeChanged = prevKey !== null && prevKey !== key;
+    if (swipeChanged) {
+        const savedResult = resultMap?.[key];
+        if (savedResult && typeof savedResult === 'object') {
+            return commitRestored(savedResult, 'result');
+        }
+        const baseline = pickBase();
+        if (baseline && typeof baseline === 'object') {
+            return commitRestored(baseline, 'base');
+        }
+        if (existingState && msgIdx !== null) {
+            const rolled = rollbackClassSystemToMessage(existingState, msgIdx - 1);
+            if (rolled.ok) {
+                const persisted = setClassSystemState(settings, id, existingState) || existingState;
+                msg.extra.rpgClassSystemActiveSwipe = swipeId;
+                return { anyChanged: true, mode: 'snapshot_fallback', restored: persisted };
+            }
+        }
+        msg.extra.rpgClassSystemActiveSwipe = swipeId;
+        return { anyChanged: false, mode: 'none', restored: null };
+    }
+
+    if (prevSwipeId === undefined && resultMap?.[key]) {
+        msg.extra.rpgClassSystemActiveSwipe = swipeId;
+    }
+    return { anyChanged: false, mode: 'none', restored: null };
+}
+
