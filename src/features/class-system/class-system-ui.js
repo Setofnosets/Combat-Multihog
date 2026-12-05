@@ -11,8 +11,10 @@ import {
     CLASS_MASTERY_TIERS,
     CLASS_MAX_CUMULATIVE_SAVE_BONUS,
     CLASS_MAX_CUMULATIVE_SKILL_BONUS,
+    areClassNamesEquivalent,
     getMasteryTier,
     getMasteryTierIndex,
+    sanitizeClassDisplayName,
 } from './class-system-constants.js';
 import {
     createEmptyClassSystemState,
@@ -374,6 +376,18 @@ function renderInspectedClassSection(state, registry, options) {
     </section>`;
 }
 
+function eligTargetWasSealed(state, targetId, targetName) {
+    const history = state?.history;
+    if (!history || typeof history !== 'object') return false;
+    if (targetId && history[targetId]?.reclaimLocked === true) return true;
+    for (const entry of Object.values(history)) {
+        if (!entry || entry.reclaimLocked !== true) continue;
+        if (targetId && entry.classId === targetId) return true;
+        if (targetName && areClassNamesEquivalent(entry.name || entry.classId, targetName)) return true;
+    }
+    return false;
+}
+
 function findRosterItemForEvaluation(state, targetId, targetName, preferredKind = '') {
     const roster = state?.roster;
     if (!roster || typeof roster !== 'object') return null;
@@ -392,7 +406,8 @@ function findRosterItemForEvaluation(state, targetId, targetName, preferredKind 
         const list = Array.isArray(roster[bucket]) ? roster[bucket] : [];
         const hit = list.find(item =>
             slugifySkill(item.classId || item.name, '') === targetId
-            || (nameKey && normalizeSkillKey(item.name) === nameKey),
+            || (nameKey && normalizeSkillKey(item.name) === nameKey)
+            || (targetName && areClassNamesEquivalent(item.name || item.classId, targetName)),
         );
         if (hit) {
             const kind = bucket === 'promotions' ? 'promotion' : (bucket === 'hybrids' ? 'hybrid' : 'discoverable');
@@ -452,10 +467,12 @@ function renderAmbitionSection(state, evalCtx = {}) {
 
     let readyTransitionBtn = '';
     if (status === 'ready') {
-        const ambKind = ['promotion', 'hybrid', 'discoverable'].includes(ambition.kind)
+        const ambKind = ['promotion', 'hybrid', 'discoverable', 'reclaim'].includes(ambition.kind)
             ? ambition.kind
             : 'change';
-        const rosterHit = findRosterItemForEvaluation(state, targetId, ambition.targetName, ambKind);
+        const rosterHit = ambKind === 'reclaim'
+            ? null
+            : findRosterItemForEvaluation(state, targetId, ambition.targetName, ambKind);
         const ambParents = Array.isArray(rosterHit?.item?.parents) ? rosterHit.item.parents.filter(Boolean) : [];
         const ambElig = evaluateClassTransitionEligibility(state, {
             kind: rosterHit?.kind || ambKind,
@@ -483,7 +500,8 @@ function renderAmbitionSection(state, evalCtx = {}) {
         const ambGateChip = ambElig.locked && ambElig.missingSummary
             ? `<span class="rt-cs-gate-chip">🔒 ${escapeHtml(ambElig.missingSummary)}</span>`
             : '';
-        readyTransitionBtn = `${ambGateChip}<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="transition-class" data-class-id="${escapeHtml(targetId)}" data-class-name="${escapeHtml(ambition.targetName)}" data-transition-type="${escapeHtml(transitionType)}" data-roster-kind="${escapeHtml(rosterHit?.kind || ambKind)}"${ambParentsAttr}${ambDisabledAttr}${ambSoftWarnAttr}${ambTitleAttr}>Transition (Safe Zone)</button>`;
+        const btnLabel = ambKind === 'reclaim' ? 'Reclaim & Re-equip' : 'Transition (Safe Zone)';
+        readyTransitionBtn = `${ambGateChip}<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="transition-class" data-class-id="${escapeHtml(targetId)}" data-class-name="${escapeHtml(ambition.targetName)}" data-transition-type="${escapeHtml(transitionType)}" data-roster-kind="${escapeHtml(rosterHit?.kind || ambKind)}"${ambParentsAttr}${ambDisabledAttr}${ambSoftWarnAttr}${ambTitleAttr}>${btnLabel}</button>`;
     }
 
     return `<section class="rt-cs-section rt-cs-ambition-section">
@@ -661,7 +679,11 @@ function renderMasteredAndHistorySection(state, registry, evalCtx = {}) {
                 softWarning: '',
                 reasons: [],
                 missingSummary: '',
+                isSealedClass: false,
+                isReclaimReady: false,
             };
+            const isSealed = entry.reclaimLocked === true;
+            const isReclaimReady = isSealed && (elig.isReclaimReady === true || entry.reclaimUnlocked === true);
             const disabledAttr = elig.locked ? ' disabled' : '';
             const titleAttr = elig.locked
                 ? ` title="${escapeHtml((elig.reasons || []).join(' · '))}"`
@@ -669,6 +691,19 @@ function renderMasteredAndHistorySection(state, registry, evalCtx = {}) {
             const gateChipHtml = elig.locked && elig.missingSummary
                 ? `<span class="rt-cs-gate-chip">🔒 ${escapeHtml(elig.missingSummary)}</span>`
                 : '';
+            const sealBadgeHtml = isSealed
+                ? (isReclaimReady
+                    ? '<span class="rt-cs-status-badge rt-cs-status-ready">Reclaim Ready</span>'
+                    : '<span class="rt-cs-status-badge rt-cs-status-blocked">Sealed</span>')
+                : '';
+            const sealReasonHtml = isSealed && entry.reclaimReason
+                ? `<div class="rt-cs-hint">Sealed: ${escapeHtml(entry.reclaimReason)}</div>`
+                : '';
+            const pinReclaimBtnHtml = isSealed && !isReclaimReady
+                ? `<button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="pin-ambition" data-class-id="${escapeHtml(entry.classId)}" data-class-name="${escapeHtml(entry.name)}" data-roster-kind="reclaim" data-condition="${escapeHtml(entry.reclaimReason || '')}">Pin Reclaim Ambition</button>`
+                : '';
+            const reequipBtnLabel = isReclaimReady ? 'Reclaim &amp; Re-equip' : 'Re-equip';
+            const reequipBtnClass = isReclaimReady ? 'rt-cs-btn rt-cs-btn-primary' : 'rt-cs-btn rt-cs-btn-secondary';
             return `<div class="rt-cs-past-item" data-class-id="${escapeHtml(entry.classId)}">
                 <div class="rt-cs-past-info">
                     <strong>${escapeHtml(entry.name)}</strong>
@@ -676,9 +711,14 @@ function renderMasteredAndHistorySection(state, registry, evalCtx = {}) {
                     <span class="rt-cs-tier-badge rt-cs-tier-${escapeHtml(tier.id)}">${escapeHtml(tier.label)}</span>
                     ${entry.mastered ? '<span class="rt-cs-mini-badge">Mastered</span>' : ''}
                     ${entry.suppressed ? '<span class="rt-cs-mini-badge rt-cs-badge-warn">Suppressed</span>' : ''}
+                    ${sealBadgeHtml}
                     ${gateChipHtml}
+                    ${sealReasonHtml}
                 </div>
-                <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="reequip-class" data-class-id="${escapeHtml(entry.classId)}" data-class-name="${escapeHtml(entry.name)}"${disabledAttr}${titleAttr}>Re-equip</button>
+                <div class="rt-cs-roster-actions">
+                    ${pinReclaimBtnHtml}
+                    <button type="button" class="${reequipBtnClass}" data-cs-action="reequip-class" data-class-id="${escapeHtml(entry.classId)}" data-class-name="${escapeHtml(entry.name)}"${disabledAttr}${titleAttr}>${reequipBtnLabel}</button>
+                </div>
             </div>`;
         }).join('')}</div>`
         : `<div class="rt-cs-empty-inline">No past classes recorded yet.</div>`;
@@ -1371,6 +1411,8 @@ export function openClassCodexModal(deps = {}) {
                 const activeKey = normalizeSkillKey(state.activeClassName || '');
                 const existingIds = new Set();
                 const existingKeys = new Set();
+                const existingNames = [];
+                if (state.activeClassName) existingNames.push(state.activeClassName);
                 for (const bucketName of ['promotions', 'hybrids', 'discoverables']) {
                     const list = Array.isArray(state.roster[bucketName]) ? state.roster[bucketName] : [];
                     for (const item of list) {
@@ -1378,23 +1420,32 @@ export function openClassCodexModal(deps = {}) {
                         const key = normalizeSkillKey(item?.name || '');
                         if (id) existingIds.add(id);
                         if (key) existingKeys.add(key);
+                        if (item?.name) existingNames.push(item.name);
+                    }
+                }
+                for (const hist of Object.values(state.history || {})) {
+                    if (hist?.reclaimLocked === true && hist.name) {
+                        existingNames.push(hist.name);
+                        if (hist.classId) existingIds.add(hist.classId);
                     }
                 }
 
                 let addedCount = 0;
                 const mergeCandidates = (candidates, targetList, isHybrid) => {
                     for (const cand of (Array.isArray(candidates) ? candidates : [])) {
-                        const name = cleanStr(cand?.name, 80);
+                        const name = sanitizeClassDisplayName(cand?.name, 80) || cleanStr(cand?.name, 80);
                         if (!name) continue;
                         const classId = slugifySkill(name, '');
                         const nameKey = normalizeSkillKey(name);
                         if (!classId || !nameKey) continue;
                         if ((activeId && classId === activeId) || (activeKey && nameKey === activeKey)) continue;
                         if (existingIds.has(classId) || existingKeys.has(nameKey)) continue;
+                        if (existingNames.some(existing => areClassNamesEquivalent(existing, name))) continue;
                         existingIds.add(classId);
                         existingKeys.add(nameKey);
+                        existingNames.push(name);
                         const parents = isHybrid && Array.isArray(cand?.parents)
-                            ? [...new Set(cand.parents.map(p => cleanStr(p, 80)).filter(Boolean))].slice(0, 6)
+                            ? [...new Set(cand.parents.map(p => sanitizeClassDisplayName(p, 80) || cleanStr(p, 80)).filter(Boolean))].slice(0, 6)
                             : [];
                         targetList.push({
                             id: classId,
@@ -1740,12 +1791,15 @@ export function openClassCodexModal(deps = {}) {
                 return;
             }
 
-            const rosterHit = isReequip
+            const isReclaimAction = rosterKind === 'reclaim' || eligTargetWasSealed(state, targetId, targetName);
+            const rosterHit = (isReequip || rosterKind === 'reclaim')
                 ? null
                 : findRosterItemForEvaluation(state, targetId, targetName, rosterKind);
             const effectiveKind = isReequip
                 ? 'reequip'
-                : (rosterHit?.kind || rosterKind || (transitionType === 'promotion' ? 'promotion' : (transitionType === 'hybrid' ? 'hybrid' : 'change')));
+                : (rosterKind === 'reclaim'
+                    ? 'reclaim'
+                    : (rosterHit?.kind || rosterKind || (transitionType === 'promotion' ? 'promotion' : (transitionType === 'hybrid' ? 'hybrid' : 'change'))));
             const effectiveParents = parents.length
                 ? parents
                 : (Array.isArray(rosterHit?.item?.parents) ? rosterHit.item.parents.filter(Boolean) : []);
@@ -1816,9 +1870,11 @@ export function openClassCodexModal(deps = {}) {
                         toClassId: targetId,
                         toClassName: targetName,
                         parents: effectiveParents,
-                        reason: isReequip
-                            ? 'Re-equipped past class at safe zone'
-                            : 'Safe-zone transition via Class Codex',
+                        reason: isReclaimAction
+                            ? 'Reclaimed sealed class at safe zone'
+                            : (isReequip
+                                ? 'Re-equipped past class at safe zone'
+                                : 'Safe-zone transition via Class Codex'),
                     },
                     registry,
                     {
@@ -1831,10 +1887,12 @@ export function openClassCodexModal(deps = {}) {
                     uiState.pendingConfirm = null;
                     uiState.inspectedClassId = '';
                     uiState.editingClassId = '';
-                    uiState.statusMessage = isReequip
-                        ? `Re-equipped ${targetName} (restored ${res.restoredMastery}/100 mastery).`
-                        : `Transitioned to ${targetName}.`;
-                    commitMutation(state, settings, chatId, isReequip ? 'reequip_class' : 'transition_class', {
+                    uiState.statusMessage = isReclaimAction
+                        ? `Reclaimed ${targetName} (restored ${res.restoredMastery}/100 mastery).`
+                        : (isReequip
+                            ? `Re-equipped ${targetName} (restored ${res.restoredMastery}/100 mastery).`
+                            : `Transitioned to ${targetName}.`);
+                    commitMutation(state, settings, chatId, (isReequip || isReclaimAction) ? 'reequip_class' : 'transition_class', {
                         mirrorLorebook: true,
                     });
                 }

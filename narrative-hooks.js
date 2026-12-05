@@ -3127,11 +3127,22 @@ function notifyClassSystemAppliedEvents(result, state) {
         for (const entry of entries) {
             if (sent >= 3) break;
             const ann = entry?.annotation;
-            if (!ann || entry?.result?.ok === false) continue;
+            if (!ann) continue;
+            if (entry?.result?.ok === false) {
+                if (ann.type === 'class_change' && entry.result?.blocked === true) {
+                    callToast('warning', entry.result.reason || `${ann.newClass} is sealed — reclaim it first.`);
+                    sent += 1;
+                }
+                continue;
+            }
 
             switch (ann.type) {
                 case 'forced_class_change':
                     callToast('warning', `Forced Class Change: ${ann.oldClass} → ${ann.newClass}`);
+                    sent += 1;
+                    break;
+                case 'class_reclaimed':
+                    callToast('success', `Class Reclaimed (Unlocked): ${ann.className}`);
                     sent += 1;
                     break;
                 case 'hybrid_formed':
