@@ -11,14 +11,16 @@ import {
     CLASS_SYSTEM_MAX_RECENT_EVENTS,
     CLASS_SYSTEM_MAX_SNAPSHOTS,
     CLASS_SYSTEM_VERSION,
+    areClassNamesEquivalent,
     getMasteryTier,
+    sanitizeClassDisplayName,
 } from './class-system-constants.js';
 import { slugifySkill } from '../skill-registry/skill-registry.js';
 
 const CLASS_KIND_SET = new Set(CLASS_KINDS);
 const ROSTER_STATUS_SET = new Set(['available', 'ready', 'locked', 'formed', 'lost']);
 const AMBITION_STATUS_SET = new Set(['active', 'ready', 'blocked']);
-const AMBITION_KIND_SET = new Set(['promotion', 'hybrid', 'discoverable', 'custom']);
+const AMBITION_KIND_SET = new Set(['promotion', 'hybrid', 'discoverable', 'reclaim', 'custom']);
 
 function cloneJson(value) {
     try { return JSON.parse(JSON.stringify(value)); } catch (_) { return value; }
@@ -36,12 +38,14 @@ function clampInt(value, min, max, fallback = 0) {
 
 function normalizeHistoryEntry(raw, fallbackId = '') {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-    const name = cleanStr(raw.name || fallbackId, 80);
+    const rawName = cleanStr(raw.name || fallbackId, 80);
+    const name = sanitizeClassDisplayName(rawName, 80) || rawName;
     const classId = slugifySkill(raw.classId || fallbackId || name, '');
     if (!classId) return null;
     const mastery = clampInt(raw.mastery, 0, 100, 0);
     const mastered = raw.mastered === true || mastery >= 100;
     const kindRaw = cleanStr(raw.kind, 20).toLowerCase();
+    const reclaimLocked = raw.reclaimLocked === true;
     return {
         classId,
         name: name || classId,
@@ -51,6 +55,10 @@ function normalizeHistoryEntry(raw, fallbackId = '') {
         capstoneUnlocked: raw.capstoneUnlocked === true || mastered,
         suppressed: raw.suppressed === true,
         suppressedBy: raw.suppressed === true ? slugifySkill(raw.suppressedBy || '', '') : '',
+        reclaimLocked,
+        reclaimSealedBy: reclaimLocked ? slugifySkill(raw.reclaimSealedBy || '', '') : '',
+        reclaimReason: reclaimLocked ? cleanStr(raw.reclaimReason, 240) : '',
+        reclaimUnlocked: reclaimLocked && raw.reclaimUnlocked === true,
         kind: CLASS_KIND_SET.has(kindRaw) ? kindRaw : 'base',
         lastActiveAt: clampInt(raw.lastActiveAt, 0, Number.MAX_SAFE_INTEGER, 0),
     };
@@ -58,15 +66,21 @@ function normalizeHistoryEntry(raw, fallbackId = '') {
 
 function normalizeRosterItem(raw) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
-    const name = cleanStr(raw.name, 80);
+    const rawName = cleanStr(raw.name, 80);
+    const name = sanitizeClassDisplayName(rawName, 80) || rawName;
     if (!name) return null;
-    const classId = slugifySkill(raw.classId || raw.id || name, 'class');
+    const rawClassId = raw.classId ? slugifySkill(raw.classId, '') : '';
+    const rawNameSlug = slugifySkill(rawName, '');
+    const cleanSlug = slugifySkill(name, 'class');
+    const classId = (!rawClassId || rawClassId === rawNameSlug)
+        ? cleanSlug
+        : slugifySkill(sanitizeClassDisplayName(raw.classId, 80) || raw.classId, 'class');
     const statusRaw = cleanStr(raw.status, 20).toLowerCase();
     const parents = Array.isArray(raw.parents)
-        ? [...new Set(raw.parents.map(p => cleanStr(p, 80)).filter(Boolean))].slice(0, 6)
+        ? [...new Set(raw.parents.map(p => sanitizeClassDisplayName(p, 80) || cleanStr(p, 80)).filter(Boolean))].slice(0, 6)
         : [];
     return {
-        id: slugifySkill(raw.id || classId, 'class'),
+        id: classId,
         name,
         classId,
         condition: cleanStr(raw.condition, 240),
@@ -79,17 +93,78 @@ function normalizeRosterItem(raw) {
     };
 }
 
-function normalizeRosterList(list) {
-    if (!Array.isArray(list)) return [];
-    const seen = new Set();
-    const out = [];
-    for (const raw of list) {
-        const item = normalizeRosterItem(raw);
-        if (!item || seen.has(item.classId)) continue;
-        seen.add(item.classId);
-        out.push(item);
-        if (out.length >= 24) break;
+function mergeDuplicateRosterItem(existing, incoming) {
+    if (!existing || !incoming) return existing;
+    const incomingNewer = (Number(incoming.addedAt) || 0) >= (Number(existing.addedAt) || 0);
+    if (incoming.condition && (incomingNewer || !existing.condition)) {
+        existing.condition = incoming.condition;
     }
+    if (!existing.parents.length && incoming.parents.length) {
+        existing.parents = [...incoming.parents];
+    }
+    if (incoming.gmReady === true) {
+        existing.gmReady = true;
+    }
+    if (incoming.status === 'ready' || existing.gmReady) {
+        if (!(incoming.status === 'lost' && incomingNewer && !incoming.gmReady)) {
+            existing.status = 'ready';
+        }
+    } else if (existing.status === 'lost' && incoming.status === 'available' && incomingNewer) {
+        existing.status = 'available';
+        existing.reason = incoming.reason || '';
+    } else if (incoming.status === 'lost' && incomingNewer) {
+        existing.status = 'lost';
+        if (incoming.reason) existing.reason = incoming.reason;
+    }
+    if (incoming.reason && (incomingNewer || !existing.reason)) {
+        existing.reason = incoming.reason;
+    }
+    if (!existing.fromClassId && incoming.fromClassId) {
+        existing.fromClassId = incoming.fromClassId;
+    }
+    if (incoming.addedAt > existing.addedAt) {
+        existing.addedAt = incoming.addedAt;
+    }
+    return existing;
+}
+
+function isSameRosterClass(a, b) {
+    if (!a || !b) return false;
+    if (a.classId && b.classId && a.classId === b.classId) return true;
+    return areClassNamesEquivalent(a.name || a.classId, b.name || b.classId);
+}
+
+function matchesActiveClass(item, activeClassId, activeClassName) {
+    if (!item) return false;
+    if (activeClassId && item.classId === activeClassId) return true;
+    if (activeClassName && areClassNamesEquivalent(item.name || item.classId, activeClassName)) return true;
+    if (activeClassId && areClassNamesEquivalent(item.name || item.classId, activeClassId)) return true;
+    return false;
+}
+
+function normalizeRosterBuckets(rawRoster, activeClassId = '', activeClassName = '') {
+    const src = rawRoster && typeof rawRoster === 'object' ? rawRoster : {};
+    const out = { promotions: [], hybrids: [], discoverables: [] };
+    const accepted = [];
+
+    for (const bucket of ['promotions', 'hybrids', 'discoverables']) {
+        const list = Array.isArray(src[bucket]) ? src[bucket] : [];
+        for (const raw of list) {
+            const item = normalizeRosterItem(raw);
+            if (!item) continue;
+            if (matchesActiveClass(item, activeClassId, activeClassName)) continue;
+
+            const duplicate = accepted.find(existing => isSameRosterClass(existing, item));
+            if (duplicate) {
+                mergeDuplicateRosterItem(duplicate, item);
+                continue;
+            }
+            if (out[bucket].length >= 24) continue;
+            out[bucket].push(item);
+            accepted.push(item);
+        }
+    }
+
     return out;
 }
 
@@ -165,7 +240,8 @@ function stripSnapshotsForClone(state) {
  */
 export function createEmptyClassSystemState(chatId = '', initialClassName = '') {
     const now = Date.now();
-    const name = cleanStr(initialClassName, 80);
+    const rawName = cleanStr(initialClassName, 80);
+    const name = sanitizeClassDisplayName(rawName, 80) || rawName;
     const classId = name ? slugifySkill(name, 'class') : '';
     const history = {};
     if (classId) {
@@ -178,6 +254,10 @@ export function createEmptyClassSystemState(chatId = '', initialClassName = '') 
             capstoneUnlocked: false,
             suppressed: false,
             suppressedBy: '',
+            reclaimLocked: false,
+            reclaimSealedBy: '',
+            reclaimReason: '',
+            reclaimUnlocked: false,
             kind: 'base',
             lastActiveAt: now,
         };
@@ -216,7 +296,8 @@ export function normalizeClassSystemState(raw, chatId = '') {
         return createEmptyClassSystemState(chatId);
     }
     const resolvedChatId = String(chatId || raw.chatId || '');
-    const activeClassName = cleanStr(raw.activeClassName, 80);
+    const rawActiveName = cleanStr(raw.activeClassName, 80);
+    const activeClassName = sanitizeClassDisplayName(rawActiveName, 80) || rawActiveName;
     const activeClassId = slugifySkill(raw.activeClassId || activeClassName, '');
     const mastery = clampInt(raw.mastery, 0, 100, 0);
     const tier = getMasteryTier(mastery).id;
@@ -240,11 +321,7 @@ export function normalizeClassSystemState(raw, chatId = '') {
     }
 
     const rawRoster = raw.roster && typeof raw.roster === 'object' ? raw.roster : {};
-    const roster = {
-        promotions: normalizeRosterList(rawRoster.promotions),
-        hybrids: normalizeRosterList(rawRoster.hybrids),
-        discoverables: normalizeRosterList(rawRoster.discoverables),
-    };
+    const roster = normalizeRosterBuckets(rawRoster, activeClassId, activeClassName || history[activeClassId]?.name || '');
 
     const appliedMessageKeys = Array.isArray(raw.appliedMessageKeys)
         ? [...new Set(raw.appliedMessageKeys.map(k => cleanStr(k, 120)).filter(Boolean))]

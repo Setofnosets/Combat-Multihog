@@ -119,3 +119,213 @@ export function clampMastery(value, options = {}) {
         tier: getMasteryTier(bounded),
     };
 }
+
+const CATEGORY_LABEL_RE = '(?:promotion(?:\\s+path|\\s+class)?|hybrid(?:\\s+class)?|discoverable(?:\\s+class)?|base\\s+class|forced(?:\\s+class)?)';
+const TRAILING_BRACKET_TAG_RE = new RegExp(
+    `\\s*\\[(?:ready|unlocked|available|locked|lost|sealed|reclaim(?:\\s+ready)?|${CATEGORY_LABEL_RE})\\]\\s*$`,
+    'i',
+);
+const TRAILING_PAREN_CATEGORY_RE = new RegExp(`\\s*\\(\\s*(${CATEGORY_LABEL_RE}|class)\\s*\\)\\s*$`, 'i');
+const TRAILING_SEP_CATEGORY_RE = new RegExp(`\\s*(?:[—–:,]|\\s-\\s|\\.)\\s*(${CATEGORY_LABEL_RE})\\s*$`, 'i');
+
+function normalizeCategoryToken(raw) {
+    const lower = String(raw || '').trim().toLowerCase();
+    if (/promotion/.test(lower)) return 'promotion';
+    if (/hybrid/.test(lower)) return 'hybrid';
+    if (/discover/.test(lower)) return 'discoverable';
+    return '';
+}
+
+function stripOuterFormatting(value) {
+    let text = String(value ?? '').replace(/\s+/g, ' ').trim();
+    let prev = '';
+    while (text && text !== prev) {
+        prev = text;
+        text = text
+            .replace(/^(\*\*|__|\*|_|`|["'“”‘’])+/, '')
+            .replace(/(\*\*|__|\*|_|`|["'“”‘’])+$/, '')
+            .trim();
+    }
+    return text;
+}
+
+/**
+ * Strip leaked category suffixes (`— Discoverable`, `(Discoverable)`, `, Promotion Path`),
+ * status brackets (`[Ready]`), markdown wrappers, and trailing punctuation from a class name,
+ * while also returning any detected reveal category (`'promotion' | 'hybrid' | 'discoverable' | ''`).
+ *
+ * @param {string} raw
+ * @returns {{ name: string, category: string }}
+ */
+export function extractCategoryAndCleanName(raw) {
+    let text = stripOuterFormatting(raw);
+    let category = '';
+    if (!text) return { name: '', category: '' };
+
+    let prev = '';
+    while (text && text !== prev) {
+        prev = text;
+        text = stripOuterFormatting(text).replace(/[.,;:]+$/, '').trim();
+
+        const bracketMatch = text.match(TRAILING_BRACKET_TAG_RE);
+        if (bracketMatch) {
+            if (!category) category = normalizeCategoryToken(bracketMatch[0]);
+            text = text.slice(0, bracketMatch.index).trim();
+            continue;
+        }
+
+        const parenMatch = text.match(TRAILING_PAREN_CATEGORY_RE);
+        if (parenMatch) {
+            if (!category) category = normalizeCategoryToken(parenMatch[1]);
+            text = text.slice(0, parenMatch.index).trim();
+            continue;
+        }
+
+        const sepMatch = text.match(TRAILING_SEP_CATEGORY_RE);
+        if (sepMatch) {
+            if (!category) category = normalizeCategoryToken(sepMatch[1]);
+            text = text.slice(0, sepMatch.index).trim();
+            continue;
+        }
+    }
+
+    text = stripOuterFormatting(text).replace(/[.,;:]+$/, '').trim();
+    return { name: text, category };
+}
+
+/**
+ * Return a clean display name for a class, stripping formatting wrappers and
+ * leaked roster category/status tags while preserving hyphenated names like `Battle-Maid`.
+ *
+ * @param {string} raw
+ * @param {number} [max=80]
+ * @returns {string}
+ */
+export function sanitizeClassDisplayName(raw, max = 80) {
+    return extractCategoryAndCleanName(raw).name.slice(0, max).trim();
+}
+
+function stripLeadingArticle(lowerText) {
+    return lowerText.replace(/^(?:the|a|an)\s+(?=[a-z0-9])/i, '').trim();
+}
+
+function stemSingularToken(word) {
+    const w = String(word || '').toLowerCase();
+    if (!w || w.length <= 3) return w;
+    if (/(?:ss|us|is|os)$/.test(w)) return w;
+    if (w.length > 4 && /ies$/.test(w)) return `${w.slice(0, -3)}i`;
+    if (w.length > 3 && /ie$/.test(w)) return `${w.slice(0, -2)}i`;
+    if (w.length > 3 && /y$/.test(w)) return `${w.slice(0, -1)}i`;
+    if (w.length > 4 && /(?:ch|sh|x|z)es$/.test(w)) return w.slice(0, -2);
+    if (w.endsWith('s')) return w.slice(0, -1);
+    return w;
+}
+
+function tokenizeCanonicalWords(raw) {
+    const cleaned = sanitizeClassDisplayName(raw, 120)
+        .toLowerCase()
+        .replace(/[’']/g, '');
+    const stripped = stripLeadingArticle(cleaned);
+    return stripped.split(/[^a-z0-9]+/).filter(Boolean);
+}
+
+/**
+ * Collapsed alphanumeric canonical key for a class name (`"The Shadow-Blade"` -> `"shadowblade"`).
+ * @param {string} raw
+ * @returns {string}
+ */
+export function canonicalClassKey(raw) {
+    return tokenizeCanonicalWords(raw).join('');
+}
+
+/**
+ * Singularized stem key for a class name (`"Shadow Blades"` -> `"shadowblade"`, `"Valkyries"` -> `"valkyri"`).
+ * @param {string} raw
+ * @returns {string}
+ */
+export function canonicalClassStemKey(raw) {
+    return tokenizeCanonicalWords(raw).map(stemSingularToken).join('');
+}
+
+function levenshteinDistance(a, b) {
+    const m = a.length;
+    const n = b.length;
+    if (m === 0) return n;
+    if (n === 0) return m;
+    const prev = new Array(n + 1);
+    const curr = new Array(n + 1);
+    for (let j = 0; j <= n; j += 1) prev[j] = j;
+    for (let i = 1; i <= m; i += 1) {
+        curr[0] = i;
+        const ca = a.charCodeAt(i - 1);
+        for (let j = 1; j <= n; j += 1) {
+            const cost = ca === b.charCodeAt(j - 1) ? 0 : 1;
+            curr[j] = Math.min(
+                prev[j] + 1,
+                curr[j - 1] + 1,
+                prev[j - 1] + cost,
+            );
+        }
+        for (let j = 0; j <= n; j += 1) prev[j] = curr[j];
+    }
+    return prev[n];
+}
+
+function isNearTypoMatch(stemA, stemB) {
+    if (!stemA || !stemB) return false;
+    if (stemA === stemB) return true;
+    const minLen = Math.min(stemA.length, stemB.length);
+    const lenDiff = Math.abs(stemA.length - stemB.length);
+    if (minLen < 7 || stemA[0] !== stemB[0]) return false;
+    const maxDist = minLen >= 11 ? 2 : 1;
+    if (lenDiff > maxDist) return false;
+    return levenshteinDistance(stemA, stemB) <= maxDist;
+}
+
+/**
+ * Determine whether two class names refer to the same class, catching formatting
+ * wrappers, leaked category tags, leading articles, spacing/hyphenation variants,
+ * singular/plural differences, and minor typos on longer class names while
+ * avoiding false merges of short distinct classes (e.g. `Mage` vs `Sage` or
+ * `Night Blade` vs `Light Blade`).
+ *
+ * @param {string} a
+ * @param {string} b
+ * @returns {boolean}
+ */
+export function areClassNamesEquivalent(a, b) {
+    const keyA = canonicalClassKey(a);
+    const keyB = canonicalClassKey(b);
+    if (!keyA || !keyB) return false;
+    if (keyA === keyB) return true;
+
+    const wordsA = tokenizeCanonicalWords(a).map(stemSingularToken);
+    const wordsB = tokenizeCanonicalWords(b).map(stemSingularToken);
+    const stemA = wordsA.join('');
+    const stemB = wordsB.join('');
+    if (!stemA || !stemB) return false;
+    if (stemA === stemB) return true;
+
+    // Multi-word same-length comparison: require every word pair to match or be a safe long-word typo
+    // so "Dark Mage" never merges with "Dark Sage" and "Night Blade" never merges with "Light Blade".
+    if (wordsA.length > 1 && wordsA.length === wordsB.length) {
+        let fuzzyUsed = 0;
+        for (let i = 0; i < wordsA.length; i += 1) {
+            if (wordsA[i] === wordsB[i]) continue;
+            if (isNearTypoMatch(wordsA[i], wordsB[i])) {
+                fuzzyUsed += 1;
+                continue;
+            }
+            return false;
+        }
+        return fuzzyUsed <= 1;
+    }
+
+    // Single-word or merged-compound typo match (e.g. "Chronomancer" vs "Chronomanser", "Shadowblade" vs "Shadowblad").
+    if (wordsA.length === 1 || wordsB.length === 1) {
+        return isNearTypoMatch(stemA, stemB);
+    }
+
+    return false;
+}
+

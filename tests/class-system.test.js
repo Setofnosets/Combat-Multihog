@@ -10,8 +10,10 @@ import {
     CLASS_MAX_CUMULATIVE_SKILL_BONUS,
     CLASS_SYSTEM_MAX_SNAPSHOTS,
     CLASS_SYSTEM_VERSION,
+    areClassNamesEquivalent,
     clampMastery,
     getMasteryTier,
+    sanitizeClassDisplayName,
 } from '../src/features/class-system/class-system-constants.js';
 import { parseClassSystemAnnotations } from '../src/features/class-system/class-system-annotations.js';
 import {
@@ -44,6 +46,7 @@ import {
     setClassAmbition,
     syncClassLoadoutToRegistry,
     transitionClass,
+    unlockReclaimClass,
 } from '../src/features/class-system/class-system-engine.js';
 import {
     buildFallbackAmbitionSteps,
@@ -68,6 +71,7 @@ import {
     loadClassLorebookSummaryForGm,
     summarizeClassLorebookSelection,
 } from '../src/features/class-system/class-system-lorebooks.js';
+import { buildClassCodexMarkup } from '../src/features/class-system/class-system-ui.js';
 import {
     createEmptySkillRegistry,
     findSkillClass,
@@ -1308,6 +1312,303 @@ describe('Class Discovery Pass (lorebook GM hints, enriched context & broad-cata
             lorebookEntries: [{ bookName: 'World_Classes', title: 'Chronomancer', keys: ['class'], content: 'Time mage order.' }],
         }, { allowLewdClasses: false });
         expect(directFb.discoverables.length).toBeGreaterThan(0);
+    });
+
+    it('guards against exact, formatting, category-tag, cross-bucket, and fuzzy duplicate classes and cleans legacy duplicates on load', async () => {
+        // 1. Canonical & safe fuzzy equivalence
+        expect(sanitizeClassDisplayName('**Shadow Blade** (Discoverable)')).toBe('Shadow Blade');
+        expect(sanitizeClassDisplayName('Shadow Blade — Discoverable')).toBe('Shadow Blade');
+        expect(sanitizeClassDisplayName('Battle-Maid [Ready]')).toBe('Battle-Maid');
+
+        expect(areClassNamesEquivalent('Shadow Blade', 'Shadowblade')).toBe(true);
+        expect(areClassNamesEquivalent('Shadow Blade', 'Shadow-Blades')).toBe(true);
+        expect(areClassNamesEquivalent('The Shadow Blade', 'Shadow Blade (Discoverable)')).toBe(true);
+        expect(areClassNamesEquivalent('Valkyrie', 'Valkyries')).toBe(true);
+        expect(areClassNamesEquivalent('Witch', 'Witches')).toBe(true);
+        expect(areClassNamesEquivalent('Chronomancer', 'Chronomanser')).toBe(true);
+        expect(areClassNamesEquivalent('Berserker', 'Berzerker')).toBe(true);
+
+        // Must NOT falsely merge distinct short or compound classes
+        expect(areClassNamesEquivalent('Mage', 'Sage')).toBe(false);
+        expect(areClassNamesEquivalent('Knight', 'Blight')).toBe(false);
+        expect(areClassNamesEquivalent('Night Blade', 'Light Blade')).toBe(false);
+        expect(areClassNamesEquivalent('Dark Mage', 'Dark Sage')).toBe(false);
+        expect(areClassNamesEquivalent('Battle Maid', 'Battle Mage')).toBe(false);
+        expect(areClassNamesEquivalent('Succubus', 'Incubus')).toBe(false);
+
+        // 2. Reproduction of model adding a discoverable, re-revealing with new description,
+        //    updating description with category suffix, then player changing class: ZERO leftovers!
+        const state = createEmptyClassSystemState('chat-dedup', 'Warrior');
+        applyClassSystemAnnotations(
+            state,
+            '*(Class option revealed: Shadow Blade (Discoverable). Condition: Find the Obsidian Alley guild)*',
+            null,
+            { messageKey: '1:0' },
+        );
+        expect(state.roster.discoverables).toHaveLength(1);
+        expect(state.roster.discoverables[0].name).toBe('Shadow Blade');
+        expect(state.roster.discoverables[0].condition).toBe('Find the Obsidian Alley guild');
+
+        // Re-revealed with spacing/plural/category formatting variance & updated plot description -> merges in place!
+        applyClassSystemAnnotations(
+            state,
+            '*(Class option revealed: The Shadowblades — Discoverable. Condition: Swear the Dusk Compact after the coup)*',
+            null,
+            { messageKey: '2:0' },
+        );
+        expect(state.roster.discoverables).toHaveLength(1);
+        expect(state.roster.discoverables[0].condition).toBe('Swear the Dusk Compact after the coup');
+
+        // Updated with leaked category tag in option_updated -> STILL updates in place without creating a second entry!
+        applyClassSystemAnnotations(
+            state,
+            '*(Class option updated: Shadow Blade — Discoverable. New condition: Claim the Dusk Dagger from the vault)*',
+            null,
+            { messageKey: '3:0' },
+        );
+        expect(state.roster.discoverables).toHaveLength(1);
+        expect(state.roster.discoverables[0].condition).toBe('Claim the Dusk Dagger from the vault');
+
+        // Active class reveal/update is ignored (never creates a roster entry for Warrior)
+        applyClassSystemAnnotations(
+            state,
+            '*(Class option revealed: **Warriors** — Discoverable. Condition: Should be ignored)*',
+            null,
+            { messageKey: '4:0' },
+        );
+        expect(state.roster.discoverables).toHaveLength(1);
+
+        // Cross-bucket dedup: class already in promotions is updated in place rather than duplicated into discoverables
+        applyClassSystemAnnotations(
+            state,
+            '*(Class option revealed: Vanguard — Promotion Path. Condition: Master Warrior)*',
+            null,
+            { messageKey: '5:0' },
+        );
+        applyClassSystemAnnotations(
+            state,
+            '*(Class option revealed: Vanguard — Discoverable. Condition: Lead the border charge)*',
+            null,
+            { messageKey: '6:0' },
+        );
+        expect(state.roster.promotions).toHaveLength(1);
+        expect(state.roster.promotions[0].condition).toBe('Lead the border charge');
+        expect(state.roster.discoverables.some(d => areClassNamesEquivalent(d.name, 'Vanguard'))).toBe(false);
+
+        // Changing into Shadowblade removes the entry cleanly so nothing remains in discoverables
+        transitionClass(state, { type: 'change', toClassName: 'Shadowblade' });
+        expect(state.roster.discoverables).toHaveLength(0);
+
+        // 3. Retroactive cleanup on load via normalizeClassSystemState
+        const messySaved = {
+            chatId: 'chat-legacy',
+            activeClassId: 'shadow-blade',
+            activeClassName: 'Shadow Blade',
+            mastery: 10,
+            roster: {
+                promotions: [
+                    { id: 'vanguard', classId: 'vanguard', name: 'Vanguard', condition: 'Old promo', addedAt: 100 },
+                ],
+                hybrids: [],
+                discoverables: [
+                    { id: 'shadow-blade-discoverable', classId: 'shadow-blade-discoverable', name: 'Shadow Blade (Discoverable)', condition: 'Stale active leftover', addedAt: 100 },
+                    { id: 'rune-smith-discoverable', classId: 'rune-smith-discoverable', name: 'Rune Smith — Discoverable', condition: 'First desc', addedAt: 100 },
+                    { id: 'runesmith', classId: 'runesmith', name: 'Runesmith', condition: 'Updated plot desc', status: 'ready', gmReady: true, addedAt: 200 },
+                    { id: 'vanguard-dup', classId: 'vanguard-dup', name: 'The Vanguards', condition: 'Newer promo desc', addedAt: 250 },
+                ],
+            },
+        };
+        const cleaned = normalizeClassSystemState(messySaved, 'chat-legacy');
+        expect(cleaned.roster.discoverables).toHaveLength(1);
+        expect(cleaned.roster.discoverables[0].name).toBe('Rune Smith');
+        expect(cleaned.roster.discoverables[0].condition).toBe('Updated plot desc');
+        expect(cleaned.roster.discoverables[0].status).toBe('ready');
+        expect(cleaned.roster.promotions).toHaveLength(1);
+        expect(cleaned.roster.promotions[0].condition).toBe('Newer promo desc');
+
+        // 4. Discovery scan filters out fuzzy/canonical variants of existing roster entries
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            discoverables: [
+                { name: 'Rune-Smiths', condition: 'Duplicate fuzzy variant', brief: 'Should be filtered.' },
+                { name: 'Shadow Blades', condition: 'Duplicate active class', brief: 'Should be filtered.' },
+                { name: 'Astral Monk', condition: 'Meditate at the Star Spire.', brief: 'Starlight martial mystic.' },
+            ],
+            hybrids: [],
+        }));
+        const discRes = await discoverClassOptionsWithAgent(cleaned, {}, makeSettings());
+        expect(discRes.discoverables.map(d => d.name)).toEqual(['Astral Monk']);
+    });
+
+    it('seals overwritten original class on forced change persistently across transitions, blocks casual Class change, and recovers saved mastery upon reclaim (story or Ambition)', () => {
+        const settings = makeSettings();
+        const state = createEmptyClassSystemState('chat-seal', 'Warrior');
+        applyMasteryDelta(state, 70, 'Drills');
+        expect(state.mastery).toBe(70);
+
+        // Forced class change seals Warrior while preserving 70/100 mastery
+        applyClassSystemAnnotations(
+            state,
+            '*(Forced class change: Warrior → Maid. Cause: Cursed collar bound her to the manor)*',
+            settings.skillRegistry,
+            { messageKey: '1:0' },
+        );
+        expect(state.activeClassName).toBe('Maid');
+        expect(state.forcedArc?.className).toBe('Maid');
+        expect(state.history.warrior.reclaimLocked).toBe(true);
+        expect(state.history.warrior.reclaimSealedBy).toBe('maid');
+        expect(state.history.warrior.reclaimUnlocked).toBe(false);
+        expect(state.history.warrior.mastery).toBe(70);
+
+        // Bare narrative Class change back to sealed Warrior is BLOCKED
+        const blockedRes = applyClassSystemAnnotations(
+            state,
+            '*(Class change: Maid → Warrior. Reason: Tried to grab a sword)*',
+            settings.skillRegistry,
+            { messageKey: '2:0' },
+        );
+        expect(blockedRes.applied[0].result.ok).toBe(false);
+        expect(blockedRes.applied[0].result.blocked).toBe(true);
+        expect(state.activeClassName).toBe('Maid');
+
+        // Codex UI & memo & GM prompt reflect Sealed status + Pin Reclaim Ambition button
+        const sealedMemo = buildClassSystemMemoBlock(state, settings.skillRegistry);
+        expect(sealedMemo).toContain('Warrior (70/100, Suppressed, Sealed)');
+        const sealedGmPrompt = buildClassSystemGmSection(settings, state, settings.skillRegistry);
+        expect(sealedGmPrompt).toContain('Class reclaimed');
+        expect(sealedGmPrompt).toContain('Sealed Past Classes');
+        expect(sealedGmPrompt).toContain('Warrior (70/100, Sealed');
+        const sealedUi = buildClassCodexMarkup(state, settings.skillRegistry, settings);
+        expect(sealedUi).toContain('Sealed');
+        expect(sealedUi).toContain('Pin Reclaim Ambition');
+
+        // Forming escape hybrid ends forcedArc & restores capstones, BUT Warrior stays persistently sealed!
+        transitionClass(state, {
+            type: 'hybrid',
+            toClassName: 'Warrior Maid',
+            parents: ['Warrior', 'Maid'],
+        }, settings.skillRegistry);
+        expect(state.forcedArc).toBeNull();
+        expect(state.activeClassName).toBe('Warrior Maid');
+        expect(state.history.warrior.reclaimLocked).toBe(true);
+
+        const stillSealedElig = evaluateClassTransitionEligibility(
+            state,
+            { kind: 'reequip', className: 'Warrior' },
+            { settings },
+        );
+        expect(stillSealedElig.locked).toBe(true);
+        expect(stillSealedElig.isSealedClass).toBe(true);
+        expect(stillSealedElig.isReclaimReady).toBe(false);
+        expect(stillSealedElig.missingSummary).toContain('Sealed by forced change');
+
+        // Bare narrative Class change is STILL blocked even after leaving forcedArc
+        const blockedAfterHybrid = applyClassSystemAnnotations(
+            state,
+            '*(Class change: Warrior Maid → Warrior. Reason: Casually reverting)*',
+            settings.skillRegistry,
+            { messageKey: '3:0' },
+        );
+        expect(blockedAfterHybrid.applied[0].result.blocked).toBe(true);
+        expect(state.activeClassName).toBe('Warrior Maid');
+
+        // Path A: Reclaim Ambition unlocks Re-equip and recovers exact 70/100 mastery
+        const ambRes = setClassAmbition(state, 'Warrior', { registry: settings.skillRegistry });
+        expect(ambRes.ambition.kind).toBe('reclaim');
+        expect(ambRes.ambition.steps.length).toBeGreaterThanOrEqual(2);
+
+        const incompleteElig = evaluateClassTransitionEligibility(
+            state,
+            { kind: 'reequip', className: 'Warrior' },
+            { settings },
+        );
+        expect(incompleteElig.locked).toBe(true);
+        expect(incompleteElig.missingSummary).toContain('Reclaim Ambition incomplete');
+
+        for (const step of state.ambition.steps) {
+            advanceAmbitionStep(state, 'Completed', step.id);
+        }
+        expect(state.ambition.status).toBe('ready');
+
+        const readyAmbElig = evaluateClassTransitionEligibility(
+            state,
+            { kind: 'reequip', className: 'Warrior' },
+            { settings },
+        );
+        expect(readyAmbElig.allowed).toBe(true);
+        expect(readyAmbElig.locked).toBe(false);
+        expect(readyAmbElig.isReclaimReady).toBe(true);
+
+        const reclaimedTrans = transitionClass(state, { type: 'change', toClassName: 'Warrior' }, settings.skillRegistry);
+        expect(reclaimedTrans.ok).toBe(true);
+        expect(state.activeClassName).toBe('Warrior');
+        expect(state.mastery).toBe(70);
+        expect(state.history.warrior.reclaimLocked).toBe(false);
+        expect(state.history.warrior.reclaimUnlocked).toBe(false);
+
+        // Path B: Story unlock via Class reclaimed (and Class option ready) breaks an active Forced Arc without duplicating discoverables
+        transitionClass(state, {
+            type: 'forced',
+            toClassName: 'Clockwork Doll',
+            cause: 'Enchanted key wound into her spine',
+            suppressPriorTraits: true,
+        }, settings.skillRegistry);
+        expect(state.history.warrior.reclaimLocked).toBe(true);
+        expect(state.forcedArc?.className).toBe('Clockwork Doll');
+
+        const parsedReclaim = parseClassSystemAnnotations('*(Class reclaimed: Warrior. Reason: Shattered the enchanted key)*');
+        expect(parsedReclaim).toHaveLength(1);
+        expect(parsedReclaim[0].type).toBe('class_reclaimed');
+
+        applyClassSystemAnnotations(
+            state,
+            '*(Class reclaimed: Warrior. Reason: Shattered the enchanted key)*',
+            settings.skillRegistry,
+            { messageKey: '4:0' },
+        );
+        expect(state.history.warrior.reclaimUnlocked).toBe(true);
+        expect(state.roster.discoverables).toHaveLength(0);
+
+        // Now eligible even while forcedArc is active, and narrative Class change succeeds & restores 70/100 mastery!
+        const storyUnlockedElig = evaluateClassTransitionEligibility(
+            state,
+            { kind: 'reequip', className: 'Warrior' },
+            { settings },
+        );
+        expect(storyUnlockedElig.allowed).toBe(true);
+        expect(storyUnlockedElig.isReclaimReady).toBe(true);
+
+        const unlockedChange = applyClassSystemAnnotations(
+            state,
+            '*(Class change: Clockwork Doll → Warrior. Reason: Reclaimed her blade)*',
+            settings.skillRegistry,
+            { messageKey: '5:0' },
+        );
+        expect(unlockedChange.applied[0].result.ok).toBe(true);
+        expect(state.activeClassName).toBe('Warrior');
+        expect(state.mastery).toBe(70);
+        expect(state.forcedArc).toBeNull();
+        expect(state.history.warrior.reclaimLocked).toBe(false);
+
+        // Verify Class option ready on a sealed class ALSO unlocks reclaim without adding a duplicate discoverable
+        transitionClass(state, { type: 'forced', toClassName: 'Thrall', cause: 'Soul brand' }, settings.skillRegistry);
+        expect(state.history.warrior.reclaimLocked).toBe(true);
+        applyClassSystemAnnotations(
+            state,
+            '*(Class option ready: Warrior. Reason: Brand purged at temple)*',
+            settings.skillRegistry,
+            { messageKey: '6:0' },
+        );
+        expect(state.history.warrior.reclaimUnlocked).toBe(true);
+        expect(state.roster.discoverables.some(d => areClassNamesEquivalent(d.name, 'Warrior'))).toBe(false);
+
+        // Direct unlockReclaimClass helper works cleanly and Sandbox Mode still bypasses sealed locks
+        transitionClass(state, { type: 'forced', toClassName: 'Puppet', cause: 'Strings' }, settings.skillRegistry);
+        expect(
+            evaluateClassTransitionEligibility(state, { kind: 'reequip', className: 'Thrall' }, { settings: makeSettings({ classSystemSandboxBypass: true }) }).allowed,
+        ).toBe(true);
+        const directUnlock = unlockReclaimClass(state, 'Thrall', 'Cut the strings');
+        expect(directUnlock.ok).toBe(true);
+        expect(state.history.thrall.reclaimUnlocked).toBe(true);
     });
 });
 

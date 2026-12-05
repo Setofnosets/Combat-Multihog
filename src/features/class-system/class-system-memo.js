@@ -139,6 +139,7 @@ export function buildClassSystemMemoBlock(state, registry = null) {
             const flags = [`${entry.mastery}/100`];
             if (entry.mastered) flags.push('Mastered');
             if (entry.suppressed) flags.push('Suppressed');
+            if (entry.reclaimLocked) flags.push(entry.reclaimUnlocked ? 'Reclaim Ready' : 'Sealed');
             return `${entry.name} (${flags.join(', ')})`;
         });
         lines.push(`Past Classes: ${formattedPast.join(', ')}`);

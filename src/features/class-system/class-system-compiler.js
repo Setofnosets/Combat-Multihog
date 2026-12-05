@@ -9,7 +9,11 @@
  */
 
 import { sendStateRequest } from '../../../llm-client.js';
-import { CLASS_KINDS } from './class-system-constants.js';
+import {
+    CLASS_KINDS,
+    areClassNamesEquivalent,
+    sanitizeClassDisplayName,
+} from './class-system-constants.js';
 import {
     AMBITION_STEPS_JSON_SCHEMA,
     CLASS_CARD_JSON_SCHEMA,
@@ -395,7 +399,26 @@ export function buildFallbackAmbitionSteps(target, currentClass = null, options 
     const parents = typeof target === 'object' && Array.isArray(target?.parents) ? target.parents : [];
 
     const steps = [];
-    if (kind === 'hybrid' && parents.length >= 2) {
+    if (kind === 'reclaim') {
+        steps.push({
+            id: 'break-forced-seal',
+            label: condition
+                ? cleanStr(`Break or overcome the forced bind (${condition})`, 200)
+                : cleanStr(`Break the forced bind${currentName ? ` of ${currentName}` : ''} sealing ${targetName}`, 200),
+            type: 'narrative',
+            done: false,
+            rule: null,
+            completedNote: '',
+        });
+        steps.push({
+            id: 'reaffirm-discipline',
+            label: cleanStr(`Reclaim your ${targetName} discipline through cleansing, retraining, or a proving deed`, 200),
+            type: 'narrative',
+            done: false,
+            rule: null,
+            completedNote: '',
+        });
+    } else if (kind === 'hybrid' && parents.length >= 2) {
         const firstParentId = slugifySkill(parents[0], '');
         if (firstParentId) {
             steps.push({
@@ -856,25 +879,27 @@ function isLewdDiscoveryCandidate(text, allowLewdClasses = false) {
     return LEWD_DISCOVERY_RE.test(String(text || ''));
 }
 
-function addExcludedName(set, value) {
-    const clean = cleanStr(value, 120);
+function addExcludedName(excluded, value) {
+    const clean = sanitizeClassDisplayName(value, 120) || cleanStr(value, 120);
     if (!clean) return;
     const slug = slugifySkill(clean, '');
     const key = normalizeSkillKey(clean);
-    if (slug) set.add(slug);
-    if (key) set.add(key);
+    if (slug) excluded.keys.add(slug);
+    if (key) excluded.keys.add(key);
+    excluded.names.push(clean);
 }
 
-function isExcludedName(set, value) {
-    const clean = cleanStr(value, 120);
+function isExcludedName(excluded, value) {
+    const clean = sanitizeClassDisplayName(value, 120) || cleanStr(value, 120);
     if (!clean) return true;
     const slug = slugifySkill(clean, '');
     const key = normalizeSkillKey(clean);
-    return (slug && set.has(slug)) || (key && set.has(key));
+    if ((slug && excluded.keys.has(slug)) || (key && excluded.keys.has(key))) return true;
+    return excluded.names.some(existing => areClassNamesEquivalent(existing, clean));
 }
 
 function collectDiscoveryExcludedSet(state = null, context = {}) {
-    const excluded = new Set();
+    const excluded = { keys: new Set(), names: [] };
     if (state && typeof state === 'object') {
         addExcludedName(excluded, state.activeClassName);
         addExcludedName(excluded, state.activeClassId);
@@ -884,6 +909,15 @@ function collectDiscoveryExcludedSet(state = null, context = {}) {
                 if (!item) continue;
                 addExcludedName(excluded, item.name);
                 addExcludedName(excluded, item.classId);
+            }
+        }
+        if (state.history && typeof state.history === 'object') {
+            for (const hist of Object.values(state.history)) {
+                if (!hist) continue;
+                if (hist.reclaimLocked === true) {
+                    addExcludedName(excluded, hist.name);
+                    addExcludedName(excluded, hist.classId);
+                }
             }
         }
     }
@@ -1138,7 +1172,7 @@ function validateDiscoveryOutput(raw, state, context, { allowLewdClasses = false
     for (const item of Array.isArray(raw.discoverables) ? raw.discoverables : []) {
         if (discoverables.length >= 6) break;
         if (!item || typeof item !== 'object') continue;
-        const name = cleanStr(item.name, 80);
+        const name = sanitizeClassDisplayName(item.name, 80) || cleanStr(item.name, 80);
         const condition = cleanStr(item.condition, 200);
         const brief = cleanStr(item.brief, 200);
         if (!name || !condition) continue;
@@ -1155,11 +1189,11 @@ function validateDiscoveryOutput(raw, state, context, { allowLewdClasses = false
     for (const item of Array.isArray(raw.hybrids) ? raw.hybrids : []) {
         if (hybrids.length >= 3) break;
         if (!item || typeof item !== 'object') continue;
-        const name = cleanStr(item.name, 80);
+        const name = sanitizeClassDisplayName(item.name, 80) || cleanStr(item.name, 80);
         const condition = cleanStr(item.condition, 200);
         const brief = cleanStr(item.brief, 200);
         const parents = Array.isArray(item.parents)
-            ? [...new Set(item.parents.map(p => cleanStr(p, 80)).filter(Boolean))].slice(0, 2)
+            ? [...new Set(item.parents.map(p => sanitizeClassDisplayName(p, 80) || cleanStr(p, 80)).filter(Boolean))].slice(0, 2)
             : [];
         if (!name || !condition || parents.length < 2) continue;
         if (isExcludedName(excluded, name)) continue;
