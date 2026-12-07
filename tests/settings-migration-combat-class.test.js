@@ -19,7 +19,7 @@ import {
 import { applyLevelUpMasteryTick } from '../src/features/class-system/class-system-engine.js';
 import { buildClassSystemGmSection } from '../src/features/class-system/class-system-prompts.js';
 import { buildFallbackClassCard } from '../src/features/class-system/class-system-compiler.js';
-import { createEmptySkillRegistry, upsertSkillClass } from '../src/features/skill-registry/skill-registry.js';
+import { createEmptySkillRegistry, findSkillRegistryEntry, upsertSkillClass } from '../src/features/skill-registry/skill-registry.js';
 import {
     isClassesOocCommand,
     extractPcClassAndLevelFromMemo,
@@ -598,5 +598,385 @@ Mastery: ((XPBAR)) 30/100
         const codexHtml = buildClassCodexMarkup(state, createEmptySkillRegistry(), { classSystemEnabled: true });
         expect(codexHtml).toContain('data-cs-action="discover-classes"');
         expect(codexHtml).toContain('Discover Classes');
+    });
+
+    it('defaults classSystemTrackCompanions to false, normalizes non-boolean values, and exposes rpg_class_system_track_companions in settings.html', async () => {
+        const defaults = buildDefaultSettings();
+        expect(defaults.classSystemTrackCompanions).toBe(false);
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemTrackCompanions');
+        expect(getSettings().classSystemTrackCompanions).toBe(false);
+
+        for (const badVal of ['yes', 1, null, {}]) {
+            testExtensionSettings.rpg_tracker = { classSystemTrackCompanions: badVal };
+            expect(getSettings().classSystemTrackCompanions).toBe(false);
+        }
+
+        testExtensionSettings.rpg_tracker = { classSystemTrackCompanions: true };
+        expect(getSettings().classSystemTrackCompanions).toBe(true);
+
+        const { readFileSync } = await import('node:fs');
+        const settingsHtml = readFileSync(new URL('../settings.html', import.meta.url), 'utf8');
+        expect(settingsHtml).toContain('id="rpg_class_system_track_companions"');
+        expect(settingsHtml).toContain('for="rpg_class_system_track_companions"');
+    });
+
+    it('preserves and rolls back hidden ambition hooks across swipes without firing toastr notifications', () => {
+        const chatId = 'chat-swipe-hooks';
+        const initialState = createEmptyClassSystemState(chatId, 'Warrior');
+        initialState.ambition = {
+            targetName: 'Dawnblade',
+            targetClassId: 'dawnblade',
+            kind: 'promotion',
+            status: 'active',
+            steps: [
+                { id: 's1', label: 'Master Warrior (100/100)', type: 'mechanical', done: false, rule: { kind: 'mastery', min: 100 } },
+                { id: 's2', label: 'Win a duel at sunrise', type: 'narrative', done: false, rule: null, hooks: [] },
+            ],
+            hooks: [],
+        };
+
+        const settings = {
+            classSystemEnabled: true,
+            classSystemRequireCapstone: false,
+            classSystemAllowLewdClasses: false,
+            classSystemByChat: { [chatId]: initialState },
+            skillRegistry: createEmptySkillRegistry(),
+            currentMemo: '[CHARACTER]\nAria (Warrior): 28/28 HP\n[/CHARACTER]',
+            modules: { abilities: true },
+        };
+
+        const aiMsg = {
+            is_user: false,
+            swipe_id: 0,
+            mes: [
+                'A courier whispers of a dawn tournament at the eastern gate.',
+                '<!-- Ambition hook: Dawnblade [s2] — Tournament at the Sun Gate at dawn -->',
+            ].join('\n'),
+        };
+        const chat = [
+            { is_user: true, mes: 'I ask about local rumors.' },
+            aiMsg,
+        ];
+
+        const prevToastr = globalThis.toastr;
+        const calls = [];
+        globalThis.toastr = {
+            info: (msg, title) => calls.push({ level: 'info', msg, title }),
+            success: (msg, title) => calls.push({ level: 'success', msg, title }),
+            warning: (msg, title) => calls.push({ level: 'warning', msg, title }),
+        };
+        try {
+            // Swipe 0 plants hidden hook cleanly, renders [CLASS_SYSTEM] without leaking spoiler, and fires 0 toasts
+            const res0 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(res0.changed).toBe(true);
+            expect(res0.applied).toBe(1);
+            expect(calls).toHaveLength(0);
+            expect(settings.classSystemByChat[chatId].ambition.steps[1].hooks).toHaveLength(1);
+            expect(settings.classSystemByChat[chatId].ambition.steps[1].hooks[0]).toMatchObject({
+                status: 'active',
+                summary: 'Tournament at the Sun Gate at dawn',
+            });
+            expect(settings.currentMemo).toContain('[CLASS_SYSTEM]');
+            expect(settings.currentMemo).not.toContain('Tournament at the Sun Gate at dawn');
+            expect(settings.currentMemo).not.toContain('<!--');
+
+            // Pre-gen rollback to Base clears the hook before Swipe 1
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, {
+                mode: 'pregen',
+                forceRollbackToBase: true,
+                markPending: true,
+            })).toBe(true);
+            expect(settings.classSystemByChat[chatId].ambition.steps[1].hooks).toHaveLength(0);
+
+            // Swipe 1 has no hook -> stays empty and silent
+            aiMsg.swipe_id = 1;
+            aiMsg.mes = 'The tavern settles into quiet evening chatter.';
+            const res1 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(res1.applied).toBe(0);
+            expect(settings.classSystemByChat[chatId].ambition.steps[1].hooks).toHaveLength(0);
+            expect(calls).toHaveLength(0);
+
+            // Swipe Left back to Swipe 0 -> restores the planted hook without firing toasts
+            aiMsg.swipe_id = 0;
+            aiMsg.mes = [
+                'A courier whispers of a dawn tournament at the eastern gate.',
+                '<!-- Ambition hook: Dawnblade [s2] — Tournament at the Sun Gate at dawn -->',
+            ].join('\n');
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+            expect(settings.classSystemByChat[chatId].ambition.steps[1].hooks).toHaveLength(1);
+            expect(settings.classSystemByChat[chatId].ambition.steps[1].hooks[0].summary).toBe('Tournament at the Sun Gate at dawn');
+            expect(calls).toHaveLength(0);
+
+            // Swipe Right back to Swipe 1 -> rolls the hook back cleanly
+            aiMsg.swipe_id = 1;
+            aiMsg.mes = 'The tavern settles into quiet evening chatter.';
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+            expect(settings.classSystemByChat[chatId].ambition.steps[1].hooks).toHaveLength(0);
+            expect(calls).toHaveLength(0);
+        } finally {
+            globalThis.toastr = prevToastr;
+        }
+    });
+
+    it('handles duplicate already-completed Ambition progress annotations without state corruption, fall-through, or duplicate toasts', () => {
+        const chatId = 'chat-dup-ambition';
+        const initialState = createEmptyClassSystemState(chatId, 'Warrior');
+        initialState.ambition = {
+            targetName: 'Dawnblade',
+            targetClassId: 'dawnblade',
+            kind: 'promotion',
+            status: 'active',
+            steps: [
+                { id: 's1', label: 'Master Warrior (100/100)', type: 'mechanical', done: false, rule: { kind: 'mastery', min: 100 } },
+                { id: 's2', label: 'Earn the sun-forged blade', type: 'narrative', done: false, rule: null },
+                { id: 's3', label: 'Defeat the Shade Knight', type: 'narrative', done: false, rule: null },
+            ],
+        };
+
+        const settings = {
+            classSystemEnabled: true,
+            classSystemRequireCapstone: false,
+            classSystemAllowLewdClasses: false,
+            classSystemByChat: { [chatId]: initialState },
+            skillRegistry: createEmptySkillRegistry(),
+            currentMemo: '[CHARACTER]\nAria (Warrior): 28/28 HP\n[/CHARACTER]',
+            modules: { abilities: true },
+        };
+
+        const msg1 = {
+            is_user: false,
+            swipe_id: 0,
+            mes: 'Aria draws the relic from the crypt altar. *(Ambition progress: Dawnblade. Milestone: Earn the sun-forged blade)*',
+        };
+        const chat = [
+            { is_user: true, mes: 'I claim the relic from the altar.' },
+            msg1,
+        ];
+
+        const prevToastr = globalThis.toastr;
+        const calls = [];
+        globalThis.toastr = {
+            info: (msg, title) => calls.push({ level: 'info', msg, title }),
+            success: (msg, title) => calls.push({ level: 'success', msg, title }),
+            warning: (msg, title) => calls.push({ level: 'warning', msg, title }),
+        };
+        try {
+            // Turn 1 completes s2 and fires exactly 1 toast; s3 remains incomplete
+            const res1 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(res1.changed).toBe(true);
+            expect(res1.applied).toBe(1);
+            expect(calls).toHaveLength(1);
+            expect(calls[0]).toMatchObject({ level: 'info', title: 'Class System', msg: 'Ambition Progress: Dawnblade' });
+            expect(settings.classSystemByChat[chatId].ambition.steps.find(s => s.id === 's2').done).toBe(true);
+            expect(settings.classSystemByChat[chatId].ambition.steps.find(s => s.id === 's3').done).toBe(false);
+            expect(settings.classSystemByChat[chatId].ambition.status).toBe('active');
+
+            // Turn 2 repeats the already-completed milestone (both by milestone text and explicit [s2]):
+            // must be treated as a no-op with zero fall-through to s3 and zero duplicate toasts
+            chat.push(
+                { is_user: true, mes: 'I examine the blade again.' },
+                {
+                    is_user: false,
+                    swipe_id: 0,
+                    mes: [
+                        'The sun-forged blade hums softly in Aria\'s grip.',
+                        '*(Ambition progress: Dawnblade. Milestone: Earn the sun-forged blade)*',
+                        '*(Ambition progress: Dawnblade [s2]. Milestone: Earn the sun-forged blade)*',
+                    ].join('\n'),
+                },
+            );
+            const resDup = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(resDup.changed).toBe(false);
+            expect(resDup.applied).toBe(0);
+            expect(resDup.result.applied.every(entry => entry.result?.alreadyDone === true)).toBe(true);
+            expect(settings.classSystemByChat[chatId].ambition.steps.find(s => s.id === 's2')).toMatchObject({
+                done: true,
+                completedNote: 'Earn the sun-forged blade',
+            });
+            expect(settings.classSystemByChat[chatId].ambition.steps.find(s => s.id === 's3').done).toBe(false);
+            expect(settings.classSystemByChat[chatId].ambition.status).toBe('active');
+            expect(calls).toHaveLength(1);
+
+            // Pre-gen rollback on Turn 1 resets s2 to incomplete before Swipe 1 generates
+            chat.splice(2, 2);
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, {
+                mode: 'pregen',
+                forceRollbackToBase: true,
+                markPending: true,
+            })).toBe(true);
+            expect(settings.classSystemByChat[chatId].ambition.steps.find(s => s.id === 's2').done).toBe(false);
+            expect(settings.classSystemByChat[chatId].ambition.steps.find(s => s.id === 's3').done).toBe(false);
+
+            // Swipe 1 has no milestone -> s2 stays incomplete
+            msg1.swipe_id = 1;
+            msg1.mes = 'Aria rests beside the crypt entrance.';
+            const resSwipe1 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(resSwipe1.applied).toBe(0);
+            expect(settings.classSystemByChat[chatId].ambition.steps.find(s => s.id === 's2').done).toBe(false);
+
+            // Swipe Left back to Swipe 0 -> restores s2 completion cleanly without firing extra toasts
+            msg1.swipe_id = 0;
+            msg1.mes = 'Aria draws the relic from the crypt altar. *(Ambition progress: Dawnblade. Milestone: Earn the sun-forged blade)*';
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+            expect(settings.classSystemByChat[chatId].ambition.steps.find(s => s.id === 's2').done).toBe(true);
+            expect(settings.classSystemByChat[chatId].ambition.steps.find(s => s.id === 's3').done).toBe(false);
+            expect(calls).toHaveLength(1);
+        } finally {
+            globalThis.toastr = prevToastr;
+        }
+    });
+
+    it('processes companion and NPC class transitions with [PARTY] sync, skillRegistry sync, prefixed toasts, and clean swipe rollback', () => {
+        const chatId = 'chat-companions-swipe';
+        const registry = createEmptySkillRegistry();
+        upsertSkillClass(registry, buildFallbackClassCard('Warrior'));
+        upsertSkillClass(registry, buildFallbackClassCard('Cleric'));
+        upsertSkillClass(registry, buildFallbackClassCard('Paladin'));
+        upsertSkillClass(registry, buildFallbackClassCard('Mage'));
+        upsertSkillClass(registry, buildFallbackClassCard('Thrall', { allowLewdClasses: true }));
+
+        const initialMemo = [
+            '[CHARACTER]',
+            'Aria (Warrior): 28/28 HP',
+            '[/CHARACTER]',
+            '',
+            '[PARTY]',
+            'Lyra (Cleric): 24/24 HP | AC 16',
+            '[/PARTY]',
+        ].join('\n');
+
+        const settings = {
+            classSystemEnabled: true,
+            classSystemTrackCompanions: true,
+            classSystemRequireCapstone: false,
+            classSystemAllowLewdClasses: true,
+            classSystemByChat: {},
+            skillRegistry: registry,
+            currentMemo: initialMemo,
+            modules: { abilities: true },
+        };
+
+        const aiMsg = {
+            is_user: false,
+            swipe_id: 0,
+            mes: 'Lyra tends the camp lanterns in silence.',
+        };
+        const chat = [
+            { is_user: true, mes: 'We make camp near the shrine.' },
+            aiMsg,
+        ];
+
+        const prevToastr = globalThis.toastr;
+        const calls = [];
+        globalThis.toastr = {
+            info: (msg, title) => calls.push({ level: 'info', msg, title }),
+            success: (msg, title) => calls.push({ level: 'success', msg, title }),
+            warning: (msg, title) => calls.push({ level: 'warning', msg, title }),
+        };
+        try {
+            // Swipe 0 enrolls Lyra as a party Cleric and syncs Cleric skills to Lyra
+            const res0 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(res0.applied).toBe(0);
+            expect(settings.classSystemByChat[chatId].companions.lyra).toMatchObject({
+                name: 'Lyra',
+                role: 'party',
+                activeClassName: 'Cleric',
+            });
+            expect(settings.currentMemo).toContain('Companions: Lyra — Cleric (Novice, 0/100)');
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Cleric Grace')?.owners).toEqual(
+                expect.arrayContaining([expect.objectContaining({ type: 'character', name: 'Lyra' })]),
+            );
+            expect(calls).toHaveLength(0);
+
+            // Pre-gen rollback before generating Swipe 1
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, {
+                mode: 'pregen',
+                forceRollbackToBase: true,
+                markPending: true,
+            })).toBe(true);
+
+            // Swipe 1 applies companion Class change (Lyra) and NPC Forced class change (Lady Vespera)
+            aiMsg.swipe_id = 1;
+            aiMsg.mes = [
+                'Lyra swears the sacred oath as a cursed collar snaps onto Lady Vespera.',
+                '*(Class change [Lyra]: Cleric → Paladin. Reason: Took the vow)*',
+                '*(Forced class change [Lady Vespera]: Mage → Thrall. Cause: Cursed collar)*',
+            ].join('\n');
+
+            const res1 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(res1.changed).toBe(true);
+            expect(res1.applied).toBe(2);
+
+            const stateAfter1 = settings.classSystemByChat[chatId];
+            expect(stateAfter1.companions.lyra).toMatchObject({
+                name: 'Lyra',
+                role: 'party',
+                activeClassName: 'Paladin',
+            });
+            expect(stateAfter1.companions['lady-vespera']).toMatchObject({
+                name: 'Lady Vespera',
+                role: 'npc',
+                activeClassName: 'Thrall',
+            });
+            expect(stateAfter1.companions['lady-vespera'].forcedArc).toMatchObject({
+                className: 'Thrall',
+                priorClassName: 'Mage',
+                cause: 'Cursed collar',
+            });
+
+            // [PARTY] header updates to Lyra (Paladin) and [CLASS_SYSTEM] reflects Paladin
+            expect(settings.currentMemo).toContain('Lyra (Paladin): 24/24 HP | AC 16');
+            expect(settings.currentMemo).not.toContain('Lyra (Cleric): 24/24 HP');
+            expect(settings.currentMemo).toContain('Companions: Lyra — Paladin (Novice, 0/100)');
+            expect(settings.currentMemo).not.toContain('Lady Vespera');
+
+            // Companion Paladin skills are synced to Lyra and prior unmastered Cleric skills are shelved
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Paladin Stance')?.owners).toEqual(
+                expect.arrayContaining([expect.objectContaining({ type: 'character', name: 'Lyra' })]),
+            );
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Cleric Grace')?.owners.some(
+                owner => owner.type === 'character' && owner.name === 'Lyra',
+            )).toBe(false);
+
+            // Toasts are prefixed with companion/NPC names
+            expect(calls).toHaveLength(2);
+            expect(calls[0]).toMatchObject({
+                level: 'success',
+                title: 'Class System',
+                msg: 'Lyra — Class Changed: Cleric → Paladin',
+            });
+            expect(calls[1]).toMatchObject({
+                level: 'warning',
+                title: 'Class System',
+                msg: 'Lady Vespera — Forced Class Change: Mage → Thrall',
+            });
+
+            // Swipe Left back to Swipe 0 -> rolls back companion class, removes NPC entry, and re-syncs Cleric skill
+            aiMsg.swipe_id = 0;
+            aiMsg.mes = 'Lyra tends the camp lanterns in silence.';
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+
+            const rolledState = settings.classSystemByChat[chatId];
+            expect(rolledState.companions.lyra.activeClassName).toBe('Cleric');
+            expect(rolledState.companions['lady-vespera']).toBeUndefined();
+            expect(settings.currentMemo).toContain('Companions: Lyra — Cleric (Novice, 0/100)');
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Cleric Grace')?.owners).toEqual(
+                expect.arrayContaining([expect.objectContaining({ type: 'character', name: 'Lyra' })]),
+            );
+
+            // Swipe Right back to Swipe 1 -> cleanly restores Lyra (Paladin) and Lady Vespera (Thrall forcedArc)
+            aiMsg.swipe_id = 1;
+            aiMsg.mes = [
+                'Lyra swears the sacred oath as a cursed collar snaps onto Lady Vespera.',
+                '*(Class change [Lyra]: Cleric → Paladin. Reason: Took the vow)*',
+                '*(Forced class change [Lady Vespera]: Mage → Thrall. Cause: Cursed collar)*',
+            ].join('\n');
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+            expect(settings.classSystemByChat[chatId].companions.lyra.activeClassName).toBe('Paladin');
+            expect(settings.classSystemByChat[chatId].companions['lady-vespera']?.forcedArc?.className).toBe('Thrall');
+            expect(settings.currentMemo).toContain('Companions: Lyra — Paladin (Novice, 0/100)');
+        } finally {
+            globalThis.toastr = prevToastr;
+        }
     });
 });

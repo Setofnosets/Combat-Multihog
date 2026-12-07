@@ -15069,6 +15069,170 @@ body.rt-tc-modal-open {
     font-style: italic;
 }
 
+.rt-cs-char-switcher {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    border-radius: 8px;
+    background: rgba(255, 255, 255, 0.03);
+    border: 1px solid rgba(255, 255, 255, 0.09);
+}
+
+.rt-cs-char-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 10px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(0, 0, 0, 0.24);
+    color: inherit;
+    cursor: pointer;
+    font-size: 0.84em;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.rt-cs-char-tab:hover {
+    background: rgba(167, 139, 250, 0.14);
+    border-color: rgba(167, 139, 250, 0.42);
+}
+
+.rt-cs-char-tab.is-active {
+    background: rgba(124, 58, 237, 0.28);
+    border-color: rgba(167, 139, 250, 0.7);
+    box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.3);
+}
+
+.rt-cs-char-tab.is-paused {
+    opacity: 0.7;
+}
+
+.rt-cs-char-tab-name {
+    font-weight: 700;
+}
+
+.rt-cs-char-tab-meta {
+    font-size: 0.85em;
+    opacity: 0.72;
+}
+
+.rt-cs-char-divider {
+    width: 1px;
+    height: 20px;
+    background: rgba(255, 255, 255, 0.14);
+    margin: 0 2px;
+}
+
+.rt-cs-companion-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 9px 12px;
+    border-radius: 8px;
+    background: rgba(120, 80, 220, 0.1);
+    border: 1px solid rgba(167, 139, 250, 0.34);
+}
+
+.rt-cs-companion-info,
+.rt-cs-companion-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.rt-cs-hooks-drawer {
+    margin-top: 4px;
+    border: 1px solid rgba(255, 255, 255, 0.09);
+    border-radius: 6px;
+    background: rgba(0, 0, 0, 0.18);
+    padding: 6px 9px;
+}
+
+.rt-cs-hooks-summary {
+    cursor: pointer;
+    font-size: 0.84em;
+    font-weight: 600;
+    opacity: 0.84;
+    user-select: none;
+}
+
+.rt-cs-hooks-summary:hover {
+    opacity: 1;
+}
+
+.rt-cs-hook-list {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 8px;
+}
+
+.rt-cs-hook-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+    border-radius: 5px;
+    border: 1px solid rgba(255, 255, 255, 0.08);
+    background: rgba(255, 255, 255, 0.025);
+}
+
+.rt-cs-hook-main {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    flex: 1 1 180px;
+}
+
+.rt-cs-hook-meta {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+}
+
+.rt-cs-hook-summary-text {
+    font-size: 0.88em;
+}
+
+.rt-cs-hook-reason {
+    font-size: 0.78em;
+    opacity: 0.7;
+    font-style: italic;
+}
+
+.rt-cs-hook-actions {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.rt-cs-hook-status-active {
+    background: rgba(56, 189, 248, 0.18);
+    border-color: rgba(56, 189, 248, 0.45);
+    color: #bae6fd;
+}
+
+.rt-cs-hook-status-resolved {
+    background: rgba(46, 204, 113, 0.18);
+    border-color: rgba(46, 204, 113, 0.45);
+    color: #bbf7d0;
+}
+
+.rt-cs-hook-status-closed {
+    background: rgba(255, 255, 255, 0.08);
+    border-color: rgba(255, 255, 255, 0.22);
+    opacity: 0.8;
+}
+
 /* ── Floating Class Mini-Widget & Header Toggle ───────────────────────────── */
 
 .rt-class-widget-btn {

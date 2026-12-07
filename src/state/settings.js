@@ -1440,6 +1440,7 @@ function getSettingsInternal(extensionSettings) {
 
     if (typeof s.classSystemEnabled !== 'boolean') s.classSystemEnabled = false;
     if (typeof s.classSystemRequireCapstone !== 'boolean') s.classSystemRequireCapstone = false;
+    if (typeof s.classSystemTrackCompanions !== 'boolean') s.classSystemTrackCompanions = false;
     if (typeof s.classSystemAllowLewdClasses !== 'boolean') s.classSystemAllowLewdClasses = false;
     if (typeof s.classSystemSandboxBypass !== 'boolean') s.classSystemSandboxBypass = false;
     if (typeof s.classSystemFloatingWidget !== 'boolean') s.classSystemFloatingWidget = false;
@@ -1888,6 +1889,7 @@ export const CHAT_STATE_GLOBAL_UI_KEYS = [
     // per-chat state store live globally (never chatStates projections).
     'classSystemEnabled',
     'classSystemRequireCapstone',
+    'classSystemTrackCompanions',
     'classSystemAllowLewdClasses',
     'classSystemSandboxBypass',
     'classSystemFloatingWidget',

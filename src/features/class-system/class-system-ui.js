@@ -24,10 +24,13 @@ import {
 import {
     advanceAmbitionStep,
     clearClassAmbition,
+    closeAmbitionHook,
     completeCapstoneTrial,
     computeActiveClassLoadout,
     evaluateAmbitionStatus,
     evaluateClassTransitionEligibility,
+    findCompanionEntry,
+    removeAmbitionHook,
     setClassAmbition,
     syncClassLoadoutToRegistry,
     transitionClass,
@@ -43,6 +46,7 @@ import {
     extractPcIdentityFromMemo,
     replaceClassSystemBlock,
     syncClassSkillsIntoMemo,
+    syncCompanionClassHeaderInPartyMemo,
 } from './class-system-memo.js';
 import { DEFAULT_CLASS_SYSTEM_GM_PROMPT } from './class-system-prompts.js';
 import {
@@ -504,6 +508,65 @@ function renderAmbitionSection(state, evalCtx = {}) {
         readyTransitionBtn = `${ambGateChip}<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="transition-class" data-class-id="${escapeHtml(targetId)}" data-class-name="${escapeHtml(ambition.targetName)}" data-transition-type="${escapeHtml(transitionType)}" data-roster-kind="${escapeHtml(rosterHit?.kind || ambKind)}"${ambParentsAttr}${ambDisabledAttr}${ambSoftWarnAttr}${ambTitleAttr}>${btnLabel}</button>`;
     }
 
+    const collectedHooks = [];
+    for (const step of steps) {
+        const stepHooks = Array.isArray(step?.hooks) ? step.hooks : [];
+        for (const hook of stepHooks) {
+            if (!hook || !hook.summary) continue;
+            collectedHooks.push({
+                ...hook,
+                stepId: step.id || '',
+                stepLabel: step.label || step.id || 'Step',
+            });
+        }
+    }
+    const unlinkedHooks = Array.isArray(ambition.hooks) ? ambition.hooks : [];
+    for (const hook of unlinkedHooks) {
+        if (!hook || !hook.summary) continue;
+        collectedHooks.push({
+            ...hook,
+            stepId: '',
+            stepLabel: 'General',
+        });
+    }
+
+    const totalHooksCount = collectedHooks.length;
+    const activeHooksCount = collectedHooks.filter(h => (h.status || 'active') === 'active').length;
+    const closedHooksCount = totalHooksCount - activeHooksCount;
+
+    const hooksDrawerHtml = totalHooksCount > 0
+        ? `<details class="rt-cs-hooks-drawer">
+            <summary class="rt-cs-hooks-summary">Planted Hooks (Spoiler) — ${activeHooksCount} active${closedHooksCount ? `, ${closedHooksCount} closed` : ''}</summary>
+            <div class="rt-cs-hook-list">${collectedHooks.map(hook => {
+                const hookStatus = hook.status === 'resolved'
+                    ? 'resolved'
+                    : (hook.status === 'closed' ? 'closed' : 'active');
+                const hookStatusLabel = titleCase(hookStatus);
+                const stepBadgeText = hook.stepId ? hook.stepId : 'General';
+                const reasonHtml = hookStatus !== 'active' && hook.closedReason
+                    ? `<div class="rt-cs-hook-reason">${escapeHtml(hook.closedReason)}</div>`
+                    : '';
+                const closeBtnHtml = hookStatus === 'active'
+                    ? `<button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="close-hook" data-hook-id="${escapeHtml(hook.id || '')}" data-step-id="${escapeHtml(hook.stepId || '')}">Close</button>`
+                    : '';
+                return `<div class="rt-cs-hook-item rt-cs-hook-item-${escapeHtml(hookStatus)}" data-hook-id="${escapeHtml(hook.id || '')}">
+                    <div class="rt-cs-hook-main">
+                        <div class="rt-cs-hook-meta">
+                            <span class="rt-cs-status-badge rt-cs-hook-status-${escapeHtml(hookStatus)}">${escapeHtml(hookStatusLabel)}</span>
+                            <span class="rt-cs-mini-badge rt-cs-hook-step-badge" title="${escapeHtml(hook.stepLabel || stepBadgeText)}">${escapeHtml(stepBadgeText)}</span>
+                        </div>
+                        <div class="rt-cs-hook-summary-text">${escapeHtml(hook.summary)}</div>
+                        ${reasonHtml}
+                    </div>
+                    <div class="rt-cs-hook-actions">
+                        ${closeBtnHtml}
+                        <button type="button" class="rt-cs-btn rt-cs-btn-danger" data-cs-action="remove-hook" data-hook-id="${escapeHtml(hook.id || '')}" data-step-id="${escapeHtml(hook.stepId || '')}">Remove</button>
+                    </div>
+                </div>`;
+            }).join('')}</div>
+        </details>`
+        : '';
+
     return `<section class="rt-cs-section rt-cs-ambition-section">
         <div class="rt-cs-section-head">
             <div class="rt-cs-title-group">
@@ -518,6 +581,7 @@ function renderAmbitionSection(state, evalCtx = {}) {
         </div>
         ${blockedHtml}
         ${stepsHtml}
+        ${hooksDrawerHtml}
     </section>`;
 }
 
@@ -808,18 +872,144 @@ function renderCodexLorebooksBar(settings = {}, options = {}) {
     </section>`;
 }
 
+function getSubjectRosterWithCardSeeds(subject, registry) {
+    const baseRoster = subject?.roster && typeof subject.roster === 'object'
+        ? subject.roster
+        : { promotions: [], hybrids: [], discoverables: [] };
+    const promotions = Array.isArray(baseRoster.promotions) ? [...baseRoster.promotions] : [];
+    const hybrids = Array.isArray(baseRoster.hybrids) ? [...baseRoster.hybrids] : [];
+    const discoverables = Array.isArray(baseRoster.discoverables) ? [...baseRoster.discoverables] : [];
+
+    const activeName = cleanStr(subject?.activeClassName, 80);
+    const activeId = subject?.activeClassId || slugifySkill(activeName, '');
+    const card = registry && (activeId || activeName)
+        ? (findSkillClass(registry, activeId) || findSkillClass(registry, activeName))
+        : null;
+
+    if (card && Array.isArray(card.promotionSeeds) && card.promotionSeeds.length) {
+        for (const seed of card.promotionSeeds) {
+            const seedName = cleanStr(seed?.name, 80);
+            if (!seedName) continue;
+            const seedId = slugifySkill(seedName, '');
+            if (!seedId || seedId === activeId) continue;
+            if (subject?.history?.[seedId]?.mastered) continue;
+            const exists = [...promotions, ...hybrids, ...discoverables].some(
+                item => item && (item.classId === seedId || normalizeSkillKey(item.name) === normalizeSkillKey(seedName)),
+            );
+            if (exists) continue;
+            promotions.push({
+                id: seedId,
+                name: seedName,
+                classId: seedId,
+                condition: cleanStr(seed?.condition || `Master ${card.name || activeName} and prove yourself worthy.`, 240),
+                parents: [card.name || activeName].filter(Boolean),
+                status: 'available',
+                reason: '',
+                fromClassId: activeId,
+            });
+        }
+    }
+
+    return { promotions, hybrids, discoverables };
+}
+
+function renderCharacterSwitcherBar(state, settings = {}, options = {}, selectedCharacterId = '') {
+    const companionsMap = state?.companions && typeof state.companions === 'object' ? state.companions : {};
+    const companionList = Object.values(companionsMap).filter(c => c && typeof c === 'object' && c.id && c.name);
+    const shouldShow = settings?.classSystemTrackCompanions === true || companionList.length > 0;
+    if (!shouldShow) return '';
+
+    const pcLabel = cleanStr(options.pcName, 60) || 'You';
+    const pcClass = cleanStr(state?.activeClassName, 80) || 'No Class';
+    const pcTab = `<button type="button" class="rt-cs-char-tab${!selectedCharacterId ? ' is-active' : ''}" data-cs-action="select-character" data-char-id="">
+        <span class="rt-cs-char-tab-name">${escapeHtml(pcLabel)}</span>
+        <span class="rt-cs-char-tab-meta">${escapeHtml(pcClass)}</span>
+    </button>`;
+
+    const partyComps = companionList
+        .filter(c => c.role === 'party')
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+    const otherComps = companionList
+        .filter(c => c.role !== 'party')
+        .sort((a, b) => {
+            const aBench = a.role === 'benched' ? 0 : 1;
+            const bBench = b.role === 'benched' ? 0 : 1;
+            if (aBench !== bBench) return aBench - bBench;
+            return String(a.name || '').localeCompare(String(b.name || ''));
+        });
+
+    const renderCompTab = (comp) => {
+        const isActive = selectedCharacterId === comp.id;
+        const compClass = cleanStr(comp.activeClassName, 80) || 'No Class';
+        const roleTag = comp.role === 'benched'
+            ? '<span class="rt-cs-mini-badge rt-cs-char-role-tag">Benched</span>'
+            : (comp.role === 'npc' ? '<span class="rt-cs-mini-badge rt-cs-char-role-tag">NPC</span>' : '');
+        const pausedTag = comp.paused === true
+            ? '<span class="rt-cs-mini-badge rt-cs-badge-warn">Paused</span>'
+            : '';
+        return `<button type="button" class="rt-cs-char-tab${isActive ? ' is-active' : ''}${comp.paused ? ' is-paused' : ''}" data-cs-action="select-character" data-char-id="${escapeHtml(comp.id)}">
+            <span class="rt-cs-char-tab-name">${escapeHtml(comp.name)}</span>
+            <span class="rt-cs-char-tab-meta">${escapeHtml(compClass)}</span>
+            ${roleTag}${pausedTag}
+        </button>`;
+    };
+
+    const partyTabsHtml = partyComps.map(renderCompTab).join('');
+    const otherTabsHtml = otherComps.map(renderCompTab).join('');
+    const dividerHtml = (partyComps.length > 0 && otherComps.length > 0)
+        ? '<span class="rt-cs-char-divider" aria-hidden="true"></span>'
+        : '';
+
+    return `<div class="rt-cs-char-switcher" role="tablist" aria-label="Tracked Characters">
+        ${pcTab}
+        ${partyTabsHtml}
+        ${dividerHtml}
+        ${otherTabsHtml}
+    </div>`;
+}
+
+function renderCompanionHeaderBanner(comp) {
+    if (!comp || typeof comp !== 'object') return '';
+    const roleLabel = comp.role === 'party' ? 'Party' : (comp.role === 'benched' ? 'Benched' : 'NPC');
+    const isPaused = comp.paused === true;
+    const pausedBadge = isPaused
+        ? '<span class="rt-cs-status-badge rt-cs-status-blocked">Paused</span>'
+        : '<span class="rt-cs-status-badge rt-cs-status-ready">Tracking</span>';
+    return `<div class="rt-cs-companion-bar" data-char-id="${escapeHtml(comp.id)}">
+        <div class="rt-cs-companion-info">
+            <strong class="rt-cs-companion-name">${escapeHtml(comp.name)}</strong>
+            <span class="rt-cs-mini-badge">${escapeHtml(roleLabel)}</span>
+            ${pausedBadge}
+            ${isPaused ? '<span class="rt-cs-hint">Automatic annotation &amp; combat mastery updates paused</span>' : ''}
+        </div>
+        <div class="rt-cs-companion-actions">
+            <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="toggle-pause-companion" data-char-id="${escapeHtml(comp.id)}">${isPaused ? 'Resume Tracking' : 'Pause Tracking'}</button>
+            <button type="button" class="rt-cs-btn rt-cs-btn-danger" data-cs-action="remove-companion" data-char-id="${escapeHtml(comp.id)}">Remove</button>
+        </div>
+    </div>`;
+}
+
 /**
  * Pure, zero-DOM HTML builder for the Dynamic Class Codex modal content.
  *
  * @param {object|null} state
  * @param {object|null} registry
  * @param {Record<string, any>} [settings]
- * @param {{ editingClassId?: string, inspectedClassId?: string, inspectedClassName?: string, statusMessage?: string, busyMessage?: string, pendingConfirm?: object|null, level?: number, inCombat?: boolean, sandboxBypass?: boolean, lorebooksOpen?: boolean, lorebooksLoading?: boolean, availableLorebooks?: string[] }} [options]
+ * @param {{ editingClassId?: string, inspectedClassId?: string, inspectedClassName?: string, selectedCharacterId?: string, pcName?: string, statusMessage?: string, busyMessage?: string, pendingConfirm?: object|null, level?: number, inCombat?: boolean, sandboxBypass?: boolean, lorebooksOpen?: boolean, lorebooksLoading?: boolean, availableLorebooks?: string[] }} [options]
  * @returns {string}
  */
 export function buildClassCodexMarkup(state, registry, settings = {}, options = {}) {
     const safeState = state && typeof state === 'object' ? state : null;
     const safeOptions = options && typeof options === 'object' ? options : {};
+    const companionsMap = safeState?.companions && typeof safeState.companions === 'object' ? safeState.companions : {};
+    const rawSelectedId = cleanStr(safeOptions.selectedCharacterId || '', 80);
+    const selectedComp = rawSelectedId
+        ? (companionsMap[rawSelectedId] || (typeof findCompanionEntry === 'function' ? findCompanionEntry(safeState, rawSelectedId) : null) || null)
+        : null;
+    const selectedCharacterId = selectedComp ? selectedComp.id : '';
+    const isCompanion = Boolean(selectedComp);
+    const activeSubject = selectedComp || safeState;
+
     const statusBanner = safeOptions.busyMessage
         ? `<div class="rt-cs-status-banner rt-cs-status-busy">${escapeHtml(safeOptions.busyMessage)}</div>`
         : (safeOptions.statusMessage
@@ -850,10 +1040,20 @@ export function buildClassCodexMarkup(state, registry, settings = {}, options = 
     const evalCtx = {
         settings,
         registry,
-        level: safeOptions.level,
+        level: isCompanion ? undefined : safeOptions.level,
         inCombat: safeOptions.inCombat,
         ...(safeOptions.sandboxBypass !== undefined ? { sandboxBypass: safeOptions.sandboxBypass } : {}),
     };
+
+    const headerSub = isCompanion
+        ? `${escapeHtml(selectedComp.name)}${selectedComp.activeClassName ? ` — Active: ${escapeHtml(selectedComp.activeClassName)}` : ' — Companion Class Tracking'}`
+        : (safeState?.activeClassName ? `Active: ${escapeHtml(safeState.activeClassName)}` : 'Character Class Progression &amp; Ambitions');
+
+    const switcherBar = renderCharacterSwitcherBar(safeState, settings, safeOptions, selectedCharacterId);
+    const companionBar = isCompanion ? renderCompanionHeaderBanner(selectedComp) : '';
+    const rosterSubject = isCompanion && activeSubject
+        ? { ...activeSubject, roster: getSubjectRosterWithCardSeeds(activeSubject, registry) }
+        : activeSubject;
 
     return `<div class="rt-class-codex-modal" role="dialog" aria-modal="true" aria-label="Dynamic Class Codex">
         <div class="rt-cs-header">
@@ -861,7 +1061,7 @@ export function buildClassCodexMarkup(state, registry, settings = {}, options = 
                 <span class="rt-cs-header-icon">🎓</span>
                 <div>
                     <h2>Dynamic Class Codex</h2>
-                    <div class="rt-cs-header-sub">${safeState?.activeClassName ? `Active: ${escapeHtml(safeState.activeClassName)}` : 'Character Class Progression &amp; Ambitions'}</div>
+                    <div class="rt-cs-header-sub">${headerSub}</div>
                 </div>
             </div>
             <button type="button" class="rt-cs-close-btn rt-class-codex-close" data-cs-action="close" aria-label="Close Class Codex">✕</button>
@@ -871,12 +1071,14 @@ export function buildClassCodexMarkup(state, registry, settings = {}, options = 
         ${statusBanner}
         ${confirmBar}
         <div class="rt-cs-body">
+            ${switcherBar}
+            ${companionBar}
             ${renderCodexLorebooksBar(settings, safeOptions)}
-            ${renderActiveClassSection(safeState, registry, safeOptions)}
-            ${renderInspectedClassSection(safeState, registry, safeOptions)}
-            ${renderAmbitionSection(safeState, evalCtx)}
-            ${renderRosterSection(safeState, evalCtx)}
-            ${renderMasteredAndHistorySection(safeState, registry, evalCtx)}
+            ${renderActiveClassSection(activeSubject, registry, safeOptions)}
+            ${renderInspectedClassSection(activeSubject, registry, safeOptions)}
+            ${renderAmbitionSection(activeSubject, evalCtx)}
+            ${renderRosterSection(rosterSubject, evalCtx)}
+            ${renderMasteredAndHistorySection(activeSubject, registry, evalCtx)}
         </div>
     </div>`;
 }
@@ -1057,6 +1259,53 @@ function ensureFallbackStyles() {
 }
 :where(.rt-cs-lorebook-option) { display: flex; align-items: center; gap: 7px; font-size: 0.88em; cursor: pointer; }
 :where(.rt-cs-lorebook-missing) { font-size: 0.8em; opacity: 0.65; font-style: italic; }
+:where(.rt-cs-char-switcher) {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    padding: 6px 8px; border-radius: 8px; background: rgba(255,255,255,0.03);
+    border: 1px solid rgba(255,255,255,0.08);
+}
+:where(.rt-cs-char-tab) {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 10px;
+    border-radius: 6px; border: 1px solid rgba(255,255,255,0.14); background: rgba(0,0,0,0.24);
+    color: inherit; cursor: pointer; font-size: 0.84em;
+}
+:where(.rt-cs-char-tab.is-active) {
+    background: rgba(124, 58, 237, 0.28); border-color: rgba(167, 139, 250, 0.65);
+}
+:where(.rt-cs-char-tab.is-paused) { opacity: 0.72; }
+:where(.rt-cs-char-tab-name) { font-weight: 700; }
+:where(.rt-cs-char-tab-meta) { font-size: 0.86em; opacity: 0.72; }
+:where(.rt-cs-char-divider) { width: 1px; height: 20px; background: rgba(255,255,255,0.14); margin: 0 2px; }
+:where(.rt-cs-companion-bar) {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 9px 12px; border-radius: 8px; background: rgba(120, 80, 220, 0.1);
+    border: 1px solid rgba(167, 139, 250, 0.32);
+}
+:where(.rt-cs-companion-info), :where(.rt-cs-companion-actions) {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
+:where(.rt-cs-hooks-drawer) {
+    margin-top: 4px; border: 1px solid rgba(255,255,255,0.09); border-radius: 6px;
+    background: rgba(0,0,0,0.18); padding: 6px 9px;
+}
+:where(.rt-cs-hooks-summary) {
+    cursor: pointer; font-size: 0.84em; font-weight: 600; opacity: 0.84; user-select: none;
+}
+:where(.rt-cs-hook-list) {
+    display: flex; flex-direction: column; gap: 6px; margin-top: 8px;
+}
+:where(.rt-cs-hook-item) {
+    display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+    padding: 6px 8px; border-radius: 5px; border: 1px solid rgba(255,255,255,0.08); background: rgba(255,255,255,0.02);
+}
+:where(.rt-cs-hook-main) { display: flex; flex-direction: column; gap: 3px; flex: 1; min-width: 180px; }
+:where(.rt-cs-hook-meta) { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+:where(.rt-cs-hook-summary-text) { font-size: 0.88em; }
+:where(.rt-cs-hook-reason) { font-size: 0.78em; opacity: 0.7; font-style: italic; }
+:where(.rt-cs-hook-actions) { display: flex; align-items: center; gap: 6px; }
+:where(.rt-cs-hook-status-active) { background: rgba(56, 189, 248, 0.18); border-color: rgba(56, 189, 248, 0.45); }
+:where(.rt-cs-hook-status-resolved) { background: rgba(46, 204, 113, 0.18); border-color: rgba(46, 204, 113, 0.45); }
+:where(.rt-cs-hook-status-closed) { background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.22); opacity: 0.8; }
 `;
     document.head.appendChild(style);
 }
@@ -1223,6 +1472,7 @@ export function openClassCodexModal(deps = {}) {
         editingClassId: '',
         inspectedClassId: '',
         inspectedClassName: '',
+        selectedCharacterId: cleanStr(safeDeps.selectedCharacterId || '', 80),
         statusMessage: '',
         busyMessage: '',
         busy: false,
@@ -1243,19 +1493,33 @@ export function openClassCodexModal(deps = {}) {
             state = createEmptyClassSystemState(chatId, inferredClass);
         }
         const level = extractLevelFromMemo(memo);
-        const ownerName = extractOwnerNameFromMemo(memo);
+        const pcName = extractPcIdentityFromMemo(memo).pcName || '';
+        const ownerName = pcName || 'Player';
         const inCombat = typeof safeDeps.isInCombat === 'function'
             ? !!safeDeps.isInCombat()
             : (typeof safeDeps.inCombat === 'boolean' ? safeDeps.inCombat : undefined);
-        return { settings, registry, chatId, memo, state, level, ownerName, inCombat };
+
+        const selectedId = cleanStr(uiState.selectedCharacterId || '', 80);
+        const selectedComp = selectedId
+            ? (state?.companions?.[selectedId] || (typeof findCompanionEntry === 'function' ? findCompanionEntry(state, selectedId) : null) || null)
+            : null;
+        if (selectedId && !selectedComp) {
+            uiState.selectedCharacterId = '';
+        }
+        const isCompanion = Boolean(selectedComp);
+        const activeSubject = selectedComp || state;
+
+        return { settings, registry, chatId, memo, state, activeSubject, selectedComp, isCompanion, level, ownerName, pcName, inCombat };
     };
 
     const renderModal = () => {
-        const { settings, registry, state, level, inCombat } = readWorkingContext();
+        const { settings, registry, state, level, pcName, inCombat } = readWorkingContext();
         overlay.innerHTML = buildClassCodexMarkup(state, registry, settings, {
             editingClassId: uiState.editingClassId,
             inspectedClassId: uiState.inspectedClassId,
             inspectedClassName: uiState.inspectedClassName,
+            selectedCharacterId: uiState.selectedCharacterId,
+            pcName: pcName || 'You',
             statusMessage: uiState.statusMessage,
             busyMessage: uiState.busyMessage,
             pendingConfirm: uiState.pendingConfirm,
@@ -1293,14 +1557,28 @@ export function openClassCodexModal(deps = {}) {
         const registry = ensureSkillRegistry(settings);
         const memo = String(getCurrentMemoFn() ?? settings.currentMemo ?? '');
         const ownerName = extractOwnerNameFromMemo(memo);
-        const syncRes = syncClassLoadoutToRegistry(settings, state, ownerName);
+        const companion = opts.companion && typeof opts.companion === 'object' ? opts.companion : null;
+
+        let syncRes = null;
+        if (!opts.skipRegistrySync) {
+            if (companion) {
+                syncRes = syncClassLoadoutToRegistry(settings, companion, companion.name);
+            } else {
+                syncRes = syncClassLoadoutToRegistry(settings, state, ownerName);
+            }
+        }
+
         const persisted = setClassSystemState(settings, chatId, state) || state;
 
         const classBlock = buildClassSystemMemoBlock(persisted, registry);
         let nextMemo = replaceClassSystemBlock(memo, classBlock);
-        if (!settings.modules || settings.modules.abilities !== false) {
+        if (!companion && syncRes && (!settings.modules || settings.modules.abilities !== false)) {
             nextMemo = syncClassSkillsIntoMemo(nextMemo, syncRes.loadout);
         }
+        if (companion && opts.syncPartyHeader && typeof syncCompanionClassHeaderInPartyMemo === 'function') {
+            nextMemo = syncCompanionClassHeaderInPartyMemo(nextMemo, companion.name, companion.activeClassName);
+        }
+
         setCurrentMemoFn(nextMemo);
         if (settings && typeof settings === 'object' && settings.currentMemo !== nextMemo) {
             settings.currentMemo = nextMemo;
@@ -1329,6 +1607,17 @@ export function openClassCodexModal(deps = {}) {
 
         if (action === 'close') {
             closeClassCodexModal();
+            return;
+        }
+
+        if (action === 'select-character') {
+            uiState.selectedCharacterId = cleanStr(actionEl.dataset.charId || '', 80);
+            uiState.editingClassId = '';
+            uiState.inspectedClassId = '';
+            uiState.inspectedClassName = '';
+            uiState.pendingConfirm = null;
+            uiState.statusMessage = '';
+            renderModal();
             return;
         }
 
@@ -1389,7 +1678,76 @@ export function openClassCodexModal(deps = {}) {
         }
 
         const ctx = readWorkingContext();
-        const { settings, registry, chatId, memo, state, level, inCombat } = ctx;
+        const { settings, registry, chatId, memo, state, activeSubject, selectedComp, isCompanion, level, inCombat } = ctx;
+        const subjectLevel = isCompanion ? undefined : level;
+
+        if (action === 'toggle-pause-companion') {
+            const charId = cleanStr(actionEl.dataset.charId || uiState.selectedCharacterId || '', 80);
+            const comp = (charId && state?.companions?.[charId])
+                || (charId && typeof findCompanionEntry === 'function' ? findCompanionEntry(state, charId) : null);
+            if (!comp) return;
+            comp.paused = !(comp.paused === true);
+            comp.updatedAt = Date.now();
+            state.updatedAt = comp.updatedAt;
+            uiState.statusMessage = comp.paused
+                ? `Paused class tracking for ${comp.name}.`
+                : `Resumed class tracking for ${comp.name}.`;
+            commitMutation(state, settings, chatId, 'toggle_pause_companion', { companion: comp });
+            renderModal();
+            return;
+        }
+
+        if (action === 'remove-companion') {
+            const charId = cleanStr(actionEl.dataset.charId || uiState.selectedCharacterId || '', 80);
+            const comp = (charId && state?.companions?.[charId])
+                || (charId && typeof findCompanionEntry === 'function' ? findCompanionEntry(state, charId) : null);
+            if (!comp) return;
+            const removedName = comp.name;
+            if (state.companions && typeof state.companions === 'object') {
+                delete state.companions[comp.id || charId];
+            }
+            if (uiState.selectedCharacterId === charId || uiState.selectedCharacterId === comp.id) {
+                uiState.selectedCharacterId = '';
+                uiState.editingClassId = '';
+                uiState.inspectedClassId = '';
+                uiState.inspectedClassName = '';
+                uiState.pendingConfirm = null;
+            }
+            state.updatedAt = Date.now();
+            uiState.statusMessage = `Removed ${removedName} from companion class tracking.`;
+            commitMutation(state, settings, chatId, 'remove_companion', { skipRegistrySync: true });
+            renderModal();
+            return;
+        }
+
+        if (action === 'close-hook') {
+            const hookId = cleanStr(actionEl.dataset.hookId || '', 80);
+            const stepId = cleanStr(actionEl.dataset.stepId || '', 80);
+            if (!hookId && !stepId) return;
+            if (typeof closeAmbitionHook === 'function') {
+                closeAmbitionHook(activeSubject, hookId, {
+                    stepId,
+                    reason: 'Closed manually in Class Codex',
+                });
+            }
+            uiState.statusMessage = 'Closed planted ambition hook.';
+            commitMutation(state, settings, chatId, 'close_ambition_hook', { companion: selectedComp });
+            renderModal();
+            return;
+        }
+
+        if (action === 'remove-hook') {
+            const hookId = cleanStr(actionEl.dataset.hookId || '', 80);
+            const stepId = cleanStr(actionEl.dataset.stepId || '', 80);
+            if (!hookId && !stepId) return;
+            if (typeof removeAmbitionHook === 'function') {
+                removeAmbitionHook(activeSubject, hookId, { stepId });
+            }
+            uiState.statusMessage = 'Removed planted ambition hook.';
+            commitMutation(state, settings, chatId, 'remove_ambition_hook', { companion: selectedComp });
+            renderModal();
+            return;
+        }
 
         if (action === 'discover-classes') {
             uiState.busy = true;
@@ -1400,21 +1758,21 @@ export function openClassCodexModal(deps = {}) {
                     recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
                     partyClasses: extractPartyClassesFromMemo(memo),
                 };
-                const res = await discoverClassOptionsWithAgent(state, context, settings);
-                if (!state.roster || typeof state.roster !== 'object') {
-                    state.roster = { promotions: [], hybrids: [], discoverables: [] };
+                const res = await discoverClassOptionsWithAgent(activeSubject, context, settings);
+                if (!activeSubject.roster || typeof activeSubject.roster !== 'object') {
+                    activeSubject.roster = { promotions: [], hybrids: [], discoverables: [] };
                 }
-                if (!Array.isArray(state.roster.discoverables)) state.roster.discoverables = [];
-                if (!Array.isArray(state.roster.hybrids)) state.roster.hybrids = [];
+                if (!Array.isArray(activeSubject.roster.discoverables)) activeSubject.roster.discoverables = [];
+                if (!Array.isArray(activeSubject.roster.hybrids)) activeSubject.roster.hybrids = [];
 
-                const activeId = slugifySkill(state.activeClassId || state.activeClassName || '', '');
-                const activeKey = normalizeSkillKey(state.activeClassName || '');
+                const activeId = slugifySkill(activeSubject.activeClassId || activeSubject.activeClassName || '', '');
+                const activeKey = normalizeSkillKey(activeSubject.activeClassName || '');
                 const existingIds = new Set();
                 const existingKeys = new Set();
                 const existingNames = [];
-                if (state.activeClassName) existingNames.push(state.activeClassName);
+                if (activeSubject.activeClassName) existingNames.push(activeSubject.activeClassName);
                 for (const bucketName of ['promotions', 'hybrids', 'discoverables']) {
-                    const list = Array.isArray(state.roster[bucketName]) ? state.roster[bucketName] : [];
+                    const list = Array.isArray(activeSubject.roster[bucketName]) ? activeSubject.roster[bucketName] : [];
                     for (const item of list) {
                         const id = slugifySkill(item?.classId || item?.id || item?.name, '');
                         const key = normalizeSkillKey(item?.name || '');
@@ -1423,7 +1781,7 @@ export function openClassCodexModal(deps = {}) {
                         if (item?.name) existingNames.push(item.name);
                     }
                 }
-                for (const hist of Object.values(state.history || {})) {
+                for (const hist of Object.values(activeSubject.history || {})) {
                     if (hist?.reclaimLocked === true && hist.name) {
                         existingNames.push(hist.name);
                         if (hist.classId) existingIds.add(hist.classId);
@@ -1456,15 +1814,15 @@ export function openClassCodexModal(deps = {}) {
                             status: 'available',
                             gmReady: false,
                             reason: '',
-                            fromClassId: state.activeClassId || '',
+                            fromClassId: activeSubject.activeClassId || '',
                             addedAt: Date.now(),
                         });
                         addedCount += 1;
                     }
                 };
 
-                mergeCandidates(res?.discoverables, state.roster.discoverables, false);
-                mergeCandidates(res?.hybrids, state.roster.hybrids, true);
+                mergeCandidates(res?.discoverables, activeSubject.roster.discoverables, false);
+                mergeCandidates(res?.hybrids, activeSubject.roster.hybrids, true);
 
                 const loreNote = Array.isArray(res?.lorebookBooksUsed) && res.lorebookBooksUsed.length
                     ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
@@ -1472,7 +1830,7 @@ export function openClassCodexModal(deps = {}) {
                 if (addedCount > 0) {
                     const fallbackNote = res?.fallback ? ' using local fallback' : '';
                     uiState.statusMessage = `Discovered ${addedCount} new class option${addedCount === 1 ? '' : 's'}${fallbackNote}${loreNote}.`;
-                    commitMutation(state, settings, chatId, 'discover_classes');
+                    commitMutation(state, settings, chatId, 'discover_classes', { companion: selectedComp });
                 } else {
                     uiState.statusMessage = `No new class options found right now${loreNote}.`;
                 }
@@ -1487,39 +1845,39 @@ export function openClassCodexModal(deps = {}) {
         }
 
         if (action === 'complete-capstone') {
-            completeCapstoneTrial(state, 'Capstone trial completed via Class Codex', {
-                requireCapstone: settings.classSystemRequireCapstone === true,
+            completeCapstoneTrial(activeSubject, 'Capstone trial completed via Class Codex', {
+                requireCapstone: isCompanion ? false : settings.classSystemRequireCapstone === true,
                 registry,
-                level,
+                level: subjectLevel,
             });
-            uiState.statusMessage = `${state.activeClassName} mastered (100/100)!`;
-            commitMutation(state, settings, chatId, 'complete_capstone', { mirrorLorebook: true });
+            uiState.statusMessage = `${activeSubject.activeClassName} mastered (100/100)!`;
+            commitMutation(state, settings, chatId, 'complete_capstone', { mirrorLorebook: true, companion: selectedComp });
             renderModal();
             return;
         }
 
         if (action === 'clear-ambition') {
-            clearClassAmbition(state);
+            clearClassAmbition(activeSubject);
             uiState.statusMessage = 'Pinned ambition cleared.';
-            commitMutation(state, settings, chatId, 'clear_ambition');
+            commitMutation(state, settings, chatId, 'clear_ambition', { companion: selectedComp });
             renderModal();
             return;
         }
 
         if (action === 'toggle-step') {
             const stepId = actionEl.dataset.stepId || '';
-            const steps = Array.isArray(state.ambition?.steps) ? state.ambition.steps : [];
+            const steps = Array.isArray(activeSubject.ambition?.steps) ? activeSubject.ambition.steps : [];
             const step = steps.find(s => s.id === stepId);
             if (!step) return;
 
             const wantedDone = !step.done;
             if (wantedDone) {
-                advanceAmbitionStep(state, '', stepId, { level, registry });
+                advanceAmbitionStep(activeSubject, '', stepId, { level: subjectLevel, registry });
             } else {
                 step.done = false;
                 step.completedNote = '';
-                state.ambition.updatedAt = Date.now();
-                evaluateAmbitionStatus(state, { level, registry });
+                activeSubject.ambition.updatedAt = Date.now();
+                evaluateAmbitionStatus(activeSubject, { level: subjectLevel, registry });
             }
 
             if (step.type === 'mechanical' && step.done !== wantedDone) {
@@ -1530,7 +1888,7 @@ export function openClassCodexModal(deps = {}) {
                     : `Reopened milestone: ${step.label}`;
             }
 
-            commitMutation(state, settings, chatId, 'toggle_ambition_step');
+            commitMutation(state, settings, chatId, 'toggle_ambition_step', { companion: selectedComp });
             renderModal();
             return;
         }
@@ -1582,13 +1940,13 @@ export function openClassCodexModal(deps = {}) {
             upsertSkillClass(settings, baseCard, { force: true });
             uiState.editingClassId = '';
             uiState.statusMessage = `Saved Class Card for ${baseCard.name}.`;
-            commitMutation(state, settings, chatId, 'save_class_card', { mirrorLorebook: true });
+            commitMutation(state, settings, chatId, 'save_class_card', { mirrorLorebook: true, companion: selectedComp });
             renderModal();
             return;
         }
 
         if (action === 'compile-class') {
-            const targetName = cleanStr(actionEl.dataset.className || state.activeClassName, 80);
+            const targetName = cleanStr(actionEl.dataset.className || activeSubject.activeClassName, 80);
             if (!targetName) return;
             const targetId = slugifySkill(actionEl.dataset.classId || targetName, 'class');
             const existing = findSkillClass(registry, targetId) || findSkillClass(registry, targetName);
@@ -1608,8 +1966,8 @@ export function openClassCodexModal(deps = {}) {
                     { force: true },
                 );
                 if (res.ok && res.classCard) {
-                    if (slugifySkill(res.classCard.id || res.classCard.name, '') === state.activeClassId) {
-                        seedPromotionsFromCard(state, res.classCard);
+                    if (slugifySkill(res.classCard.id || res.classCard.name, '') === activeSubject.activeClassId) {
+                        seedPromotionsFromCard(activeSubject, res.classCard);
                     }
                     const loreNote = res.lorebookBooksUsed?.length
                         ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
@@ -1617,7 +1975,7 @@ export function openClassCodexModal(deps = {}) {
                     uiState.statusMessage = res.fallback
                         ? `Compiled ${targetName} using local fallback.`
                         : `Compiled Class Card for ${targetName}${loreNote}.`;
-                    commitMutation(state, settings, chatId, 'compile_class_card', { mirrorLorebook: true });
+                    commitMutation(state, settings, chatId, 'compile_class_card', { mirrorLorebook: true, companion: selectedComp });
                 } else {
                     uiState.statusMessage = `Could not compile Class Card for ${targetName}.`;
                 }
@@ -1716,9 +2074,9 @@ export function openClassCodexModal(deps = {}) {
                 const ambRes = await compileAmbitionChecklistWithAgent(
                     { name: targetName, kind, condition, parents },
                     {
-                        currentClass: state.activeClassName,
-                        history: state.history,
-                        level,
+                        currentClass: activeSubject.activeClassName,
+                        history: activeSubject.history,
+                        level: subjectLevel,
                         condition,
                         kind,
                     },
@@ -1732,18 +2090,18 @@ export function openClassCodexModal(deps = {}) {
                         { force: false },
                     ).catch(() => {});
                 }
-                setClassAmbition(state, targetName, {
+                setClassAmbition(activeSubject, targetName, {
                     kind,
                     steps: ambRes?.ok && Array.isArray(ambRes.steps) ? ambRes.steps : undefined,
                     registry,
-                    level,
+                    level: subjectLevel,
                 });
                 uiState.statusMessage = `Pinned Ambition: ${targetName}.`;
-                commitMutation(state, settings, chatId, 'pin_ambition', { mirrorLorebook: true });
+                commitMutation(state, settings, chatId, 'pin_ambition', { mirrorLorebook: true, companion: selectedComp });
             } catch (_) {
-                setClassAmbition(state, targetName, { kind, registry, level });
+                setClassAmbition(activeSubject, targetName, { kind, registry, level: subjectLevel });
                 uiState.statusMessage = `Pinned Ambition: ${targetName} (default checklist).`;
-                commitMutation(state, settings, chatId, 'pin_ambition');
+                commitMutation(state, settings, chatId, 'pin_ambition', { companion: selectedComp });
             } finally {
                 uiState.busy = false;
                 uiState.busyMessage = '';
@@ -1791,10 +2149,13 @@ export function openClassCodexModal(deps = {}) {
                 return;
             }
 
-            const isReclaimAction = rosterKind === 'reclaim' || eligTargetWasSealed(state, targetId, targetName);
+            const effectiveRosterSubject = isCompanion
+                ? { ...activeSubject, roster: getSubjectRosterWithCardSeeds(activeSubject, registry) }
+                : activeSubject;
+            const isReclaimAction = rosterKind === 'reclaim' || eligTargetWasSealed(activeSubject, targetId, targetName);
             const rosterHit = (isReequip || rosterKind === 'reclaim')
                 ? null
-                : findRosterItemForEvaluation(state, targetId, targetName, rosterKind);
+                : findRosterItemForEvaluation(effectiveRosterSubject, targetId, targetName, rosterKind);
             const effectiveKind = isReequip
                 ? 'reequip'
                 : (rosterKind === 'reclaim'
@@ -1807,13 +2168,13 @@ export function openClassCodexModal(deps = {}) {
                 kind: effectiveKind,
                 classId: targetId,
                 className: targetName,
-                status: rosterHit?.item?.status || (state.ambition?.targetClassId === targetId ? state.ambition.status : 'available'),
+                status: rosterHit?.item?.status || (activeSubject.ambition?.targetClassId === targetId ? activeSubject.ambition.status : 'available'),
                 condition: rosterHit?.item?.condition || '',
                 parents: effectiveParents,
                 reason: rosterHit?.item?.reason || '',
             };
-            const evalCtx = { settings, registry, level, inCombat };
-            const elig = evaluateClassTransitionEligibility(state, evalTarget, evalCtx) || {
+            const evalCtx = { settings, registry, level: subjectLevel, inCombat };
+            const elig = evaluateClassTransitionEligibility(activeSubject, evalTarget, evalCtx) || {
                 allowed: true,
                 locked: false,
                 bypassActive: false,
@@ -1858,13 +2219,13 @@ export function openClassCodexModal(deps = {}) {
                         { force: false },
                     ).catch(() => {});
                 }
-                const recheckElig = evaluateClassTransitionEligibility(state, evalTarget, evalCtx);
+                const recheckElig = evaluateClassTransitionEligibility(activeSubject, evalTarget, evalCtx);
                 if (recheckElig?.locked) {
                     uiState.statusMessage = (Array.isArray(recheckElig.reasons) && recheckElig.reasons[0]) || 'Transition requirements not met.';
                     return;
                 }
                 const res = transitionClass(
-                    state,
+                    activeSubject,
                     {
                         type: transitionType,
                         toClassId: targetId,
@@ -1878,8 +2239,8 @@ export function openClassCodexModal(deps = {}) {
                     },
                     registry,
                     {
-                        requireCapstone: settings.classSystemRequireCapstone === true,
-                        level,
+                        requireCapstone: isCompanion ? false : settings.classSystemRequireCapstone === true,
+                        level: subjectLevel,
                         sandboxBypass: settings.classSystemSandboxBypass === true,
                     },
                 );
@@ -1894,6 +2255,8 @@ export function openClassCodexModal(deps = {}) {
                             : `Transitioned to ${targetName}.`);
                     commitMutation(state, settings, chatId, (isReequip || isReclaimAction) ? 'reequip_class' : 'transition_class', {
                         mirrorLorebook: true,
+                        companion: selectedComp,
+                        syncPartyHeader: isCompanion,
                     });
                 }
             } finally {
@@ -1968,7 +2331,7 @@ export function openClassCodexModal(deps = {}) {
     overlay.addEventListener('change', onChange);
     document.addEventListener('keydown', onKeydown);
     _activeKeydownHandler = onKeydown;
-    _activeModalSession = { overlay, onClick, onChange };
+    _activeModalSession = { overlay, onClick, onChange, renderModal };
 
     renderModal();
     return overlay;
@@ -2487,6 +2850,9 @@ export function syncClassSystemSettingsUi(deps = {}) {
     const capstoneEl = document.getElementById('rpg_class_system_require_capstone');
     if (capstoneEl) capstoneEl.checked = settings.classSystemRequireCapstone === true;
 
+    const trackCompanionsEl = document.getElementById('rpg_class_system_track_companions');
+    if (trackCompanionsEl) trackCompanionsEl.checked = settings.classSystemTrackCompanions === true;
+
     const allowLewdEl = document.getElementById('rpg_class_system_allow_lewd_classes');
     if (allowLewdEl) allowLewdEl.checked = settings.classSystemAllowLewdClasses === true;
 
@@ -2586,6 +2952,20 @@ export function bindClassSystemSettings(deps = {}) {
             if (!settings) return;
             settings.classSystemRequireCapstone = !!capstoneEl.checked;
             notify('toggle_require_capstone');
+        });
+    }
+
+    const trackCompanionsEl = document.getElementById('rpg_class_system_track_companions');
+    if (trackCompanionsEl && !trackCompanionsEl._csBound) {
+        trackCompanionsEl._csBound = true;
+        trackCompanionsEl.addEventListener('change', () => {
+            const settings = getSettingsFn();
+            if (!settings) return;
+            settings.classSystemTrackCompanions = !!trackCompanionsEl.checked;
+            notify('toggle_track_companions');
+            if (typeof _activeModalSession?.renderModal === 'function') {
+                try { _activeModalSession.renderModal(); } catch (_) { /* non-fatal */ }
+            }
         });
     }
 

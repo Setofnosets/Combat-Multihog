@@ -8,16 +8,24 @@
  * `((OBJ))`, `((INFO))`).
  */
 
-import { getMasteryTier } from './class-system-constants.js';
+import { areClassNamesEquivalent, getMasteryTier } from './class-system-constants.js';
 import { computeActiveClassLoadout } from './class-system-engine.js';
 import { normalizeSkillKey } from '../skill-registry/skill-registry.js';
 
 const CLASS_SYSTEM_BLOCK_RX = /\[CLASS_SYSTEM\][\s\S]*?\[\/CLASS_SYSTEM\]/i;
 const CLASS_SYSTEM_BLOCK_RX_GLOBAL = /\[CLASS_SYSTEM\][\s\S]*?\[\/CLASS_SYSTEM\]/gi;
 const ABILITIES_BLOCK_RX = /\[ABILITIES\]([\s\S]*?)\[\/ABILITIES\]/i;
+const PARTY_BLOCK_RX = /(\[PARTY\])([\s\S]*?)(\[\/PARTY\])/i;
+const LEVEL_SEGMENT_RX = /^(?:level|lvl|lv\.?)\s*[:.]?\s*\d+$/i;
+const TRAILING_LEVEL_RX = /^(.+?)\s+((?:level|lvl|lv\.?)\s*[:.]?\s*\d+)$/i;
+const LEADING_LEVEL_RX = /^((?:level|lvl|lv\.?)\s*[:.]?\s*\d+\s*[-:,·/]?\s*)(.+)$/i;
 
 function cleanText(value) {
     return String(value ?? '').replace(/\s+/g, ' ').trim();
+}
+
+function stripHiddenHookComments(value) {
+    return cleanText(String(value ?? '').replace(/<!--[\s\S]*?-->/g, ' '));
 }
 
 function formatAmbitionStatusLabel(status) {
@@ -52,15 +60,49 @@ function formatRosterOption(item, includeParents = false) {
     return `${item.name}${statusTag}${detail}`;
 }
 
+function formatCompanionMemoSummary(comp) {
+    if (!comp || typeof comp !== 'object') return '';
+    if (comp.paused === true || comp.role !== 'party') return '';
+    const name = cleanText(comp.name);
+    const activeClassName = cleanText(comp.activeClassName);
+    if (!name || !activeClassName) return '';
+
+    const mastery = Math.max(0, Math.min(100, Math.round(Number(comp.mastery) || 0)));
+    const tier = getMasteryTier(mastery);
+    const details = [tier.label, `${mastery}/100`];
+
+    const forcedClass = cleanText(comp.forcedArc?.className);
+    if (forcedClass) {
+        if (areClassNamesEquivalent(forcedClass, activeClassName)) {
+            details.push('Forced');
+        } else {
+            details.push(`Forced: ${forcedClass}`);
+        }
+    } else if (comp.forcedArc?.active === true) {
+        details.push('Forced');
+    }
+
+    const ambitionTarget = stripHiddenHookComments(comp.ambition?.targetName);
+    if (ambitionTarget) {
+        details.push(`Ambition: ${ambitionTarget}`);
+    }
+
+    return `${name} — ${activeClassName} (${details.join(', ')})`;
+}
+
 /**
  * Deterministically serialize the current Dynamic Class System state into a
  * `[CLASS_SYSTEM]...[/CLASS_SYSTEM]` State Memo block.
  *
+ * Hidden ambition hooks (`ambition.hooks`, `step.hooks`, and companion ambition
+ * hooks) are intentionally excluded so `[CLASS_SYSTEM]` never leaks GM lead notes.
+ *
  * @param {object} state
  * @param {object|null} [registry]
+ * @param {{ includeCompanions?: boolean }} [options]
  * @returns {string}
  */
-export function buildClassSystemMemoBlock(state, registry = null) {
+export function buildClassSystemMemoBlock(state, registry = null, options = {}) {
     if (!state || typeof state !== 'object' || !state.activeClassName) return '';
 
     const tier = getMasteryTier(state.mastery);
@@ -86,19 +128,26 @@ export function buildClassSystemMemoBlock(state, registry = null) {
         lines.push(`Forced Arc: ((INFO)) ${causePart}${traitNote}`);
     }
 
-    // Ambition progress + checklist
+    // Ambition progress + checklist (never includes hidden `hooks`)
     if (state.ambition?.targetName) {
         const steps = Array.isArray(state.ambition.steps) ? state.ambition.steps : [];
         const doneCount = steps.filter(step => step.done).length;
         const totalCount = steps.length;
         const statusLabel = formatAmbitionStatusLabel(state.ambition.status);
-        lines.push(`Ambition: ${state.ambition.targetName} — Progress: ((PROGRESS)) ${doneCount}/${totalCount} (${statusLabel})`);
-        for (const step of steps) {
-            const mark = step.done ? '✓' : '○';
-            lines.push(`((OBJ)) ${mark} ${step.label}`);
-        }
-        if (state.ambition.status === 'blocked') {
-            lines.push(`Ambition Note: ((INFO)) Blocked — ${state.ambition.blockedReason || 'Needs an alternate path'}`);
+        const ambitionTarget = stripHiddenHookComments(state.ambition.targetName);
+        if (ambitionTarget) {
+            lines.push(`Ambition: ${ambitionTarget} — Progress: ((PROGRESS)) ${doneCount}/${totalCount} (${statusLabel})`);
+            for (const step of steps) {
+                const mark = step.done ? '✓' : '○';
+                const stepLabel = stripHiddenHookComments(step.label);
+                if (stepLabel) {
+                    lines.push(`((OBJ)) ${mark} ${stepLabel}`);
+                }
+            }
+            if (state.ambition.status === 'blocked') {
+                const blockedReason = stripHiddenHookComments(state.ambition.blockedReason) || 'Needs an alternate path';
+                lines.push(`Ambition Note: ((INFO)) Blocked — ${blockedReason}`);
+            }
         }
     }
 
@@ -143,6 +192,19 @@ export function buildClassSystemMemoBlock(state, registry = null) {
             return `${entry.name} (${flags.join(', ')})`;
         });
         lines.push(`Past Classes: ${formattedPast.join(', ')}`);
+    }
+
+    // Optional compact 1-line summary for active non-paused party companions
+    if (options?.includeCompanions !== false && state.companions) {
+        const rawCompanions = Array.isArray(state.companions)
+            ? state.companions
+            : (typeof state.companions === 'object' ? Object.values(state.companions) : []);
+        const companionSummaries = rawCompanions
+            .map(formatCompanionMemoSummary)
+            .filter(Boolean);
+        if (companionSummaries.length) {
+            lines.push(`Companions: ${companionSummaries.join('; ')}`);
+        }
     }
 
     lines.push('[/CLASS_SYSTEM]');
@@ -382,3 +444,176 @@ export function extractPcIdentityFromMemo(memo) {
     };
 }
 
+function stripHeaderLineDecorations(rawPrefix) {
+    let text = String(rawPrefix || '')
+        .replace(/<[^>]+>/g, ' ')
+        .replace(/\(\([^)]*\)\)/g, ' ')
+        .replace(/^\s*[-*+•]\s*/, '');
+    text = cleanText(text);
+    let prev = '';
+    while (text && text !== prev) {
+        prev = text;
+        text = text
+            .replace(/^(\*\*|__|\*|_)+/, '')
+            .replace(/(\*\*|__|\*|_)+$/, '')
+            .trim();
+    }
+    return text;
+}
+
+function findFirstSingleParenGroup(line) {
+    const src = String(line || '');
+    let i = 0;
+    while (i < src.length) {
+        const ch = src[i];
+        if (ch === '<') {
+            const closeTag = src.indexOf('>', i + 1);
+            if (closeTag !== -1) {
+                i = closeTag + 1;
+                continue;
+            }
+        }
+        if (ch === '(' && src[i + 1] === '(') {
+            const closeMarker = src.indexOf('))', i + 2);
+            if (closeMarker !== -1) {
+                i = closeMarker + 2;
+                continue;
+            }
+        }
+        if (ch === '(') {
+            let depth = 1;
+            let j = i + 1;
+            while (j < src.length && depth > 0) {
+                if (src[j] === '(') depth += 1;
+                else if (src[j] === ')') depth -= 1;
+                j += 1;
+            }
+            if (depth === 0) {
+                return { openIdx: i, closeIdx: j - 1 };
+            }
+            return null;
+        }
+        i += 1;
+    }
+    return null;
+}
+
+function replaceClassSegmentText(segment, nextClass) {
+    const trimmed = String(segment || '').trim();
+    if (!trimmed) return nextClass;
+    if (LEVEL_SEGMENT_RX.test(trimmed)) return trimmed;
+
+    const trailingLevel = trimmed.match(TRAILING_LEVEL_RX);
+    if (trailingLevel && !LEVEL_SEGMENT_RX.test(trailingLevel[1].trim())) {
+        return `${nextClass} ${trailingLevel[2].trim()}`;
+    }
+
+    const leadingLevel = trimmed.match(LEADING_LEVEL_RX);
+    if (leadingLevel && !LEVEL_SEGMENT_RX.test(leadingLevel[2].trim())) {
+        return `${leadingLevel[1]}${nextClass}`;
+    }
+
+    return nextClass;
+}
+
+function replaceClassInSlashSegment(segment, nextClass) {
+    const raw = String(segment || '');
+    if (!raw.includes('/')) {
+        return replaceClassSegmentText(raw, nextClass);
+    }
+    const tokens = raw.split(/(\s*\/\s*)/);
+    let targetIdx = -1;
+    for (let i = 0; i < tokens.length; i += 2) {
+        const part = tokens[i].trim();
+        if (part && !LEVEL_SEGMENT_RX.test(part)) {
+            targetIdx = i;
+        }
+    }
+    if (targetIdx === -1) {
+        return `${nextClass} / ${raw.trim()}`;
+    }
+    tokens[targetIdx] = replaceClassSegmentText(tokens[targetIdx], nextClass);
+    return tokens.join('');
+}
+
+function replaceClassInHeaderParen(insideParen, nextClass) {
+    const raw = String(insideParen || '').trim();
+    if (!raw) return nextClass;
+
+    if (!raw.includes(',')) {
+        if (LEVEL_SEGMENT_RX.test(raw)) {
+            return `${nextClass}, ${raw}`;
+        }
+        return replaceClassInSlashSegment(raw, nextClass);
+    }
+
+    const parts = raw.split(',').map(part => part.trim());
+    let targetIdx = -1;
+    for (let i = 0; i < parts.length; i += 1) {
+        if (parts[i] && !LEVEL_SEGMENT_RX.test(parts[i])) {
+            targetIdx = i;
+        }
+    }
+    if (targetIdx === -1) {
+        return [nextClass, ...parts.filter(Boolean)].join(', ');
+    }
+    parts[targetIdx] = replaceClassInSlashSegment(parts[targetIdx], nextClass);
+    return parts.filter(Boolean).join(', ');
+}
+
+/**
+ * Deterministically update the `(Class)` header for `companionName` inside a
+ * `[PARTY]...[/PARTY]` State Memo block without touching any other lines or stats.
+ *
+ * Preserves level/race suffixes (`(OldClass, Lv 3)`, `(High Elf, Cleric, Level 4)`,
+ * `(Race / OldClass)`), leading bullets, and optional HTML/`((MARKER))` wrappers.
+ * Returns `memo` unchanged if `[PARTY]` is absent, `companionName` is not found,
+ * or `newClassName` is empty.
+ *
+ * @param {string} memo
+ * @param {string} companionName
+ * @param {string} newClassName
+ * @returns {string}
+ */
+export function syncCompanionClassHeaderInPartyMemo(memo, companionName, newClassName) {
+    const targetName = cleanText(companionName);
+    const nextClass = cleanText(newClassName);
+    if (!targetName || !nextClass || typeof memo !== 'string' || !memo) {
+        return memo;
+    }
+
+    const partyMatch = memo.match(PARTY_BLOCK_RX);
+    if (!partyMatch) return memo;
+
+    const targetLower = targetName.toLowerCase();
+    const body = partyMatch[2];
+    const parts = body.split(/(\r?\n)/);
+    let changed = false;
+
+    for (let idx = 0; idx < parts.length; idx += 2) {
+        const line = parts[idx];
+        if (!line || !line.trim()) continue;
+
+        const bounds = findFirstSingleParenGroup(line);
+        if (!bounds) continue;
+
+        const beforeParen = line.slice(0, bounds.openIdx);
+        const insideParen = line.slice(bounds.openIdx + 1, bounds.closeIdx);
+        const afterParen = line.slice(bounds.closeIdx + 1);
+
+        const candidateName = stripHeaderLineDecorations(beforeParen);
+        if (!candidateName || candidateName.toLowerCase() !== targetLower) continue;
+        if (!/^\s*(?::|,|$|\(\(|<\/?[a-z][^>]*>|—|\||[-–]\s)/i.test(afterParen)) continue;
+
+        const updatedInside = replaceClassInHeaderParen(insideParen, nextClass);
+        if (updatedInside === insideParen) continue;
+
+        parts[idx] = `${line.slice(0, bounds.openIdx + 1)}${updatedInside}${line.slice(bounds.closeIdx)}`;
+        changed = true;
+    }
+
+    if (!changed) return memo;
+
+    const rebuiltBody = parts.join('');
+    return memo.replace(PARTY_BLOCK_RX, (_, openTag, _oldBody, closeTag) => `${openTag}${rebuiltBody}${closeTag}`);
+}

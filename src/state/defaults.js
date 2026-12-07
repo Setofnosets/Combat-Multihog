@@ -321,6 +321,7 @@ export function buildDefaultSettings() {
         // `lewdCombatEnabled`.
         classSystemEnabled: false,
         classSystemRequireCapstone: false,
+        classSystemTrackCompanions: false,
         classSystemAllowLewdClasses: false,
         classSystemSandboxBypass: false,
         classSystemFloatingWidget: false,

@@ -58,16 +58,21 @@ import {
 } from './src/features/class-system/class-system-store.js';
 import {
     applyClassSystemAnnotations,
+    applyPartyCombatMasteryTicks,
+    applyPartyLevelUpMasteryTicks,
     computeActiveClassLoadout,
     evaluateAmbitionStatus,
     syncClassLoadoutToRegistry,
+    syncPartyCompanionsIntoState,
 } from './src/features/class-system/class-system-engine.js';
 import {
     buildClassSystemMemoBlock,
     extractPcIdentityFromMemo,
     replaceClassSystemBlock,
     syncClassSkillsIntoMemo,
+    syncCompanionClassHeaderInPartyMemo,
 } from './src/features/class-system/class-system-memo.js';
+export { applyPartyCombatMasteryTicks, applyPartyLevelUpMasteryTicks };
 import {
     compileAmbitionChecklistWithAgent,
     compileClassCardWithAgent,
@@ -2277,8 +2282,12 @@ export function installInterceptor() {
                             lorebookHints = '';
                         }
                     }
+                    const presentNames = extractPresentNamesFromMemo(settings.currentMemo);
+                    const recentNarrative = extractRecentAssistantNarrative(chat, 2, 2000);
                     const classSection = buildClassSystemGmSection(settings, classState, settings.skillRegistry, {
                         lorebookHints,
+                        presentNames,
+                        recentNarrative,
                     });
                     if (classSection) {
                         injections += `${classSection}\n\n`;
@@ -2939,6 +2948,89 @@ export function extractPcClassAndLevelFromMemo(memo) {
     return extractPcIdentityFromMemo(memo);
 }
 
+function extractPresentNamesFromMemo(memo) {
+    const src = String(memo || '');
+    if (!src) return [];
+    const names = [];
+    const seen = new Set();
+    const skipHeaderRx = /^(?:combat\s+state|enemies|non-party\s+allies|allies|round|turn|hp|ac|status|attack|attacks|damage|spells|cantrips|level\s+\d+|saves|skills|weapons|abilities|traits|notes|willpower|location|gear|armor|items|effects|conditions|speed|initiative|role|tier|class|hd|bab|apr|attr|attributes|description|disposition|relationship|intent|end_combat|none)$/i;
+    const blockRx = /\[(NPCS|COMBAT|PARTY)\]([\s\S]*?)\[\/\1\]/gi;
+    let blockMatch;
+    while ((blockMatch = blockRx.exec(src)) !== null) {
+        const body = String(blockMatch[2] || '')
+            .replace(/<[^>]+>/g, '')
+            .replace(/\(\([^)]*\)\)/g, '');
+        for (const rawLine of body.split(/\r?\n/)) {
+            const line = rawLine.trim();
+            if (!line) continue;
+            const m = line.match(/^(?:[-*+•]\s*)?([^(\n:[\]]{1,60}?)\s*(?:\(|:)/);
+            if (!m) continue;
+            const candidate = m[1].replace(/\s+/g, ' ').trim();
+            if (!candidate || candidate.length < 2 || skipHeaderRx.test(candidate)) continue;
+            const key = candidate.toLowerCase();
+            if (seen.has(key)) continue;
+            seen.add(key);
+            names.push(candidate);
+        }
+    }
+    return names;
+}
+
+function extractRecentAssistantNarrative(chat, maxMessages = 2, maxChars = 2000) {
+    if (!Array.isArray(chat) || !chat.length) return '';
+    const snippets = [];
+    for (let i = chat.length - 1; i >= 0 && snippets.length < maxMessages; i -= 1) {
+        const m = chat[i];
+        if (!m) continue;
+        const role = String(m.role || m.Role || '').toLowerCase().trim();
+        if (m.is_user || m.is_system || role === 'user' || role === 'human' || role === 'player' || role === 'system') {
+            continue;
+        }
+        const text = extractTextContent(m).trim();
+        if (text) snippets.unshift(text);
+    }
+    const joined = snippets.join('\n\n').trim();
+    return joined.length > maxChars ? joined.slice(-maxChars) : joined;
+}
+
+function getCompanionList(state) {
+    const raw = state?.companions;
+    if (Array.isArray(raw)) return raw;
+    if (raw && typeof raw === 'object') return Object.values(raw);
+    return [];
+}
+
+const COMPANION_CLASS_MUTATION_TYPES = new Set(['class_change', 'forced_class_change', 'hybrid_formed']);
+
+function collectUpdatedCompanionsFromResult(result) {
+    const entries = Array.isArray(result?.applied) ? result.applied : [];
+    const updated = [];
+    for (const entry of entries) {
+        const ann = entry?.annotation;
+        const targetCharacter = String(entry?.targetCharacter || '').trim();
+        if (!targetCharacter || !ann || !COMPANION_CLASS_MUTATION_TYPES.has(ann.type)) continue;
+        if (entry?.result?.ok === false) continue;
+        const className = String(entry?.result?.newClassName || ann.newClass || ann.className || '').trim();
+        if (className) {
+            updated.push({ name: targetCharacter, className });
+        }
+    }
+    return updated;
+}
+
+function isNoOpClassAnnotationEntry(entry) {
+    const res = entry?.result;
+    if (!res || typeof res !== 'object') return false;
+    return Boolean(
+        res.alreadyDone
+        || res.unmatched
+        || res.skippedCompanion
+        || res.mismatchedClass
+        || res.mechanicalStep
+        || res.paused,
+    );
+}
+
 /**
  * Retrieve the active chat's Dynamic Class System state, lazily seeding from
  * `[CHARACTER]`'s Class line if no state exists yet.
@@ -2949,10 +3041,17 @@ export function extractPcClassAndLevelFromMemo(memo) {
 export function ensureChatClassSystemState(settings, chatId) {
     if (!settings || settings.classSystemEnabled !== true || !chatId) return null;
     let state = getClassSystemState(settings, chatId);
+    let created = false;
     if (!state) {
         const { className } = extractPcClassAndLevelFromMemo(settings.currentMemo);
         if (!className) return null;
         state = createEmptyClassSystemState(chatId, className);
+        created = true;
+    }
+    if (state && settings.classSystemTrackCompanions === true) {
+        syncPartyCompanionsIntoState(state, extractPartyCompanionsFromMemo(settings.currentMemo));
+    }
+    if (created && state) {
         setClassSystemState(settings, chatId, state);
     }
     return state;
@@ -2992,16 +3091,43 @@ export function bootstrapClassSystemForActiveChat(settings, chatId, options = {}
  * @param {object} settings
  * @param {string} chatId
  * @param {object} state
- * @param {{ save?: boolean, updateUi?: boolean }} [options]
+ * @param {{ save?: boolean, updateUi?: boolean, updatedCompanions?: Array<{ name: string, className: string }> }} [options]
  */
 export function syncClassSystemIntoMemoAndPersist(settings, chatId, state, options = {}) {
     if (!settings || !chatId || !state) return;
     const registry = ensureSkillRegistry(settings);
     const { pcName } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+    const trackCompanions = settings.classSystemTrackCompanions === true;
+
+    if (Array.isArray(options.updatedCompanions) && options.updatedCompanions.length && settings.currentMemo) {
+        let updatedMemo = String(settings.currentMemo || '');
+        for (const upd of options.updatedCompanions) {
+            if (upd?.name && upd?.className) {
+                updatedMemo = syncCompanionClassHeaderInPartyMemo(updatedMemo, upd.name, upd.className);
+            }
+        }
+        settings.currentMemo = updatedMemo;
+    }
+
+    if (trackCompanions && state.companions) {
+        syncPartyCompanionsIntoState(state, extractPartyCompanionsFromMemo(settings.currentMemo));
+    }
+
     setClassSystemState(settings, chatId, state);
     syncClassLoadoutToRegistry(settings, state, pcName || 'Player');
+
+    if (trackCompanions && state.companions) {
+        for (const comp of getCompanionList(state)) {
+            if (comp && typeof comp === 'object' && comp.paused !== true && comp.role === 'party' && comp.activeClassName && comp.name) {
+                syncClassLoadoutToRegistry(settings, comp, comp.name);
+            }
+        }
+    }
+
     const loadout = computeActiveClassLoadout(state, registry);
-    const block = buildClassSystemMemoBlock(state, registry);
+    const block = buildClassSystemMemoBlock(state, registry, {
+        includeCompanions: trackCompanions,
+    });
     if (block) {
         let nextMemo = replaceClassSystemBlock(settings.currentMemo || '', block);
         nextMemo = syncClassSkillsIntoMemo(nextMemo, loadout);
@@ -3045,8 +3171,8 @@ function extractPartyCompanionsFromMemo(memo) {
 
 /**
  * Trigger non-blocking compile-once Class Card & Ambition Checklist synthesis
- * whenever an active class, pinned ambition, or `[PARTY]` companion class lacks
- * compiled data.
+ * whenever an active class, pinned ambition, or `[PARTY]` / tracked companion
+ * class or ambition lacks compiled data.
  * @param {object} settings
  * @param {string} chatId
  * @param {object} state
@@ -3061,9 +3187,37 @@ export function scheduleMissingClassCompilations(settings, chatId, state, recent
     const needsClassCard = !!state.activeClassName && activeExisting?.compiled !== true;
     const needsAmbitionSteps = state.ambition?.targetName
         && (!Array.isArray(state.ambition.steps) || state.ambition.steps.length === 0);
+
+    const trackCompanions = settings.classSystemTrackCompanions === true;
     const partyCompanions = extractPartyCompanionsFromMemo(settings.currentMemo);
-    const uncompiledCompanions = partyCompanions.filter(unit => findSkillClass(registry, unit.classLabel)?.compiled !== true);
-    if (!needsClassCard && !needsAmbitionSteps && !uncompiledCompanions.length) return;
+    const uncompiledCompanions = [];
+    const seenCompUnit = new Set();
+    const pushUncompiledUnit = (name, classLabel) => {
+        if (!classLabel) return;
+        if (findSkillClass(registry, classLabel)?.compiled === true) return;
+        const key = `${String(name || '').toLowerCase()}:${String(classLabel).toLowerCase()}`;
+        if (seenCompUnit.has(key)) return;
+        seenCompUnit.add(key);
+        uncompiledCompanions.push({ name: name || '', classLabel });
+    };
+
+    for (const unit of partyCompanions) {
+        pushUncompiledUnit(unit.name, unit.classLabel);
+    }
+    let needsCompanionAmbitions = false;
+    if (trackCompanions) {
+        for (const comp of getCompanionList(state)) {
+            if (!comp || typeof comp !== 'object' || comp.paused === true || !comp.name) continue;
+            if (comp.activeClassName && findSkillClass(registry, comp.activeClassId || comp.activeClassName)?.compiled !== true) {
+                pushUncompiledUnit(comp.name, comp.activeClassName);
+            }
+            if (comp.ambition?.targetName && (!Array.isArray(comp.ambition.steps) || comp.ambition.steps.length === 0)) {
+                needsCompanionAmbitions = true;
+            }
+        }
+    }
+
+    if (!needsClassCard && !needsAmbitionSteps && !uncompiledCompanions.length && !needsCompanionAmbitions) return;
 
     void (async () => {
         try {
@@ -3136,6 +3290,36 @@ export function scheduleMissingClassCompilations(settings, chatId, state, recent
                 }
             }
 
+            if (liveSettings.classSystemTrackCompanions === true) {
+                for (const comp of getCompanionList(liveState)) {
+                    if (getActiveChatId() !== chatId) break;
+                    if (!comp || typeof comp !== 'object' || comp.paused === true || !comp.name) continue;
+                    if (!comp.ambition?.targetName || (Array.isArray(comp.ambition.steps) && comp.ambition.steps.length > 0)) {
+                        continue;
+                    }
+                    const compAmbRes = await compileAmbitionChecklistWithAgent(
+                        {
+                            name: comp.ambition.targetName,
+                            kind: comp.ambition.kind || 'promotion',
+                        },
+                        {
+                            currentClass: comp.activeClassName,
+                            history: comp.history,
+                            level,
+                            kind: comp.ambition.kind || 'promotion',
+                            recentNarrative: String(recentNarrative || '').slice(-1200),
+                            characterName: comp.name,
+                        },
+                        liveSettings,
+                    );
+                    if (compAmbRes?.ok && Array.isArray(compAmbRes.steps) && compAmbRes.steps.length) {
+                        comp.ambition.steps = compAmbRes.steps;
+                        evaluateAmbitionStatus(comp, { level, registry: ensureSkillRegistry(liveSettings) });
+                        changed = true;
+                    }
+                }
+            }
+
             if (uncompiledCompanions.length && getActiveChatId() === chatId) {
                 const compRes = await compilePartyCompanionClasses(
                     uncompiledCompanions,
@@ -3144,6 +3328,9 @@ export function scheduleMissingClassCompilations(settings, chatId, state, recent
                 );
                 if (compRes?.compiled?.length) {
                     registryChanged = true;
+                    if (liveSettings.classSystemTrackCompanions === true) {
+                        changed = true;
+                    }
                 }
             }
 
@@ -3188,9 +3375,16 @@ function notifyClassSystemAppliedEvents(result, state) {
             if (sent >= 3) break;
             const ann = entry?.annotation;
             if (!ann) continue;
+            // Hidden GM-only ambition hook tags must never fire user-facing toasts.
+            if (ann.type === 'ambition_hook' || ann.type === 'ambition_hook_closed') continue;
+            if (isNoOpClassAnnotationEntry(entry)) continue;
+
+            const targetChar = String(entry?.targetCharacter || '').trim();
+            const charPrefix = targetChar ? `${targetChar} — ` : '';
+
             if (entry?.result?.ok === false) {
                 if (ann.type === 'class_change' && entry.result?.blocked === true) {
-                    callToast('warning', entry.result.reason || `${ann.newClass} is sealed — reclaim it first.`);
+                    callToast('warning', `${charPrefix}${entry.result.reason || `${ann.newClass} is sealed — reclaim it first.`}`);
                     sent += 1;
                 }
                 continue;
@@ -3198,56 +3392,58 @@ function notifyClassSystemAppliedEvents(result, state) {
 
             switch (ann.type) {
                 case 'forced_class_change':
-                    callToast('warning', `Forced Class Change: ${ann.oldClass} → ${ann.newClass}`);
+                    callToast('warning', `${charPrefix}Forced Class Change: ${ann.oldClass} → ${ann.newClass}`);
                     sent += 1;
                     break;
                 case 'class_reclaimed':
-                    callToast('success', `Class Reclaimed (Unlocked): ${ann.className}`);
+                    callToast('success', `${charPrefix}Class Reclaimed (Unlocked): ${ann.className}`);
                     sent += 1;
                     break;
                 case 'hybrid_formed':
-                    callToast('success', `Hybrid Class Formed: ${ann.className}`);
+                    callToast('success', `${charPrefix}Hybrid Class Formed: ${ann.className}`);
                     sent += 1;
                     break;
                 case 'class_change':
-                    callToast('success', `Class Changed: ${ann.oldClass} → ${ann.newClass}`);
+                    callToast('success', `${charPrefix}Class Changed: ${ann.oldClass} → ${ann.newClass}`);
                     sent += 1;
                     break;
                 case 'mastery_achieved':
-                    callToast('success', `Class Mastered (100/100): ${ann.className}`);
+                    callToast('success', `${charPrefix}Class Mastered (100/100): ${ann.className}`);
                     sent += 1;
                     break;
                 case 'mastery_progress': {
                     if (entry.result?.newlyMastered) {
-                        callToast('success', `Class Mastered (100/100): ${ann.className}`);
+                        callToast('success', `${charPrefix}Class Mastered (100/100): ${ann.className}`);
                     } else if (entry.result?.newlyUnlockedTiers?.length) {
-                        callToast('success', `${ann.className}: reached ${entry.result.tier} (${entry.result.mastery}/100)`);
+                        callToast('success', `${charPrefix}${ann.className}: reached ${entry.result.tier} (${entry.result.mastery}/100)`);
                     } else {
                         const appliedDelta = (Number.isFinite(entry.result?.mastery) && Number.isFinite(entry.result?.previousMastery))
                             ? (entry.result.mastery - entry.result.previousMastery)
                             : (entry.result?.delta ?? ann.amount);
-                        callToast('info', `${ann.className} Mastery +${appliedDelta} (${entry.result?.mastery ?? state?.mastery ?? 0}/100)`);
+                        callToast('info', `${charPrefix}${ann.className} Mastery +${appliedDelta} (${entry.result?.mastery ?? state?.mastery ?? 0}/100)`);
                     }
                     sent += 1;
                     break;
                 }
                 case 'option_ready':
-                    callToast('success', `Class Option Ready: ${ann.className}`);
+                    callToast('success', `${charPrefix}Class Option Ready: ${ann.className}`);
                     sent += 1;
                     break;
                 case 'potential_hybrid':
                 case 'option_revealed':
-                    callToast('info', `Class Option Discovered: ${ann.className}`);
+                    callToast('info', `${charPrefix}Class Option Discovered: ${ann.className}`);
                     sent += 1;
                     break;
-                case 'ambition_progress':
+                case 'ambition_progress': {
+                    const targetLabel = ann.className || entry.result?.ambition?.targetName || 'Ambition';
                     if (entry.result?.status === 'ready') {
-                        callToast('success', `Ambition Ready: ${ann.className}`);
+                        callToast('success', `${charPrefix}Ambition Ready: ${targetLabel}`);
                     } else {
-                        callToast('info', `Ambition Progress: ${ann.className}`);
+                        callToast('info', `${charPrefix}Ambition Progress: ${targetLabel}`);
                     }
                     sent += 1;
                     break;
+                }
                 default:
                     break;
             }
@@ -3361,12 +3557,16 @@ export function processClassSystemForAssistantMessage(chat, settings, chatId) {
         });
         if (rb.anyChanged && rb.restored) {
             state = rb.restored;
+            if (settings.classSystemTrackCompanions === true) {
+                syncPartyCompanionsIntoState(state, extractPartyCompanionsFromMemo(settings.currentMemo));
+            }
             rolledBackBeforeApply = true;
         }
     }
 
     const registry = ensureSkillRegistry(settings);
-    const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+    const { level, pcName } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+    const trackCompanions = settings.classSystemTrackCompanions === true;
 
     // Capture immutable pre-turn baseline before applying this swipe's annotations.
     const beforeSnap = captureClassSystemSnapshot(state);
@@ -3382,24 +3582,39 @@ export function processClassSystemForAssistantMessage(chat, settings, chatId) {
         messageKey,
         requireCapstone: settings.classSystemRequireCapstone === true,
         level,
+        trackCompanions,
+        pcName,
     });
 
-    const appliedCount = Array.isArray(result?.applied) ? result.applied.length : (Number(result?.applied) || 0);
+    const appliedEntries = Array.isArray(result?.applied) ? result.applied : [];
+    const realEntries = appliedEntries.filter(entry => !isNoOpClassAnnotationEntry(entry));
+    const hasHookOrRealChange = realEntries.length > 0;
+    const hasToastableChange = realEntries.some(
+        entry => entry?.annotation?.type !== 'ambition_hook' && entry?.annotation?.type !== 'ambition_hook_closed',
+    );
+    const updatedCompanions = collectUpdatedCompanionsFromResult(result);
 
     // Always stamp per-swipe rollback/result snapshots on msg.extra (even when
-    // appliedCount === 0) so swiping between a 0-change swipe and a mastery-gain
+    // no real changes occurred) so swiping between a 0-change swipe and a mastery-gain
     // swipe always restores the exact per-swipe state in both directions.
     saveClassSystemSnapshot(state, lastAiIdx);
     stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, state);
     setClassSystemState(settings, chatId, state);
     saveChatDebouncedSafe();
 
-    if (appliedCount > 0) {
-        syncClassSystemIntoMemoAndPersist(settings, chatId, state);
+    if (hasHookOrRealChange) {
+        syncClassSystemIntoMemoAndPersist(
+            settings,
+            chatId,
+            state,
+            updatedCompanions.length ? { updatedCompanions } : {},
+        );
         scheduleMissingClassCompilations(settings, chatId, state, text);
-        notifyClassSystemAppliedEvents(result, state);
+        if (hasToastableChange) {
+            notifyClassSystemAppliedEvents(result, state);
+        }
         dispatchClassSystemChangedSafe();
-        return { applied: appliedCount, changed: true, result };
+        return { applied: realEntries.length, changed: true, result };
     }
 
     // If we rolled back from a previous swipe's changes, or if [CLASS_SYSTEM]
@@ -3441,6 +3656,7 @@ export function handleClassSystemSwipeRollback(chat, settings, chatId, options =
     const swipeId = msg.swipe_id ?? 0;
     const existing = getClassSystemState(settings, chatId);
     if (!existing) return false;
+    const trackCompanions = settings.classSystemTrackCompanions === true;
 
     if (mode === 'pregen') {
         const rb = restoreClassSystemSwipeSnapshot(msg, settings, chatId, {
@@ -3467,18 +3683,29 @@ export function handleClassSystemSwipeRollback(chat, settings, chatId, options =
             messageIndex: lastAiIdx,
         });
         const state = rb.restored || getClassSystemState(settings, chatId) || existing;
+        if (trackCompanions) {
+            syncPartyCompanionsIntoState(state, extractPartyCompanionsFromMemo(settings.currentMemo));
+        }
         const beforeSnap = captureClassSystemSnapshot(state);
         const registry = ensureSkillRegistry(settings);
-        const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
-        applyClassSystemAnnotations(state, String(msg.mes || ''), registry, {
+        const { level, pcName } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+        const editResult = applyClassSystemAnnotations(state, String(msg.mes || ''), registry, {
             messageKey: `${lastAiIdx}:${swipeId}`,
             force: true,
             requireCapstone: settings.classSystemRequireCapstone === true,
             level,
+            trackCompanions,
+            pcName,
         });
+        const updatedCompanions = collectUpdatedCompanionsFromResult(editResult);
         saveClassSystemSnapshot(state, lastAiIdx);
         stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, state);
-        syncClassSystemIntoMemoAndPersist(settings, chatId, state);
+        syncClassSystemIntoMemoAndPersist(
+            settings,
+            chatId,
+            state,
+            updatedCompanions.length ? { updatedCompanions } : {},
+        );
         saveChatDebouncedSafe();
         dispatchClassSystemChangedSafe();
         return true;
@@ -3490,21 +3717,33 @@ export function handleClassSystemSwipeRollback(chat, settings, chatId, options =
     });
     if (rb.anyChanged && rb.restored) {
         const state = rb.restored;
+        let updatedCompanions = [];
         if (rb.mode === 'base' || rb.mode === 'snapshot_fallback') {
+            if (trackCompanions) {
+                syncPartyCompanionsIntoState(state, extractPartyCompanionsFromMemo(settings.currentMemo));
+            }
             // Target swipe has no saved result yet — evaluate its annotations from baseline.
             const beforeSnap = captureClassSystemSnapshot(state);
             const registry = ensureSkillRegistry(settings);
-            const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
-            applyClassSystemAnnotations(state, String(msg.mes || ''), registry, {
+            const { level, pcName } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+            const swipeResult = applyClassSystemAnnotations(state, String(msg.mes || ''), registry, {
                 messageKey: `${lastAiIdx}:${swipeId}`,
                 requireCapstone: settings.classSystemRequireCapstone === true,
                 level,
+                trackCompanions,
+                pcName,
             });
+            updatedCompanions = collectUpdatedCompanionsFromResult(swipeResult);
             saveClassSystemSnapshot(state, lastAiIdx);
             stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, state);
             saveChatDebouncedSafe();
         }
-        syncClassSystemIntoMemoAndPersist(settings, chatId, state);
+        syncClassSystemIntoMemoAndPersist(
+            settings,
+            chatId,
+            state,
+            updatedCompanions.length ? { updatedCompanions } : {},
+        );
         dispatchClassSystemChangedSafe();
         return true;
     }
@@ -3513,17 +3752,28 @@ export function handleClassSystemSwipeRollback(chat, settings, chatId, options =
     if (msg.extra?.rpgClassSystemActiveSwipe === undefined && Array.isArray(existing.snapshots) && existing.snapshots.length) {
         const rolled = rollbackClassSystemToMessage(existing, lastAiIdx - 1);
         if (rolled.ok) {
+            if (trackCompanions) {
+                syncPartyCompanionsIntoState(existing, extractPartyCompanionsFromMemo(settings.currentMemo));
+            }
             const beforeSnap = captureClassSystemSnapshot(existing);
             const registry = ensureSkillRegistry(settings);
-            const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
-            applyClassSystemAnnotations(existing, String(msg.mes || ''), registry, {
+            const { level, pcName } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+            const legacyResult = applyClassSystemAnnotations(existing, String(msg.mes || ''), registry, {
                 messageKey: `${lastAiIdx}:${swipeId}`,
                 requireCapstone: settings.classSystemRequireCapstone === true,
                 level,
+                trackCompanions,
+                pcName,
             });
+            const updatedCompanions = collectUpdatedCompanionsFromResult(legacyResult);
             saveClassSystemSnapshot(existing, lastAiIdx);
             stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, existing);
-            syncClassSystemIntoMemoAndPersist(settings, chatId, existing);
+            syncClassSystemIntoMemoAndPersist(
+                settings,
+                chatId,
+                existing,
+                updatedCompanions.length ? { updatedCompanions } : {},
+            );
             saveChatDebouncedSafe();
             dispatchClassSystemChangedSafe();
             return true;
