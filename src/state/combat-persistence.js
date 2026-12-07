@@ -1,5 +1,5 @@
 export const COMBATANT_HP_RX = /^(.+?):\s*([+-]?[\d,]+|\?+)(?:\/([\d,]+|\?+))?\s*HP\b(.*)$/i;
-const RESOLVED_STATUS_RX = /(?:^|\|)\s*Status\s*:\s*(?:(?:\(\([^)]*\)\)|\([^)]*\))\s*)*(?:defeated|dead|fled|retreated|routed|surrendered|incapacitated)\b/i;
+const RESOLVED_STATUS_RX = /(?:^|\|)\s*Status\s*:\s*(?:(?:\(\([^)]*\)\)|\([^)]*\))\s*)*(?:defeated|dead|fled|retreated|routed|surrendered|incapacitated|subdued|at\s+mercy|captured|restrained|bound)\b/i;
 const FLED_STATUS_RX = /(?:^|\|)\s*Status\s*:\s*(?:(?:\(\([^)]*\)\)|\([^)]*\))\s*)*(?:fled|retreated|routed)\b/i;
 const COMBAT_SIDE_HEADER_RX = /^(ENEMIES|(?:NON[-\s]+PARTY\s+)?ALLIES)\s*:?\s*$/i;
 const COMBAT_STATE_RX = /^\s*COMBAT[ _-]?STATE\s*:\s*([A-Za-z_-]+)\s*$/im;
@@ -78,7 +78,11 @@ export function stripEndedCombatFromMemo(memo) {
 }
 
 const STANDALONE_HP_RX = /^(?:HP|Hit\s+Points)\s*:\s*([+-]?[\d,]+|\?+)(?:\s*\/\s*([\d,]+|\?+))?/i;
-const PLAYER_UNABLE_TO_FIGHT_STATUS_RX = /(?:^|\|)\s*Status\s*:\s*(?:[^|\n]*\b)?(?:defeated|dead|fled|retreated|routed|surrendered|incapacitated|unconscious|dying|willpower\s+broken)\b/i;
+const PLAYER_UNABLE_TO_FIGHT_STATUS_RX = /(?:^|\|)\s*Status\s*:\s*(?:[^|\n]*\b)?(?:defeated|dead|fled|retreated|routed|surrendered|incapacitated|unconscious|dying|willpower\s+broken|subdued|at\s+mercy|captured|restrained|bound)\b/i;
+
+export function isUnableToFightStatusLine(line) {
+    return PLAYER_UNABLE_TO_FIGHT_STATUS_RX.test(String(line || ''));
+}
 
 function stripRenderMarkers(line) {
     return String(line || '')
@@ -138,12 +142,87 @@ function parseEntryHp(lines) {
     return null;
 }
 
+function parsePartyUnitEntry(entryLines, isCharacter) {
+    const hpHeader = entryLines.find(line => COMBATANT_HP_RX.test(line))?.match(COMBATANT_HP_RX);
+    let name = '';
+    if (hpHeader) {
+        name = hpHeader[1].trim();
+    } else if (isCharacter) {
+        const firstLine = String(entryLines[0] || '').trim();
+        const looksLikeKeyValue = STANDALONE_HP_RX.test(firstLine)
+            || /^Status\s*:/i.test(firstLine)
+            || /^[A-Za-z][A-Za-z0-9 _-]*\s*:/.test(firstLine);
+        name = firstLine && !looksLikeKeyValue ? firstLine : 'Player Character';
+    } else {
+        name = 'Companion';
+    }
+
+    const hp = parseEntryHp(entryLines);
+    let status = '';
+    for (const line of entryLines) {
+        const match = line.match(/(?:^|\|)\s*Status\s*:\s*([^|\n]*)/i);
+        if (match) {
+            status = match[1].trim();
+            break;
+        }
+    }
+
+    let tier = null;
+    if (/\bdead\b/i.test(status)) {
+        tier = 'dead';
+    } else if (/\b(?:unconscious|dying)\b/i.test(status)) {
+        tier = 'unconscious';
+    } else if (/\b(?:fled|retreated|routed)\b/i.test(status)) {
+        tier = 'fled';
+    } else if (
+        /\b(?:subdued|at\s+mercy|captured|restrained|bound|defeated|surrendered|incapacitated|willpower\s+broken)\b/i.test(status)
+        || (hp !== null && hp <= 0)
+    ) {
+        tier = 'at_mercy';
+    }
+
+    return { name, hp, status, tier };
+}
+
+/**
+ * Inspect per-unit incapacitation state across [CHARACTER] and [PARTY].
+ *
+ * @param {string} memo
+ * @returns {{
+ *   pc: { name: string, hp: number|null, status: string, tier: 'dead'|'unconscious'|'fled'|'at_mercy'|null }|null,
+ *   companions: { name: string, hp: number|null, status: string, tier: 'dead'|'unconscious'|'fled'|'at_mercy'|null }[],
+ *   hasHealthyCompanion: boolean,
+ *   allUnableToFight: boolean,
+ * }}
+ */
+export function inspectPartyIncapacitation(memo) {
+    const source = String(memo || '');
+    const charMatch = source.match(/\[CHARACTER\]([\s\S]*?)\[\/CHARACTER\]/i);
+    const partyMatch = source.match(/\[PARTY\]([\s\S]*?)\[\/PARTY\]/i);
+
+    const charEntries = charMatch
+        ? splitMemoEntries(charMatch[1], true).map(lines => parsePartyUnitEntry(lines, true))
+        : [];
+    const pcEntry = charEntries[0] || null;
+    const companionEntries = partyMatch
+        ? splitMemoEntries(partyMatch[1], false).map(lines => parsePartyUnitEntry(lines, false))
+        : [];
+
+    return {
+        pc: pcEntry && pcEntry.tier && pcEntry.tier !== 'fled' ? pcEntry : null,
+        companions: companionEntries.filter(entry => entry.tier && entry.tier !== 'fled'),
+        hasHealthyCompanion: companionEntries.some(entry => !entry.tier),
+        allUnableToFight: !hasFightingPlayerInMemo(memo),
+    };
+}
+
 /**
  * Returns false only when [CHARACTER]/[PARTY] exist with parseable player
  * entries and EVERY parsed player unit is at <= 0 HP or has an incapacitating
  * status (Defeated, Dead, Unconscious, Dying, Incapacitated, Willpower broken,
- * Fled, Surrendered). Returns true when no roster exists or no HP/status can be
- * determined so new/custom chats are never locked out.
+ * Subdued, At Mercy, Captured, Restrained, Bound, Fled, Surrendered). Returns
+ * true when no roster exists or no HP/status can be determined so new/custom
+ * chats are never locked out.
  *
  * @param {string} memo
  * @returns {boolean}

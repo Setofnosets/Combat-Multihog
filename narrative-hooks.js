@@ -41,7 +41,7 @@ import {
     isLewdStartLatched,
     markLewdResolutionDelivered,
 } from './src/features/lewd-combat/lewd-combat-context.js';
-import { hasFightingPlayerInMemo, stripEndedCombatFromMemo } from './src/state/combat-persistence.js';
+import { hasFightingPlayerInMemo, inspectPartyIncapacitation, stripEndedCombatFromMemo } from './src/state/combat-persistence.js';
 import { isTacticalCombatMode, isTraditionalCombatMode } from './src/features/combat/combat-mode.js';
 import { isCyoaEnabled, isEffectiveSectionEnabled, isLorebookAgentRuntimeActive, isLocationMappingEnabled } from './src/state/section-enabled.js';
 import { buildNarrativeModeTags, hasInjectableNarrativePacing } from './src/state/narrative-pacing.js';
@@ -1283,6 +1283,62 @@ export function buildLewdCombatRuntimeOverride(settings) {
     }
 }
 
+/** Per-unit runtime narrator guard for defeated, unconscious, dead, or captured party members. */
+export function buildDefeatAftermathRuntimeGuard(settings) {
+    try {
+        if (!settings?.currentMemo) return '';
+        const chatId = getActiveChatId();
+        if (
+            settings.tacticalCombatByChat?.[chatId]?.status === 'active'
+            || settings.traditionalCombatByChat?.[chatId]?.status === 'active'
+            || settings.lewdCombatByChat?.[chatId]?.status === 'active'
+            || hasPendingNarration(settings, chatId)
+        ) {
+            return '';
+        }
+
+        const report = inspectPartyIncapacitation(settings.currentMemo);
+        const affected = [
+            ...(report.pc ? [{ ...report.pc, role: 'PC' }] : []),
+            ...report.companions.map(c => ({ ...c, role: 'Companion' })),
+        ];
+        if (!affected.length) return '';
+
+        const lines = affected.map(unit => {
+            const hpPart = unit.hp !== null ? ` (${unit.hp} HP)` : '';
+            const statusPart = unit.status ? ` — Status: ${unit.status}` : '';
+            const explicitlyConscious = /\b(?:subdued|at\s+mercy|captured|restrained|bound|surrendered|willpower\s+broken)\b/i.test(unit.status);
+            const stateNote = unit.tier === 'dead'
+                ? '[dead, cannot act]'
+                : unit.tier === 'unconscious'
+                    ? '[unconscious/dying, cannot take voluntary actions]'
+                    : explicitlyConscious
+                        ? '[conscious, unable to fight]'
+                        : '[defeated, unable to fight]';
+            return `- [${unit.role}] ${unit.name}${hpPart}${statusPart} ${stateNote}`;
+        });
+
+        const rules = [];
+        if (affected.some(u => u.tier === 'dead')) {
+            rules.push('Deceased characters cannot act unless explicitly resurrected.');
+        }
+        if (affected.some(u => u.tier === 'unconscious')) {
+            rules.push('Unconscious or dying characters cannot take voluntary actions, speak, or resist until woken, healed, or rescued. If narration wakes a 0 HP unconscious character without healing them, they remain at 0 HP and unable to fight (transitioning to Subdued or At Mercy, not healthy or combat-ready).');
+        }
+        if (affected.some(u => u.tier === 'at_mercy')) {
+            rules.push('Subdued, defeated, captured, restrained, surrendered, willpower-broken, or 0 HP conscious characters may speak, observe, plead, negotiate, or comply, **but are physically unable to fight back and remain at the victor\'s mercy**. They MUST NOT simply stand back up, shrug off 0 HP/defeat, or resume normal combat without genuine healing, release by the victor, ally rescue, or a genuinely earned high-DC escape/turning point.');
+        }
+        if (report.hasHealthyCompanion) {
+            rules.push('Healthy companions remain free to act, intervene, or attempt a rescue, while the incapacitated unit(s) stay unable to fight.');
+        }
+        rules.push('Lewd Combat aftermath/triggers remain unaffected when appropriate.');
+
+        return `[DEFEAT_AFTERMATH_GUARD]\n${lines.join('\n')}\n${rules.join('\n')}\n[/DEFEAT_AFTERMATH_GUARD]\n\n`;
+    } catch (_) {
+        return '';
+    }
+}
+
 export function registerDiceFunctionTool() {
     try {
         const ctx = SillyTavern.getContext();
@@ -2119,6 +2175,10 @@ export function installInterceptor() {
             if (traditionalOverride) injections += traditionalOverride;
             const lewdOverride = buildLewdCombatRuntimeOverride(settings);
             if (lewdOverride) injections += lewdOverride;
+            if (settings.enabled) {
+                const defeatAftermathGuard = buildDefeatAftermathRuntimeGuard(settings);
+                if (defeatAftermathGuard) injections += defeatAftermathGuard;
+            }
 
             // [BOARD COMBAT RESULT] — authoritative aftermath from the board.
             // Injected as a dedicated system/narrator message below, not as part

@@ -54,7 +54,7 @@ function numberOr(value, fallback = 0) {
     return Number.isFinite(n) ? n : fallback;
 }
 
-function statusLine(unit) {
+function statusLine(unit, encounterStatus = '') {
     if (unit?.switchedSides) return 'Switched sides (defected)';
     if (unit?.surrendered) {
         if (unit.defeatCause === 'willpower') return 'Defeated (Willpower broken — surrendered)';
@@ -68,6 +68,7 @@ function statusLine(unit) {
         return 'Defeated';
     }
     if (unit?.downed) {
+        if (encounterStatus === 'defeat') return 'Defeated';
         return unit.stabilized ? 'Unconscious (Stabilized)' : 'Unconscious (Dying)';
     }
     if (unit?.fled) return unit.willpowerBroken ? 'Fled (Willpower broken)' : 'Fled';
@@ -722,7 +723,7 @@ export function buildCombatTrackerReport(state, options = {}) {
             unit.observing ? 'non-combatant observer' : '',
             unit.switchedSides ? 'switched sides / defected' : '',
         ].filter(Boolean).join(', ');
-        const status = statusLine(unit);
+        const status = statusLine(unit, state.status);
         lines.push(`- [${side}] ${cleanText(unit.name)}: ${Math.max(0, numberOr(unit.hp))}/${Math.max(1, numberOr(unit.maxHp, 1))} HP; ${Math.max(0, numberOr(unit.willpower))}/${Math.max(0, numberOr(unit.maxWillpower))} WP; Status: ${status}${flags ? `; ${flags}` : ''}`);
     }
     const spent = [];
@@ -808,5 +809,10 @@ export function buildCombatTrackerReport(state, options = {}) {
         'Combat is OVER — even if enemies remain standing (defeat, retreat, surrender, or defection). This tracker pass is the post-combat aftermath: apply this report to [CHARACTER]/[PARTY] and record only the macro-level result. Do not re-adjudicate the fight.',
         'Output [COMBAT]END_COMBAT[/COMBAT] (or omit [COMBAT] entirely). Never output COMBAT STATE: ACTIVE or HOSTILE, and never re-open [COMBAT] for defeated, fled, surrendered, withdrawn, or surviving enemies from this concluded encounter.',
     );
+    if (state.status === 'defeat' || state.status === 'surrender') {
+        lines.push(
+            'On defeat, 0 HP does not force unconsciousness: keep Defeated at 0 HP until aftermath prose establishes whether the fallen are Unconscious, Subdued, At Mercy, or Captured.',
+        );
+    }
     return lines.join('\n');
 }
