@@ -15,7 +15,9 @@ import { normalizeSkillKey } from '../skill-registry/skill-registry.js';
 const CLASS_SYSTEM_BLOCK_RX = /\[CLASS_SYSTEM\][\s\S]*?\[\/CLASS_SYSTEM\]/i;
 const CLASS_SYSTEM_BLOCK_RX_GLOBAL = /\[CLASS_SYSTEM\][\s\S]*?\[\/CLASS_SYSTEM\]/gi;
 const ABILITIES_BLOCK_RX = /\[ABILITIES\]([\s\S]*?)\[\/ABILITIES\]/i;
+const CHARACTER_BLOCK_RX = /(\[CHARACTER\])([\s\S]*?)(\[\/CHARACTER\])/i;
 const PARTY_BLOCK_RX = /(\[PARTY\])([\s\S]*?)(\[\/PARTY\])/i;
+const NON_CHARACTER_HEADER_RX = /^(?:character|unknown|user|name|willpower|combat|gear|attr|attributes|saves|skills|traits|abilities|hd|status|hp|ac|stats|notes|party|species|race|class|level)$/i;
 const LEVEL_SEGMENT_RX = /^(?:level|lvl|lv\.?)\s*[:.]?\s*\d+$/i;
 const TRAILING_LEVEL_RX = /^(.+?)\s+((?:level|lvl|lv\.?)\s*[:.]?\s*\d+)$/i;
 const LEADING_LEVEL_RX = /^((?:level|lvl|lv\.?)\s*[:.]?\s*\d+\s*[-:,·/]?\s*)(.+)$/i;
@@ -60,12 +62,40 @@ function formatRosterOption(item, includeParents = false) {
     return `${item.name}${statusTag}${detail}`;
 }
 
-function formatCompanionMemoSummary(comp) {
+function formatEvolutionMemoOption(item) {
+    const name = stripHiddenHookComments(item.name);
+    const statusTag = (item.status === 'ready' || item.gmReady === true) ? ' [Ready]' : '';
+    const cond = stripHiddenHookComments(item.condition);
+    const detail = cond ? ` (${cond})` : '';
+    return `${name}${statusTag}${detail}`;
+}
+
+function formatTransformationMemoOption(item, state) {
+    const name = stripHiddenHookComments(item.name);
+    const isActive = Boolean(
+        state?.activeFormName
+        && ((state.activeFormId && item.formId === state.activeFormId)
+            || areClassNamesEquivalent(name, state.activeFormName)),
+    );
+    let statusTag = '';
+    if (isActive) statusTag = ' [Active]';
+    else if (item.status === 'unlocked') statusTag = ' [Unlocked]';
+    else if (item.status === 'ready' || item.gmReady === true) statusTag = ' [Ready]';
+    const cond = stripHiddenHookComments(item.condition);
+    const detail = cond ? ` (${cond})` : '';
+    return `${name}${statusTag}${detail}`;
+}
+
+function formatCompanionMemoSummary(comp, options = {}) {
     if (!comp || typeof comp !== 'object') return '';
     if (comp.paused === true || comp.role !== 'party') return '';
+    const includeRaces = options?.includeRaces !== false;
     const name = cleanText(comp.name);
     const activeClassName = cleanText(comp.activeClassName);
     if (!name || !activeClassName) return '';
+
+    const raceName = includeRaces ? stripHiddenHookComments(comp.raceName) : '';
+    const classDisplay = raceName ? `${raceName} · ${activeClassName}` : activeClassName;
 
     const mastery = Math.max(0, Math.min(100, Math.round(Number(comp.mastery) || 0)));
     const tier = getMasteryTier(mastery);
@@ -82,42 +112,93 @@ function formatCompanionMemoSummary(comp) {
         details.push('Forced');
     }
 
+    if (includeRaces) {
+        const forcedRace = stripHiddenHookComments(comp.forcedRaceArc?.raceName);
+        if (forcedRace) {
+            details.push(`Forced Race: ${forcedRace}`);
+        }
+        const activeForm = stripHiddenHookComments(comp.activeFormName);
+        if (activeForm) {
+            details.push(`Form: ${activeForm}`);
+        }
+    }
+
     const ambitionTarget = stripHiddenHookComments(comp.ambition?.targetName);
     if (ambitionTarget) {
         details.push(`Ambition: ${ambitionTarget}`);
     }
 
-    return `${name} — ${activeClassName} (${details.join(', ')})`;
+    if (includeRaces) {
+        const lineageTarget = stripHiddenHookComments(comp.raceAmbition?.targetName);
+        if (lineageTarget) {
+            details.push(`Lineage: ${lineageTarget}`);
+        }
+    }
+
+    return `${name} — ${classDisplay} (${details.join(', ')})`;
 }
 
 /**
  * Deterministically serialize the current Dynamic Class System state into a
  * `[CLASS_SYSTEM]...[/CLASS_SYSTEM]` State Memo block.
  *
- * Hidden ambition hooks (`ambition.hooks`, `step.hooks`, and companion ambition
- * hooks) are intentionally excluded so `[CLASS_SYSTEM]` never leaks GM lead notes.
+ * Hidden ambition and lineage hooks (`ambition.hooks`, `raceAmbition.hooks`,
+ * `step.hooks`, and companion hooks) are intentionally excluded so `[CLASS_SYSTEM]`
+ * never leaks GM lead notes.
  *
  * @param {object} state
  * @param {object|null} [registry]
- * @param {{ includeCompanions?: boolean }} [options]
+ * @param {{ includeCompanions?: boolean, includeRaces?: boolean, includeEvolutions?: boolean, includeTransformations?: boolean }} [options]
  * @returns {string}
  */
 export function buildClassSystemMemoBlock(state, registry = null, options = {}) {
-    if (!state || typeof state !== 'object' || !state.activeClassName) return '';
+    if (!state || typeof state !== 'object') return '';
 
-    const tier = getMasteryTier(state.mastery);
-    const mastery = Math.max(0, Math.min(100, Math.round(Number(state.mastery) || 0)));
-    const loadout = computeActiveClassLoadout(state, registry);
+    const includeRaces = options?.includeRaces !== false;
+    const includeEvolutions = includeRaces && options?.includeEvolutions !== false;
+    const includeTransformations = includeRaces && options?.includeTransformations !== false;
+
+    const hasClass = Boolean(state.activeClassName);
+    const hasRaceInfo = includeRaces && Boolean(
+        state.raceName
+        || state.forcedRaceArc?.raceName
+        || state.activeFormName
+        || state.raceAmbition?.targetName,
+    );
+    if (!hasClass && !hasRaceInfo) return '';
+
     const lines = ['[CLASS_SYSTEM]'];
 
-    // Active class + tier badge
-    lines.push(`Active Class: ((BADGE)) ${state.activeClassName} (${tier.label})`);
+    if (hasClass) {
+        const tier = getMasteryTier(state.mastery);
+        const mastery = Math.max(0, Math.min(100, Math.round(Number(state.mastery) || 0)));
 
-    // Mastery progress bar
-    const masterySuffix = state.capstonePending
-        ? ' (Capstone Ready)'
-        : (mastery >= 100 ? ' (Mastered)' : '');
-    lines.push(`Mastery: ((XPBAR)) ${mastery}/100${masterySuffix}`);
+        // Active class + tier badge
+        lines.push(`Active Class: ((BADGE)) ${state.activeClassName} (${tier.label})`);
+
+        // Mastery progress bar
+        const masterySuffix = state.capstonePending
+            ? ' (Capstone Ready)'
+            : (mastery >= 100 ? ' (Mastered)' : '');
+        lines.push(`Mastery: ((XPBAR)) ${mastery}/100${masterySuffix}`);
+    }
+
+    // Race, forced species arc, and active transformation form
+    if (includeRaces) {
+        const raceLabel = stripHiddenHookComments(state.raceName);
+        if (raceLabel) {
+            lines.push(`Race: ((BADGE)) ${raceLabel}${state.bloodlineAwakened ? ' (Awakened)' : ''}`);
+        }
+        const forcedRaceLabel = stripHiddenHookComments(state.forcedRaceArc?.raceName);
+        if (forcedRaceLabel) {
+            const causePart = stripHiddenHookComments(state.forcedRaceArc?.cause);
+            lines.push(`Forced Race Arc: ((INFO)) ${forcedRaceLabel}${causePart ? ` · ${causePart}` : ''}`);
+        }
+        const activeFormLabel = stripHiddenHookComments(state.activeFormName);
+        if (activeFormLabel) {
+            lines.push(`Active Form: ((BADGE)) ${activeFormLabel}`);
+        }
+    }
 
     // Forced class arc banner if active
     if (state.forcedArc?.className) {
@@ -151,16 +232,43 @@ export function buildClassSystemMemoBlock(state, registry = null, options = {}) 
         }
     }
 
-    // Permanent Mastered Capstones & bounded cumulative bonuses
-    if (loadout.masteredClasses.length) {
-        const capText = loadout.masteredClasses
-            .map(entry => (entry.capstoneName ? `${entry.name}: ${entry.capstoneName}` : entry.name))
-            .join('; ');
-        lines.push(`Mastered Capstones: ((INFO)) ${capText}`);
+    // Lineage Goal progress + checklist (never includes hidden `hooks`)
+    if (includeRaces && state.raceAmbition?.targetName) {
+        const raceSteps = Array.isArray(state.raceAmbition.steps) ? state.raceAmbition.steps : [];
+        const doneCount = raceSteps.filter(step => step.done).length;
+        const totalCount = raceSteps.length;
+        const statusLabel = formatAmbitionStatusLabel(state.raceAmbition.status);
+        const lineageTarget = stripHiddenHookComments(state.raceAmbition.targetName);
+        if (lineageTarget) {
+            lines.push(`Lineage Goal: ${lineageTarget} — Progress: ((PROGRESS)) ${doneCount}/${totalCount} (${statusLabel})`);
+            for (const step of raceSteps) {
+                const mark = step.done ? '✓' : '○';
+                const stepLabel = stripHiddenHookComments(step.label);
+                if (stepLabel) {
+                    lines.push(`((OBJ)) ${mark} ${stepLabel}`);
+                }
+            }
+            if (state.raceAmbition.status === 'blocked') {
+                const blockedReason = stripHiddenHookComments(state.raceAmbition.blockedReason) || 'Needs an alternate path';
+                lines.push(`Lineage Goal Note: ((INFO)) Blocked — ${blockedReason}`);
+            }
+        }
     }
-    const bonusText = formatBonusesSummary(loadout.bonuses);
-    if (bonusText) {
-        lines.push(`Mastery Bonuses: ((INFO)) ${bonusText}`);
+
+    if (hasClass) {
+        const loadout = computeActiveClassLoadout(state, registry);
+
+        // Permanent Mastered Capstones & bounded cumulative bonuses
+        if (loadout.masteredClasses.length) {
+            const capText = loadout.masteredClasses
+                .map(entry => (entry.capstoneName ? `${entry.name}: ${entry.capstoneName}` : entry.name))
+                .join('; ');
+            lines.push(`Mastered Capstones: ((INFO)) ${capText}`);
+        }
+        const bonusText = formatBonusesSummary(loadout.bonuses);
+        if (bonusText) {
+            lines.push(`Mastery Bonuses: ((INFO)) ${bonusText}`);
+        }
     }
 
     // Living Roster: Promotions, Hybrids, Discoverables
@@ -177,6 +285,21 @@ export function buildClassSystemMemoBlock(state, registry = null, options = {}) 
     const discoverables = (state.roster?.discoverables || []).filter(item => item && item.status !== 'lost');
     if (discoverables.length) {
         lines.push(`Discoverable Classes: ${discoverables.map(item => formatRosterOption(item, false)).join('; ')}`);
+    }
+
+    // Living Race Roster: Evolutions & Transformations
+    if (includeEvolutions) {
+        const evolutions = (state.raceRoster?.evolutions || []).filter(item => item && item.status !== 'lost');
+        if (evolutions.length) {
+            lines.push(`Evolutions: ${evolutions.map(formatEvolutionMemoOption).join('; ')}`);
+        }
+    }
+
+    if (includeTransformations) {
+        const transformations = (state.raceRoster?.transformations || []).filter(item => item && item.status !== 'lost');
+        if (transformations.length) {
+            lines.push(`Transformations: ${transformations.map(item => formatTransformationMemoOption(item, state)).join('; ')}`);
+        }
     }
 
     // Switchable Past Classes (all history entries except active)
@@ -200,7 +323,7 @@ export function buildClassSystemMemoBlock(state, registry = null, options = {}) 
             ? state.companions
             : (typeof state.companions === 'object' ? Object.values(state.companions) : []);
         const companionSummaries = rawCompanions
-            .map(formatCompanionMemoSummary)
+            .map(comp => formatCompanionMemoSummary(comp, { includeRaces }))
             .filter(Boolean);
         if (companionSummaries.length) {
             lines.push(`Companions: ${companionSummaries.join('; ')}`);
@@ -617,3 +740,263 @@ export function syncCompanionClassHeaderInPartyMemo(memo, companionName, newClas
     const rebuiltBody = parts.join('');
     return memo.replace(PARTY_BLOCK_RX, (_, openTag, _oldBody, closeTag) => `${openTag}${rebuiltBody}${closeTag}`);
 }
+
+const EXPLICIT_SPECIES_LINE_RX = /^(\s*(?:[-*+•]\s*)?(?:\*\*|__)?(?:Species|Race)(?:\*\*|__)?\s*[:|=]\s*(?:\(\([^)]*\)\)\s*)?)([^|\r\n;]*?)(\s*(?:[|;].*)?)$/i;
+const INLINE_SPECIES_SEGMENT_RX = /((?:\||;)\s*(?:\*\*|__)?(?:Species|Race)(?:\*\*|__)?\s*[:|=]\s*(?:\(\([^)]*\)\)\s*)?)([^|\r\n;]*?)(\s*(?:[|;].*)?)$/i;
+const PREFIXED_INLINE_SPECIES_RX = /^(\s*(?:[-*+•]\s*)?[^:\n(|]{1,60}?\s*(?::|\||—)\s*(?:\*\*|__)?(?:Species|Race)(?:\*\*|__)?\s*[:|=]\s*(?:\(\([^)]*\)\)\s*)?)([^|\r\n;]*?)(\s*(?:[|;].*)?)$/i;
+const PLAIN_HP_HEADER_RX = /^(?:[-*+•]\s*)?([^(:\[\n]{2,60}?)\s*:\s*\d+\s*\/\s*\d+\s*HP\b/i;
+
+function replaceSpeciesInExplicitLine(line, nextRace) {
+    if (!line || !line.trim()) return { matched: false, line };
+
+    let match = line.match(EXPLICIT_SPECIES_LINE_RX);
+    if (match) {
+        const updated = `${match[1]}${nextRace}${match[3]}`;
+        return { matched: true, line: updated };
+    }
+
+    match = line.match(INLINE_SPECIES_SEGMENT_RX);
+    if (match) {
+        const updated = line.slice(0, match.index) + `${match[1]}${nextRace}${match[3]}`;
+        return { matched: true, line: updated };
+    }
+
+    match = line.match(PREFIXED_INLINE_SPECIES_RX);
+    if (match) {
+        const updated = `${match[1]}${nextRace}${match[3]}`;
+        return { matched: true, line: updated };
+    }
+
+    return { matched: false, line };
+}
+
+function replaceRaceInHeaderParen(insideParen, nextRace) {
+    const raw = String(insideParen || '').trim();
+    if (!raw) return insideParen;
+
+    const commaParts = raw.split(',').map(part => part.trim());
+    const tokenizedParts = commaParts.map(part => part.split(/(\s*\/\s*)/));
+
+    const nonLevelLeaves = [];
+    for (let cIdx = 0; cIdx < tokenizedParts.length; cIdx += 1) {
+        const tokens = tokenizedParts[cIdx];
+        for (let tIdx = 0; tIdx < tokens.length; tIdx += 2) {
+            const seg = tokens[tIdx].trim();
+            if (!seg || LEVEL_SEGMENT_RX.test(seg)) continue;
+            nonLevelLeaves.push({ cIdx, tIdx, text: seg });
+        }
+    }
+
+    // Require >= 2 non-level segments (e.g. "OldRace, Class" or "OldRace / Class");
+    // never alter class-only single-segment headers such as "Paladin" or "Paladin, Level 3".
+    if (nonLevelLeaves.length < 2) {
+        return insideParen;
+    }
+
+    const firstLeaf = nonLevelLeaves[0];
+    tokenizedParts[firstLeaf.cIdx][firstLeaf.tIdx] = replaceClassSegmentText(firstLeaf.text, nextRace);
+    return tokenizedParts.map(tokens => tokens.join('')).filter(Boolean).join(', ');
+}
+
+/**
+ * Deterministically synchronize a character's species/race in a State Memo:
+ * - When `isPc === true`, updates `Species: <Old>` / `Race: <Old>` inside `[CHARACTER]`,
+ *   or falls back to a multi-part header `Name (OldRace, Class):` / `Name (OldRace / Class):`
+ *   while preserving Class and Level. Never alters single-segment class headers like `Aria (Paladin):`.
+ * - When `isPc === false`, updates `Species: <Old>` / `Race: <Old>` under `characterName`'s entry
+ *   inside `[PARTY]`, or falls back to `characterName`'s multi-part `(OldRace, Class)` header.
+ *
+ * @param {string} memo
+ * @param {string} characterName
+ * @param {string} newRaceName
+ * @param {boolean} [isPc=true]
+ * @returns {string}
+ */
+export function syncSpeciesInMemo(memo, characterName, newRaceName, isPc = true) {
+    const nextRace = cleanText(newRaceName);
+    if (!nextRace || typeof memo !== 'string' || !memo) {
+        return memo;
+    }
+
+    const pcFlag = typeof isPc === 'object' && isPc !== null
+        ? isPc.isPc === true
+        : isPc === true;
+
+    if (pcFlag) {
+        const charMatch = memo.match(CHARACTER_BLOCK_RX);
+        if (!charMatch) return memo;
+
+        const body = charMatch[2];
+        const parts = body.split(/(\r?\n)/);
+        let explicitMatched = false;
+        let changed = false;
+
+        for (let idx = 0; idx < parts.length; idx += 2) {
+            const res = replaceSpeciesInExplicitLine(parts[idx], nextRace);
+            if (res.matched) {
+                explicitMatched = true;
+                if (res.line !== parts[idx]) {
+                    parts[idx] = res.line;
+                    changed = true;
+                }
+                break;
+            }
+        }
+
+        if (!explicitMatched) {
+            for (let idx = 0; idx < parts.length; idx += 2) {
+                const line = parts[idx];
+                if (!line || !line.trim()) continue;
+                const bounds = findFirstSingleParenGroup(line);
+                if (bounds) {
+                    const beforeParen = stripHeaderLineDecorations(line.slice(0, bounds.openIdx));
+                    const insideParen = line.slice(bounds.openIdx + 1, bounds.closeIdx);
+                    const afterParen = line.slice(bounds.closeIdx + 1);
+                    if (beforeParen
+                        && !NON_CHARACTER_HEADER_RX.test(beforeParen)
+                        && /^\s*(?::|,|$|\(\(|<\/?[a-z][^>]*>|—|\||[-–]\s)/i.test(afterParen)) {
+                        const updatedInside = replaceRaceInHeaderParen(insideParen, nextRace);
+                        if (updatedInside !== insideParen) {
+                            parts[idx] = `${line.slice(0, bounds.openIdx + 1)}${updatedInside}${line.slice(bounds.closeIdx)}`;
+                            changed = true;
+                        }
+                    }
+                }
+                break;
+            }
+        }
+
+        if (!changed) return memo;
+        const rebuiltBody = parts.join('');
+        return memo.replace(CHARACTER_BLOCK_RX, (_, openTag, _oldBody, closeTag) => `${openTag}${rebuiltBody}${closeTag}`);
+    }
+
+    const targetName = cleanText(characterName);
+    if (!targetName) return memo;
+
+    const partyMatch = memo.match(PARTY_BLOCK_RX);
+    if (!partyMatch) return memo;
+
+    const targetLower = targetName.toLowerCase();
+    const targetKey = normalizeSkillKey(targetName);
+    const matchesTarget = (rawCandidate) => {
+        const cleaned = stripHeaderLineDecorations(rawCandidate);
+        if (!cleaned || NON_CHARACTER_HEADER_RX.test(cleaned)) return false;
+        if (cleaned.toLowerCase() === targetLower) return true;
+        return Boolean(targetKey && normalizeSkillKey(cleaned) === targetKey);
+    };
+
+    const body = partyMatch[2];
+    const parts = body.split(/(\r?\n)/);
+    let inTargetEntry = false;
+    let explicitMatched = false;
+    let targetParenIdx = -1;
+    let targetParenBounds = null;
+    let changed = false;
+
+    for (let idx = 0; idx < parts.length; idx += 2) {
+        const line = parts[idx];
+        if (!line || !line.trim()) {
+            inTargetEntry = false;
+            continue;
+        }
+
+        const nameLineMatch = line.match(/^(?:[-*+•]\s*)?Name\s*:\s*([^\n|]+)/i);
+        if (nameLineMatch && nameLineMatch[1]) {
+            inTargetEntry = matchesTarget(nameLineMatch[1]);
+            if (inTargetEntry) {
+                const res = replaceSpeciesInExplicitLine(line, nextRace);
+                if (res.matched) {
+                    explicitMatched = true;
+                    if (res.line !== line) {
+                        parts[idx] = res.line;
+                        changed = true;
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+
+        const bounds = findFirstSingleParenGroup(line);
+        if (bounds) {
+            const beforeParen = stripHeaderLineDecorations(line.slice(0, bounds.openIdx));
+            const afterParen = line.slice(bounds.closeIdx + 1);
+            if (beforeParen
+                && !NON_CHARACTER_HEADER_RX.test(beforeParen)
+                && /^\s*(?::|,|$|\(\(|<\/?[a-z][^>]*>|—|\||[-–]\s)/i.test(afterParen)) {
+                inTargetEntry = matchesTarget(beforeParen);
+                if (inTargetEntry) {
+                    if (targetParenIdx === -1) {
+                        targetParenIdx = idx;
+                        targetParenBounds = bounds;
+                    }
+                    const res = replaceSpeciesInExplicitLine(line, nextRace);
+                    if (res.matched) {
+                        explicitMatched = true;
+                        if (res.line !== line) {
+                            parts[idx] = res.line;
+                            changed = true;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+
+        const prefixedMatch = line.match(PREFIXED_INLINE_SPECIES_RX);
+        if (prefixedMatch) {
+            const headName = stripHeaderLineDecorations(line.split(/[:|—]/)[0]);
+            if (headName && !NON_CHARACTER_HEADER_RX.test(headName)) {
+                inTargetEntry = matchesTarget(headName);
+                if (inTargetEntry) {
+                    const res = replaceSpeciesInExplicitLine(line, nextRace);
+                    if (res.matched) {
+                        explicitMatched = true;
+                        if (res.line !== line) {
+                            parts[idx] = res.line;
+                            changed = true;
+                        }
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+
+        const plainHpMatch = line.match(PLAIN_HP_HEADER_RX);
+        if (plainHpMatch && plainHpMatch[1] && !NON_CHARACTER_HEADER_RX.test(stripHeaderLineDecorations(plainHpMatch[1]))) {
+            inTargetEntry = matchesTarget(plainHpMatch[1]);
+            continue;
+        }
+
+        if (inTargetEntry) {
+            const res = replaceSpeciesInExplicitLine(line, nextRace);
+            if (res.matched) {
+                explicitMatched = true;
+                if (res.line !== line) {
+                    parts[idx] = res.line;
+                    changed = true;
+                }
+                break;
+            }
+        }
+    }
+
+    if (!explicitMatched && targetParenIdx !== -1 && targetParenBounds) {
+        const line = parts[targetParenIdx];
+        const insideParen = line.slice(targetParenBounds.openIdx + 1, targetParenBounds.closeIdx);
+        const updatedInside = replaceRaceInHeaderParen(insideParen, nextRace);
+        if (updatedInside !== insideParen) {
+            parts[targetParenIdx] = `${line.slice(0, targetParenBounds.openIdx + 1)}${updatedInside}${line.slice(targetParenBounds.closeIdx)}`;
+            changed = true;
+        }
+    }
+
+    if (!changed) return memo;
+
+    const rebuiltBody = parts.join('');
+    return memo.replace(PARTY_BLOCK_RX, (_, openTag, _oldBody, closeTag) => `${openTag}${rebuiltBody}${closeTag}`);
+}
+

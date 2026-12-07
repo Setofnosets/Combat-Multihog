@@ -4,21 +4,29 @@ const { sendStateRequest } = vi.hoisted(() => ({ sendStateRequest: vi.fn() }));
 vi.mock('../llm-client.js', () => ({ sendStateRequest }));
 
 import {
+    MAX_REGISTRY_RACES,
     buildSkillCatalog,
     canonicalizeSpecialEffects,
     createEmptySkillRegistry,
+    deleteSkillRace,
     findSkillClass,
+    findSkillForm,
+    findSkillRace,
     findSkillRegistryEntry,
     mergeSkillRegistries,
     normalizeSkillClass,
+    normalizeSkillForm,
+    normalizeSkillRace,
     normalizeSkillRegistry,
     registerSkillsFromUnits,
     rememberPassiveResolution,
     rememberSpecialResolution,
     upsertSkillClass,
+    upsertSkillForm,
+    upsertSkillRace,
     upsertSkillRegistryEntry,
 } from '../src/features/skill-registry/skill-registry.js';
-import { resolveAgentEncounterPassives, resolvePassiveRecipeWithAgent, resolvePassiveSkillWithAgent, resolveSpecialSource, normalizeEncounterPayload, runAgentTurn } from '../src/features/tactical-combat/tactical-combat-agent.js';
+import { buildEncounterRequestPayload, resolveAgentEncounterPassives, resolvePassiveRecipeWithAgent, resolvePassiveSkillWithAgent, resolveSpecialSource, normalizeEncounterPayload, runAgentTurn } from '../src/features/tactical-combat/tactical-combat-agent.js';
 import { isPassiveRecipePending, PASSIVE_ACTION_LIST, PASSIVE_ATTACK_LIST, PASSIVE_EVENTS, PASSIVE_EVENT_LIST, PASSIVE_LIMIT_LIST } from '../src/features/tactical-combat/tactical-combat-passives.js';
 import {
     buildEncounterFromContext,
@@ -26,10 +34,12 @@ import {
     mergeAgentEncounterPassives,
 } from '../src/features/tactical-combat/tactical-combat-context.js';
 import {
+    applySpecialEffects,
     createEncounterState,
     getUnitById,
     prepareSpecialAction,
     resolveEffectTemplate,
+    restoreCombatScopedState,
 } from '../src/features/tactical-combat/tactical-combat-engine.js';
 
 function makeState() {
@@ -951,4 +961,269 @@ describe('enriched class card schema', () => {
         expect(upgraded.classes.knight.unlocks.mastered.skill.name).toBe('Aegis of the Realm');
     });
 });
+
+describe('race card schema and CRUD', () => {
+    it('normalizes minimal and compiled Race Cards with innate skills, awakening, traits, and race owners', () => {
+        expect(MAX_REGISTRY_RACES).toBe(80);
+        const minimal = normalizeSkillRace({ name: 'High Elf' });
+        expect(minimal).toMatchObject({
+            id: 'high-elf',
+            name: 'High Elf',
+            kind: 'base',
+            parents: [],
+            lewdCompatible: false,
+            traits: { summary: '', affinities: [], weaknesses: [] },
+            innateSkills: [],
+            bonus: null,
+            awakened: null,
+            evolutionSeeds: [],
+            compiled: false,
+            skillIds: [],
+        });
+
+        const compiled = normalizeSkillRace({
+            name: 'Moon-Fey Hybrid',
+            brief: 'Starlit sylvan bloodline attuned to lunar tides.',
+            kind: 'hybrid',
+            parents: ['High Elf', 'Moon Fey'],
+            lewdCompatible: true,
+            source: 'compiler',
+            traits: {
+                summary: 'Keen nightvision and silvered grace.',
+                affinities: ['Arcane', 'Moonlight'],
+                weaknesses: ['Cold Iron'],
+            },
+            innateSkills: [
+                { name: 'Starlight Step', kind: 'special', range: 4, maxUses: 2 },
+                { name: 'Fey Glamour', brief: 'Passive: advantage on social charm.', passive: true },
+            ],
+            bonus: { type: 'save', target: 'willpower', value: 1 },
+            awakened: {
+                minLevel: 6,
+                skill: { name: 'Lunar Eclipse', kind: 'attack', damage: '3d8', range: 6, maxUses: 1 },
+                trigger: 'Stand beneath a blood moon.',
+            },
+            evolutionSeeds: [
+                { name: 'Archfey Ascendant', condition: 'Awaken Lunar Eclipse and claim a courtly throne.', brief: 'Sovereign fey.' },
+            ],
+            tags: ['fey', 'nocturnal'],
+            owners: [{ type: 'race', name: 'Moon-Fey Hybrid' }, { type: 'character', name: 'Aria' }],
+        });
+
+        expect(compiled).toMatchObject({
+            id: 'moon-fey-hybrid',
+            name: 'Moon-Fey Hybrid',
+            kind: 'hybrid',
+            parents: ['High Elf', 'Moon Fey'],
+            lewdCompatible: true,
+            compiled: true,
+            traits: {
+                summary: 'Keen nightvision and silvered grace.',
+                affinities: ['Arcane', 'Moonlight'],
+                weaknesses: ['Cold Iron'],
+            },
+            bonus: { type: 'save', target: 'will', value: 1 },
+        });
+        expect(compiled.innateSkills).toHaveLength(2);
+        expect(compiled.innateSkills[1].mechanics.passive).toBe(true);
+        expect(compiled.awakened).toMatchObject({
+            minLevel: 6,
+            awakeningTrigger: 'Stand beneath a blood moon.',
+        });
+        expect(compiled.awakened.skill.name).toBe('Lunar Eclipse');
+        expect(compiled.skillIds).toEqual(expect.arrayContaining(['Starlight Step', 'Fey Glamour', 'Lunar Eclipse']));
+        expect(compiled.owners).toEqual([
+            { type: 'race', name: 'Moon-Fey Hybrid' },
+            { type: 'character', name: 'Aria' },
+        ]);
+    });
+
+    it('upserts, finds, merges, and deletes Race Cards without downgrading compiled entries', () => {
+        const settings = makeSettings();
+        const created = upsertSkillRace(settings, {
+            name: 'Lamia',
+            brief: 'Serpentine lower body with hypnotic poise.',
+            kind: 'base',
+            compiled: true,
+            source: 'compiler',
+            traits: { summary: 'Constricting coils.', affinities: ['Heat'], weaknesses: ['Frost'] },
+            innateSkills: [{ name: 'Coil Crush', kind: 'attack', damage: '1d10', range: 1, maxUses: 2 }],
+            awakened: { minLevel: 5, skill: { name: 'Siren Gaze', kind: 'special', range: 4 }, awakeningTrigger: 'Dominate a strong foe.' },
+            owners: [{ type: 'character', name: 'Vesper' }],
+        });
+        expect(created.created).toBe(true);
+        expect(findSkillRace(settings, 'lamia')?.compiled).toBe(true);
+
+        // Uncompiled skeleton does not downgrade compiled race.
+        upsertSkillRace(settings, {
+            name: 'Lamia',
+            skillIds: ['Tail Sweep'],
+            compiled: false,
+            source: 'memo',
+            owners: [{ type: 'character', name: 'Nyx' }],
+        });
+        const after = findSkillRace(settings, 'Lamia');
+        expect(after.compiled).toBe(true);
+        expect(after.traits.affinities).toEqual(['Heat']);
+        expect(after.skillIds).toContain('Tail Sweep');
+        expect(after.owners.map(o => o.name)).toEqual(expect.arrayContaining(['Vesper', 'Nyx']));
+
+        // Round-trips through normalizeSkillRegistry and mergeSkillRegistries.
+        const roundTripped = normalizeSkillRegistry(JSON.stringify(settings.skillRegistry));
+        expect(roundTripped.ok).toBe(true);
+        expect(roundTripped.registry.races.lamia.awakened.skill.name).toBe('Siren Gaze');
+
+        const secondary = createEmptySkillRegistry();
+        upsertSkillRace(secondary, { name: 'Lamia', skillIds: ['Shed Skin'], compiled: false, source: 'memo' });
+        const merged = mergeSkillRegistries(secondary, settings.skillRegistry);
+        expect(merged.races.lamia.compiled).toBe(true);
+        expect(merged.races.lamia.skillIds).toContain('Shed Skin');
+        expect(merged.races.lamia.innateSkills[0].name).toBe('Coil Crush');
+
+        expect(deleteSkillRace(settings, 'Lamia')).toBe(true);
+        expect(findSkillRace(settings, 'Lamia')).toBeNull();
+        expect(deleteSkillRace(settings, 'Lamia')).toBe(false);
+    });
+});
+
+describe('additive aspect and full-shift transformation forms', () => {
+    it('preserves skills on additive aspect forms (replaceSkills === false) and supports findSkillForm/upsertSkillForm', () => {
+        const additive = normalizeSkillForm({
+            name: 'Wolf Aspect',
+            brief: 'Manifest lupine fangs and heightened senses.',
+            condition: 'When moonlit fury rises.',
+            lewdCompatible: true,
+            source: 'compiler',
+            tags: ['aspect', 'beast'],
+            statNotes: '+2 speed, keen scent',
+            replaceSkills: false,
+            skills: [{ name: 'Lupine Bite', kind: 'attack', damage: '1d8+2', range: 1 }],
+            rounds: 4,
+        });
+        expect(additive).toMatchObject({
+            id: 'wolf-aspect',
+            name: 'Wolf Aspect',
+            brief: 'Manifest lupine fangs and heightened senses.',
+            condition: 'When moonlit fury rises.',
+            lewdCompatible: true,
+            compiled: true,
+            tags: ['aspect', 'beast'],
+            statNotes: '+2 speed, keen scent',
+            replaceSkills: false,
+        });
+        expect(additive.skills).toHaveLength(1);
+        expect(additive.skills[0].name).toBe('Lupine Bite');
+
+        // Default behavior when replaceSkills is omitted and skills array is given remains true.
+        const fullShift = normalizeSkillForm({
+            name: 'Wyvern Shift',
+            skills: [{ name: 'Tail Sting', kind: 'attack', damage: '2d6' }],
+        });
+        expect(fullShift.replaceSkills).toBe(true);
+        expect(fullShift.skills).toHaveLength(1);
+
+        const settings = makeSettings();
+        const upserted = upsertSkillForm(settings, additive);
+        expect(upserted.created).toBe(true);
+        expect(findSkillForm(settings, 'wolf-aspect')?.skills[0].name).toBe('Lupine Bite');
+        expect(findSkillForm(settings, 'WOLF ASPECT')?.replaceSkills).toBe(false);
+
+        // Uncompiled update does not strip compiled metadata or additive skills.
+        upsertSkillForm(settings, { name: 'Wolf Aspect', compiled: false, source: 'memo', owners: [{ type: 'race', name: 'Werewolf' }] });
+        const reloaded = findSkillForm(settings, 'Wolf Aspect');
+        expect(reloaded.compiled).toBe(true);
+        expect(reloaded.replaceSkills).toBe(false);
+        expect(reloaded.skills[0].name).toBe('Lupine Bite');
+        expect(reloaded.owners).toEqual([{ type: 'race', name: 'Werewolf' }]);
+    });
+
+    it('appends deduplicated additive form skills onto target.skills and restores originalSkills on revert', () => {
+        const state = makeState();
+        const caster = getUnitById(state, 'pc-1');
+        caster.skills = [
+            { id: 'skill-slash', name: 'Slash', kind: 'attack', damage: '1d8', range: 1, maxUses: 0, unlimited: true },
+            { id: 'skill-lupine-bite', name: 'Lupine Bite', kind: 'attack', damage: '1d6', range: 1, maxUses: 1, uses: 1 },
+            { id: 'wolf-aspect', name: 'Wolf Aspect', kind: 'special', target: 'self', range: 0, maxUses: 2, uses: 2 },
+        ];
+        const expanded = resolveEffectTemplate([
+            { type: 'transform', target: '$caster', formId: 'wolf-aspect', rounds: 3 },
+        ], {
+            casterId: 'pc-1',
+            targetId: 'pc-1',
+            forms: {
+                'wolf-aspect': {
+                    id: 'wolf-aspect',
+                    name: 'Wolf Aspect',
+                    ac: 15,
+                    replaceSkills: false,
+                    skills: [
+                        { name: ' lupine bite ', kind: 'attack', damage: '1d8+2', range: 1 },
+                        { name: 'Moonlit Howl', kind: 'buff', acBonus: 2, range: 0, maxUses: 2 },
+                    ],
+                    duration: { rounds: 3, permanent: false },
+                },
+            },
+        });
+        expect(expanded[0].replaceSkills).toBe(false);
+        expect(expanded[0].skills).toHaveLength(2);
+
+        const applied = applySpecialEffects(state, expanded, { casterId: 'pc-1', skillId: 'wolf-aspect' });
+        expect(applied.applied).toHaveLength(1);
+        expect(caster.skills.map(s => s.name)).toEqual(['Slash', 'Lupine Bite', 'Wolf Aspect', 'Moonlit Howl']);
+        const howl = caster.skills.find(s => s.name === 'Moonlit Howl');
+        expect(howl).toMatchObject({ kind: 'buff', acBonus: 2, maxUses: 2, side: 'player' });
+
+        restoreCombatScopedState(state);
+        expect(caster.transform).toBeNull();
+        expect(caster.skills.map(s => s.name)).toEqual(['Slash', 'Lupine Bite', 'Wolf Aspect']);
+        expect(caster.skills.find(s => s.id === 'wolf-aspect')?.uses).toBe(1);
+    });
+
+    it('attaches compact knownRaces and knownForms to encounter payloads when populated and omits them when empty', () => {
+        const emptySettings = makeSettings();
+        const baseContext = { playerUnits: [], allies: [], enemies: [], skillRegistry: emptySettings.skillRegistry };
+        const emptyPayload = buildEncounterRequestPayload(baseContext, emptySettings, { mode: 'tactical' });
+        expect(emptyPayload.knownRaces).toBeUndefined();
+        expect(emptyPayload.knownForms).toBeUndefined();
+
+        upsertSkillRace(emptySettings, {
+            name: 'Moon Fey',
+            brief: 'Luminous sylvan folk.',
+            compiled: true,
+            traits: { summary: 'Nightvision', weaknesses: ['Cold Iron'] },
+            innateSkills: [{ name: 'Starlight Step', kind: 'special', range: 4 }],
+            awakened: { minLevel: 5, skill: { name: 'Lunar Eclipse', kind: 'attack', damage: '3d8' } },
+        });
+        upsertSkillForm(emptySettings, {
+            name: 'Wolf Aspect',
+            brief: 'Manifest lupine fangs.',
+            replaceSkills: false,
+            skills: [{ name: 'Lupine Bite', kind: 'attack', damage: '1d8+2', range: 1 }],
+        });
+
+        for (const mode of ['tactical', 'traditional']) {
+            const payload = buildEncounterRequestPayload(baseContext, emptySettings, { mode });
+            expect(payload.knownRaces).toEqual([
+                {
+                    name: 'Moon Fey',
+                    brief: 'Luminous sylvan folk.',
+                    traits: 'Nightvision',
+                    weaknesses: ['Cold Iron'],
+                    innateSkills: ['Starlight Step'],
+                    awakenedSkill: 'Lunar Eclipse',
+                },
+            ]);
+            expect(payload.knownForms).toEqual([
+                {
+                    id: 'wolf-aspect',
+                    name: 'Wolf Aspect',
+                    replaceSkills: false,
+                    brief: 'Manifest lupine fangs.',
+                    skills: ['Lupine Bite'],
+                },
+            ]);
+        }
+    });
+});
+
 

@@ -3602,10 +3602,13 @@ function applyTransform(state, target, effect) {
     if (!target.transform) {
         target.transform = {
             original: snapshotUnitForm(target),
+            originalSkills: cloneJson(target.skills || []),
             permanent: false,
             appliedAt: Date.now(),
             expiresRound: 0,
         };
+    } else if (!Array.isArray(target.transform.originalSkills)) {
+        target.transform.originalSkills = cloneJson(target.transform.original?.skills || target.skills || []);
     }
     const transform = target.transform;
     transform.permanent = effect.permanent === true;
@@ -3634,10 +3637,29 @@ function applyTransform(state, target, effect) {
     if (effect.willpowerDamage != null) target.willpowerDamage = String(effect.willpowerDamage).slice(0, 40);
     if (effect.attackWillpowerOutcome != null) target.attackWillpowerOutcome = normalizeWillpowerOutcome(effect.attackWillpowerOutcome, target.attackWillpowerOutcome);
     if (Array.isArray(effect.skills)) {
-        target.skills = effect.skills
-            .slice(0, 8)
-            .map((skill, index) => normalizeSkill(skill, index, target.side))
-            .filter(Boolean);
+        if (effect.replaceSkills === false) {
+            if (!Array.isArray(transform.originalSkills)) {
+                transform.originalSkills = cloneJson(target.skills || []);
+            }
+            const existing = Array.isArray(target.skills) ? target.skills : [];
+            const seenNames = new Set(existing.map(skill => String(skill?.name || '').trim().toLowerCase()).filter(Boolean));
+            const hydrated = effect.skills
+                .slice(0, 8)
+                .map((skill, index) => normalizeSkill(skill, existing.length + index, target.side))
+                .filter(skill => {
+                    if (!skill) return false;
+                    const key = String(skill.name || '').trim().toLowerCase();
+                    if (!key || seenNames.has(key)) return false;
+                    seenNames.add(key);
+                    return true;
+                });
+            target.skills = [...existing, ...hydrated];
+        } else {
+            target.skills = effect.skills
+                .slice(0, 8)
+                .map((skill, index) => normalizeSkill(skill, index, target.side))
+                .filter(Boolean);
+        }
     }
     if (Array.isArray(effect.items)) {
         target.items = effect.items
@@ -3668,6 +3690,9 @@ function revertTransform(state, unit, reason = '') {
         if (Object.prototype.hasOwnProperty.call(original, key)) {
             unit[key] = cloneJson(original[key]);
         }
+    }
+    if (Array.isArray(unit.transform.originalSkills)) {
+        unit.skills = cloneJson(unit.transform.originalSkills);
     }
     unit.hp = Math.min(Math.max(0, Number(unit.hp) || 0), Number(unit.maxHp) || 1);
     unit.willpower = Math.min(Math.max(0, Number(unit.willpower) || 0), Number(unit.maxWillpower) || 0);
@@ -4321,7 +4346,11 @@ export function resolveEffectTemplate(effects, ids = {}) {
                 if (form[key] != null && form[key] !== '') expanded[key] = form[key];
             }
             if (form.replaceSkills === true) {
+                expanded.replaceSkills = true;
                 expanded.skills = cloneJson(Array.isArray(form.skills) ? form.skills : []);
+            } else if (Array.isArray(form.skills) && form.skills.length > 0) {
+                expanded.replaceSkills = false;
+                expanded.skills = cloneJson(form.skills);
             }
             if (Array.isArray(form.items) && form.items.length) expanded.items = cloneJson(form.items);
             if (Array.isArray(form.inventory) && form.inventory.length) expanded.inventory = cloneJson(form.inventory);

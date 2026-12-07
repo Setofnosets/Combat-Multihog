@@ -2,9 +2,12 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { getSettings } from '../state-manager.js';
 import {
     createEmptySkillRegistry,
+    deleteSkillRace,
     findSkillClass,
+    findSkillRace,
     findSkillRegistryEntry,
     upsertSkillClass,
+    upsertSkillRace,
     upsertSkillRegistryEntry,
 } from '../src/features/skill-registry/skill-registry.js';
 import {
@@ -233,5 +236,78 @@ describe('skill registry lorebook mirror', () => {
         expect(restored.unlocks.mastered.capstoneTrial).toBe('Protect the household against an ambush.');
         expect(restored.promotionSeeds[0].name).toBe('Royal Battle-Maid');
     });
+
+    it('mirrors Race Cards inside [CORE], round-trips via hydration, and prunes deleted races', async () => {
+        const settings = getSettings();
+        upsertSkillRace(settings, {
+            name: 'kitsune',
+            brief: 'Nine-tailed fox spirit woven from illusion and flame.',
+            kind: 'evolution',
+            parents: ['Foxkin'],
+            lewdCompatible: true,
+            compiled: true,
+            source: 'compiler',
+            traits: {
+                summary: 'Foxfire affinity and shifting tails.',
+                affinities: ['Fire', 'Illusion'],
+                weaknesses: ['Sacred Iron'],
+            },
+            innateSkills: [{ name: 'Foxfire Wisp', kind: 'attack', damage: '2d6', range: 5, maxUses: 3 }],
+            bonus: { type: 'skill', target: 'Deception', value: 2 },
+            awakened: {
+                minLevel: 7,
+                skill: { name: 'Ninefold Mirage', brief: 'Passive: mirrors deflect first strike.', passive: true },
+                awakeningTrigger: 'Sprout the ninth tail under a solstice moon.',
+            },
+            evolutionSeeds: [{ name: 'Celestial Kitsune', condition: 'Master all nine tails.' }],
+            owners: [{ type: 'character', name: 'Tamamo' }],
+        });
+
+        await mirrorSkillRegistryToLorebook(settings, { chatId: 'vitest-chat' });
+        const raceEntry = Object.values(savedBook.entries).find(entry => entry.comment === 'Race: kitsune');
+        expect(raceEntry).toBeTruthy();
+        expect(raceEntry.key).toEqual(['kitsune', 'Race: kitsune']);
+        expect(raceEntry.content).toContain('[CORE]');
+        expect(raceEntry.content).toContain('Type: race');
+        expect(raceEntry.content).toContain('Kind: evolution');
+        expect(raceEntry.content).toContain('Parents: Foxkin');
+        expect(raceEntry.content).toContain('Lewd-Compatible: yes');
+        expect(raceEntry.content).toContain('Brief: Nine-tailed fox spirit');
+        expect(raceEntry.content).toContain('Traits: Foxfire affinity and shifting tails.');
+        expect(raceEntry.content).toContain('Affinities: Fire, Illusion');
+        expect(raceEntry.content).toContain('Weaknesses: Sacred Iron');
+        expect(raceEntry.content).toContain('Innate Skills:');
+        expect(raceEntry.content).toContain('- Foxfire Wisp');
+        expect(raceEntry.content).toContain('Bonus: +2 Deception');
+        expect(raceEntry.content).toContain('Bloodline Awakening: Lv 7: Ninefold Mirage');
+        expect(raceEntry.content).toContain('Evolution Paths: Celestial Kitsune');
+        expect(raceEntry.content).toContain('Owners: Tamamo');
+        expect(raceEntry.content).toContain('[/CORE]');
+        expect(raceEntry.extensions.multihogRace.compiled).toBe(true);
+
+        // Hydrate into a registry containing an uncompiled skeleton to verify upgrade + round-trip.
+        settings.skillRegistry = createEmptySkillRegistry();
+        upsertSkillRace(settings, { name: 'kitsune', skillIds: ['Foxfire Wisp'], compiled: false, source: 'memo' });
+        const hydratedCount = await hydrateSkillRegistryFromLorebook(settings, { chatId: 'vitest-chat' });
+        expect(hydratedCount).toBe(1);
+
+        const restored = findSkillRace(settings, 'kitsune');
+        expect(restored).toMatchObject({
+            name: 'kitsune',
+            kind: 'evolution',
+            parents: ['Foxkin'],
+            lewdCompatible: true,
+            compiled: true,
+            bonus: { type: 'skill', target: 'Deception', value: 2 },
+        });
+        expect(restored.awakened.skill.name).toBe('Ninefold Mirage');
+        expect(restored.evolutionSeeds[0].name).toBe('Celestial Kitsune');
+
+        // Delete from registry and verify pruning removes the managed Race mirror entry.
+        expect(deleteSkillRace(settings, 'kitsune')).toBe(true);
+        await mirrorSkillRegistryToLorebook(settings, { chatId: 'vitest-chat' });
+        expect(Object.values(savedBook.entries).some(entry => entry.comment === 'Race: kitsune')).toBe(false);
+    });
 });
+
 

@@ -1,12 +1,12 @@
 /**
  * class-system-annotations.js — deterministic parser for inline GM narrative
- * annotations used by the Dynamic Class System.
+ * annotations used by the Dynamic Class System and Race / Lineage System.
  *
  * Extracts all annotation event types in exact order of appearance while
  * tolerating italic wrappers, arrow variants (`→`, `->`, `=>`), dash variants
  * (`—`, `–`, `-`), optional `[CharName]` target tags, `[step-id]` tokens,
- * hidden HTML comment ambition hooks (`<!-- Ambition hook: ... -->`), and
- * minor punctuation differences.
+ * hidden HTML comment ambition/lineage hooks (`<!-- Ambition hook: ... -->`,
+ * `<!-- Lineage hook: ... -->`), and minor punctuation differences.
  */
 
 import {
@@ -280,13 +280,57 @@ function parseAmbitionHookAnnotations(body, span) {
     return null;
 }
 
+function parseLineageHookAnnotations(body, span) {
+    // Lineage hook closed:
+    // <!-- Lineage hook closed [Char]: <Target> [<step-id>] — <reason> -->
+    let match = body.match(/^(?:lineage|race\s+ambition|evolution)\s+hook\s+(?:closed|resolved|retired|expired|dismissed|dropped)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawHead, detail } = splitNameAndDetail(match[2], ['reason', 'lead', 'hook', 'summary']);
+        const { className: targetName, stepId } = extractStepIdFromTarget(rawHead);
+        if (detail || stepId) {
+            return {
+                type: 'lineage_hook_closed',
+                targetCharacter,
+                targetName,
+                stepId,
+                summary: detail,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // Lineage hook planted:
+    // <!-- Lineage hook [Char]: <Target> [<step-id>] — <summary> -->
+    match = body.match(/^(?:lineage|race\s+ambition|evolution)\s+hook(?:\s+planted)?(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawHead, detail } = splitNameAndDetail(match[2], ['lead', 'hook', 'note', 'summary', 'detail']);
+        const { className: targetName, stepId } = extractStepIdFromTarget(rawHead);
+        if (detail) {
+            return {
+                type: 'lineage_hook',
+                targetCharacter,
+                targetName,
+                stepId,
+                summary: detail,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    return null;
+}
+
 function parseSingleAnnotation(span) {
     const body = clean(span.inner);
     if (!body) return null;
 
-    // HTML comments only parse ambition_hook and ambition_hook_closed.
+    // HTML comments only parse ambition/lineage hook and hook-closed tags.
     if (span.source === 'comment') {
-        return parseAmbitionHookAnnotations(body, span);
+        return parseAmbitionHookAnnotations(body, span) || parseLineageHookAnnotations(body, span);
     }
 
     // 1. Mastery progress:
@@ -618,8 +662,357 @@ function parseSingleAnnotation(span) {
         }
     }
 
-    // 13. Defensive parenthesized fallback for Ambition hook / Ambition hook closed:
-    return parseAmbitionHookAnnotations(body, span);
+    // 13. Bloodline awakened:
+    // *(Bloodline awakened: <RaceName> — <reason>)* / *(Bloodline awakened [Lyra]: <RaceName>. Reason: <...>)*
+    match = body.match(/^bloodline\s+(?:awakened|awakening)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawRaceName, detail: reason } = splitNameAndDetail(match[2], ['reason', 'cause']);
+        const raceName = sanitizeClassDisplayName(rawRaceName);
+        if (raceName) {
+            return {
+                type: 'bloodline_awakened',
+                targetCharacter,
+                raceName,
+                reason,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 14. Forced race / species change:
+    // *(Forced race change: <OldRace> → <NewRace>. Cause: <...>)*
+    match = body.match(/^forced\s+(?:race\s+change|species\s+change|species\s+transformation|transformation)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+?)\s*(?:→|->|=>)\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const oldRace = sanitizeClassDisplayName(stripTrailingPunctuation(match[2]));
+        const { name: rawNewRace, detail: cause } = splitNameAndDetail(match[3], ['cause', 'reason']);
+        const newRace = sanitizeClassDisplayName(rawNewRace);
+        if (oldRace && newRace) {
+            return {
+                type: 'forced_race_change',
+                targetCharacter,
+                oldRace,
+                newRace,
+                cause,
+                reason: cause,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 15. Race reclaimed / unsealed:
+    // *(Race reclaimed: <RaceName>. Reason: <...>)*
+    match = body.match(/^(?:race|species)\s+(?:reclaimed|unsealed|restored|seal\s+broken)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawRaceName, detail: reason } = splitNameAndDetail(match[2], ['reason', 'cause']);
+        const raceName = sanitizeClassDisplayName(rawRaceName);
+        if (raceName) {
+            return {
+                type: 'race_reclaimed',
+                targetCharacter,
+                raceName,
+                reason,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 16. Race evolution:
+    // *(Race evolution: <OldRace> → <NewRace>. Reason: <...>)*
+    match = body.match(/^(?:race|racial|species)\s+evolution(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+?)\s*(?:→|->|=>)\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const oldRace = sanitizeClassDisplayName(stripTrailingPunctuation(match[2]));
+        const { name: rawNewRace, detail: reason } = splitNameAndDetail(match[3], ['reason', 'cause']);
+        const newRace = sanitizeClassDisplayName(rawNewRace);
+        if (oldRace && newRace) {
+            return {
+                type: 'race_evolution',
+                targetCharacter,
+                oldRace,
+                newRace,
+                reason,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 17. Evolution option revealed:
+    // *(Evolution option revealed: <RaceName>. Condition: <...>)*
+    match = body.match(/^(?:evolution(?:\s+option)?|race\s+evolution(?:\s+option)?)\s+(?:revealed|discovered)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawRaceName, detail: condition } = splitNameAndDetail(
+            match[2],
+            ['condition', 'requirement', 'description'],
+        );
+        const raceName = sanitizeClassDisplayName(rawRaceName);
+        if (raceName) {
+            return {
+                type: 'evolution_revealed',
+                targetCharacter,
+                raceName,
+                condition,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 18. Evolution option ready / unlocked:
+    // *(Evolution option ready: <RaceName>. Reason: <...>)*
+    match = body.match(/^(?:evolution(?:\s+option)?|race\s+evolution(?:\s+option)?)\s+(?:ready|unlocked)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawRaceName, detail: reason } = splitNameAndDetail(match[2], ['reason', 'cause']);
+        const raceName = sanitizeClassDisplayName(rawRaceName);
+        if (raceName) {
+            return {
+                type: 'evolution_ready',
+                targetCharacter,
+                raceName,
+                reason,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 19. Evolution option lost:
+    // *(Evolution option lost: <RaceName>. Reason: <...>)*
+    match = body.match(/^(?:evolution(?:\s+option)?|race\s+evolution(?:\s+option)?)\s+lost(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawRaceName, detail: reason } = splitNameAndDetail(match[2], ['reason', 'cause']);
+        const raceName = sanitizeClassDisplayName(rawRaceName);
+        if (raceName) {
+            return {
+                type: 'evolution_lost',
+                targetCharacter,
+                raceName,
+                reason,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 20. Evolution option updated:
+    // *(Evolution option updated: <RaceName>. New condition: <...>)*
+    match = body.match(/^(?:evolution(?:\s+option)?|race\s+evolution(?:\s+option)?)\s+updated(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawRaceName, detail: condition } = splitNameAndDetail(
+            match[2],
+            ['new condition', 'updated condition', 'condition', 'requirement', 'new description', 'description'],
+        );
+        const raceName = sanitizeClassDisplayName(rawRaceName);
+        if (raceName) {
+            return {
+                type: 'evolution_updated',
+                targetCharacter,
+                raceName,
+                condition,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 21. Transformation discovered:
+    // *(Transformation discovered: <FormName>. Condition: <...>)*
+    match = body.match(/^(?:transformation(?:\s+form)?|form)\s+(?:discovered|revealed)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawFormName, detail: condition } = splitNameAndDetail(
+            match[2],
+            ['condition', 'requirement', 'description'],
+        );
+        const formName = sanitizeClassDisplayName(rawFormName);
+        if (formName) {
+            return {
+                type: 'transformation_discovered',
+                targetCharacter,
+                formName,
+                condition,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 22. Transformation unlocked:
+    // *(Transformation unlocked: <FormName>. Reason: <...>)*
+    match = body.match(/^(?:transformation(?:\s+form)?|form)\s+(?:unlocked|ready)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawFormName, detail: reason } = splitNameAndDetail(match[2], ['reason', 'cause']);
+        const formName = sanitizeClassDisplayName(rawFormName);
+        if (formName) {
+            return {
+                type: 'transformation_unlocked',
+                targetCharacter,
+                formName,
+                reason,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 23. Transformation lost:
+    // *(Transformation lost: <FormName>. Reason: <...>)*
+    match = body.match(/^(?:transformation(?:\s+form)?|form)\s+lost(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawFormName, detail: reason } = splitNameAndDetail(match[2], ['reason', 'cause']);
+        const formName = sanitizeClassDisplayName(rawFormName);
+        if (formName) {
+            return {
+                type: 'transformation_lost',
+                targetCharacter,
+                formName,
+                reason,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 24. Transformation active:
+    // *(Transformation active: <FormName>)*
+    match = body.match(/^(?:transformation(?:\s+form)?|form)\s+(?:active|shifted|activated)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawFormName, detail: reason } = splitNameAndDetail(match[2], ['reason', 'cause']);
+        const formName = sanitizeClassDisplayName(rawFormName);
+        if (formName) {
+            return {
+                type: 'transformation_active',
+                targetCharacter,
+                formName,
+                reason,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 25. Transformation ended:
+    // *(Transformation ended: <FormName>)* / *(Transformation ended)*
+    match = body.match(/^(?:transformation(?:\s+form)?|form)\s+(?:ended|reverted|deactivated)(?:\s*\[\s*([^\]]+?)\s*\])?(?:\s*(?::\s*(.+)|(?:\.|[—–]|\s-\s)\s*(?:(?:reason|cause)\s*:\s*)?(.+)))?$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        let formName = '';
+        let reason = '';
+        if (match[2]) {
+            const split = splitNameAndDetail(match[2], ['reason', 'cause']);
+            formName = sanitizeClassDisplayName(split.name);
+            reason = split.detail;
+        } else if (match[3]) {
+            reason = clean(match[3]);
+        }
+        return {
+            type: 'transformation_ended',
+            targetCharacter,
+            formName,
+            reason,
+            raw: span.raw,
+            index: span.index,
+        };
+    }
+
+    // 26. Lineage ambition set:
+    // *(Lineage ambition set: <Target>)*
+    match = body.match(/^(?:lineage|evolution|race)\s+ambition\s+set(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawTargetName, detail: note } = splitNameAndDetail(match[2], ['note', 'reason']);
+        const targetName = sanitizeClassDisplayName(rawTargetName);
+        if (targetName) {
+            return {
+                type: 'lineage_ambition_set',
+                targetCharacter,
+                targetName,
+                note,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 27. Lineage ambition cleared:
+    // *(Lineage ambition cleared[: <Target>])*
+    match = body.match(/^(?:lineage|evolution|race)\s+ambition\s+cleared(?:\s*\[\s*([^\]]+?)\s*\])?(?:\s*(?::\s*(.+)|(?:\.|[—–]|\s-\s)\s*(?:reason\s*:\s*)?(.+)))?$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        let targetName = '';
+        let reason = '';
+        if (match[2]) {
+            const split = splitNameAndDetail(match[2], ['reason']);
+            targetName = sanitizeClassDisplayName(split.name);
+            reason = split.detail;
+        } else if (match[3]) {
+            reason = clean(match[3]);
+        }
+        return {
+            type: 'lineage_ambition_cleared',
+            targetCharacter,
+            targetName,
+            reason,
+            raw: span.raw,
+            index: span.index,
+        };
+    }
+
+    // 28. Lineage ambition progress:
+    // *(Lineage ambition progress: <Target> [<step-id>]. Milestone: <...>)*
+    match = body.match(/^(?:lineage|evolution|race)\s+ambition\s+progress(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawTargetPart, detail: milestone } = splitNameAndDetail(match[2], ['milestone', 'step', 'progress']);
+        const { className: targetName, stepId } = extractStepIdFromTarget(rawTargetPart);
+        if (targetName || stepId) {
+            return {
+                type: 'lineage_ambition_progress',
+                targetCharacter,
+                targetName,
+                stepId,
+                milestone,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 29. Race / Species set:
+    // *(Race: <RaceName>)* / *(Race [Lyra]: <RaceName>)* / *(Species: <RaceName>)*
+    match = body.match(/^(?:race|species)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const rawRace = stripTrailingPunctuation(stripOuterFormatting(match[2]));
+        if (rawRace && rawRace.length <= 80 && !/(?:→|->|=>)/.test(rawRace)) {
+            const raceName = sanitizeClassDisplayName(rawRace, 80);
+            if (raceName && raceName.length <= 80) {
+                return {
+                    type: 'race_set',
+                    targetCharacter,
+                    raceName,
+                    raw: span.raw,
+                    index: span.index,
+                };
+            }
+        }
+    }
+
+    // 30. Defensive parenthesized fallback for Ambition / Lineage hook & hook closed:
+    return parseAmbitionHookAnnotations(body, span) || parseLineageHookAnnotations(body, span);
 }
 
 /**

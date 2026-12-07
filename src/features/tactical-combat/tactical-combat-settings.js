@@ -147,7 +147,8 @@ function skillRegistryStatus(settings) {
     const noncombat = skills.filter(entry => entry.intent === 'noncombat' || entry.mechanics?.noncombat === true).length;
     const forms = Object.keys(parsed.registry.forms || {}).length;
     const classes = Object.keys(parsed.registry.classes || {}).length;
-    node.textContent = `Valid campaign registry · ${skills.length} skill(s) · ${resolved} resolved special(s)${noncombat ? ` · ${noncombat} non-combat` : ''} · ${forms} form(s) · ${classes} class(es)${conflicts ? ` · ${conflicts} conflict(s)` : ''}.`;
+    const races = Object.keys(parsed.registry.races || {}).length;
+    node.textContent = `Valid campaign registry · ${skills.length} skill(s) · ${resolved} resolved special(s)${noncombat ? ` · ${noncombat} non-combat` : ''} · ${forms} form(s) · ${classes} class(es)${races ? ` · ${races} race(s)` : ''}${conflicts ? ` · ${conflicts} conflict(s)` : ''}.`;
     node.className = `rt-tc-setting-status${conflicts ? ' rt-tc-error' : ' rt-tc-ok'}`;
 }
 

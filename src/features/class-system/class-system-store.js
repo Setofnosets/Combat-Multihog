@@ -14,6 +14,7 @@ import {
     CLASS_SYSTEM_MAX_RECENT_EVENTS,
     CLASS_SYSTEM_MAX_SNAPSHOTS,
     CLASS_SYSTEM_VERSION,
+    RACE_KINDS,
     areClassNamesEquivalent,
     getMasteryTier,
     sanitizeClassDisplayName,
@@ -21,9 +22,21 @@ import {
 import { slugifySkill } from '../skill-registry/skill-registry.js';
 
 const CLASS_KIND_SET = new Set(CLASS_KINDS);
+const RACE_KIND_SET = new Set(RACE_KINDS);
 const ROSTER_STATUS_SET = new Set(['available', 'ready', 'locked', 'formed', 'lost']);
+const EVOLUTION_STATUS_SET = new Set(['available', 'ready', 'lost']);
+const TRANSFORM_STATUS_SET = new Set(['available', 'ready', 'unlocked', 'lost']);
 const AMBITION_STATUS_SET = new Set(['active', 'ready', 'blocked']);
-const AMBITION_KIND_SET = new Set(['promotion', 'hybrid', 'discoverable', 'reclaim', 'custom']);
+const AMBITION_KIND_SET = new Set([
+    'promotion',
+    'hybrid',
+    'discoverable',
+    'reclaim',
+    'evolution',
+    'transformation',
+    'reclaim_race',
+    'custom',
+]);
 const HOOK_STATUS_SET = new Set(['active', 'resolved', 'closed']);
 const COMPANION_ROLE_SET = new Set(['party', 'benched', 'npc']);
 
@@ -285,7 +298,7 @@ function normalizeAmbition(raw) {
         .slice(0, 6);
     return {
         targetName,
-        targetClassId: slugifySkill(raw.targetClassId || targetName, 'class'),
+        targetClassId: slugifySkill(raw.targetClassId || raw.targetRaceId || targetName, 'class'),
         kind: AMBITION_KIND_SET.has(kindRaw) ? kindRaw : 'custom',
         steps,
         hooks: normalizeAmbitionHookList(raw.hooks, CLASS_AMBITION_MAX_GENERAL_HOOKS * 3),
@@ -312,6 +325,303 @@ function normalizeForcedArc(raw) {
     };
 }
 
+export function normalizeRaceHistoryEntry(raw, fallbackId = '') {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const rawName = cleanStr(raw.name || fallbackId, 80);
+    const name = sanitizeClassDisplayName(rawName, 80) || rawName;
+    const raceId = slugifySkill(raw.raceId || fallbackId || name, '');
+    if (!raceId) return null;
+    const kindRaw = cleanStr(raw.kind, 20).toLowerCase();
+    const reclaimLocked = raw.reclaimLocked === true;
+    return {
+        raceId,
+        name: name || raceId,
+        kind: RACE_KIND_SET.has(kindRaw) ? kindRaw : 'base',
+        awakened: raw.awakened === true,
+        reclaimLocked,
+        reclaimSealedBy: reclaimLocked ? slugifySkill(raw.reclaimSealedBy || '', '') : '',
+        reclaimReason: reclaimLocked ? cleanStr(raw.reclaimReason, 240) : '',
+        reclaimUnlocked: reclaimLocked && raw.reclaimUnlocked === true,
+        lastActiveAt: clampInt(raw.lastActiveAt, 0, Number.MAX_SAFE_INTEGER, 0),
+    };
+}
+
+export function normalizeForcedRaceArc(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const rawRaceName = cleanStr(raw.raceName || raw.name, 80);
+    const raceName = sanitizeClassDisplayName(rawRaceName, 80) || rawRaceName;
+    const raceId = slugifySkill(raw.raceId || raceName, '');
+    if (!raceId) return null;
+    const rawPriorName = cleanStr(raw.priorRaceName, 80);
+    const priorRaceName = sanitizeClassDisplayName(rawPriorName, 80) || rawPriorName;
+    return {
+        raceId,
+        raceName: raceName || raceId,
+        priorRaceId: slugifySkill(raw.priorRaceId || priorRaceName, ''),
+        priorRaceName,
+        cause: cleanStr(raw.cause, 240),
+        startedAt: clampInt(raw.startedAt, 0, Number.MAX_SAFE_INTEGER, 0),
+    };
+}
+
+export function normalizeEvolutionRosterItem(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const rawName = cleanStr(raw.name, 80);
+    const name = sanitizeClassDisplayName(rawName, 80) || rawName;
+    if (!name) return null;
+    const rawIdSource = raw.raceId || raw.id || '';
+    const rawRaceId = rawIdSource ? slugifySkill(rawIdSource, '') : '';
+    const rawNameSlug = slugifySkill(rawName, '');
+    const cleanSlug = slugifySkill(name, 'race');
+    const raceId = (!rawRaceId || rawRaceId === rawNameSlug)
+        ? cleanSlug
+        : slugifySkill(sanitizeClassDisplayName(rawIdSource, 80) || rawIdSource, 'race');
+    const statusRaw = cleanStr(raw.status, 20).toLowerCase();
+    const parents = Array.isArray(raw.parents)
+        ? [...new Set(raw.parents.map(p => sanitizeClassDisplayName(p, 80) || cleanStr(p, 80)).filter(Boolean))].slice(0, 6)
+        : [];
+    return {
+        id: raceId,
+        raceId,
+        name,
+        condition: cleanStr(raw.condition, 240),
+        parents,
+        status: EVOLUTION_STATUS_SET.has(statusRaw) ? statusRaw : 'available',
+        gmReady: raw.gmReady === true,
+        reason: cleanStr(raw.reason, 240),
+        fromRaceId: raw.fromRaceId ? slugifySkill(raw.fromRaceId, '') : '',
+        addedAt: clampInt(raw.addedAt, 0, Number.MAX_SAFE_INTEGER, 0),
+    };
+}
+
+export function normalizeTransformationRosterItem(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const rawName = cleanStr(raw.name, 80);
+    const name = sanitizeClassDisplayName(rawName, 80) || rawName;
+    if (!name) return null;
+    const rawIdSource = raw.formId || raw.id || '';
+    const rawFormId = rawIdSource ? slugifySkill(rawIdSource, '') : '';
+    const rawNameSlug = slugifySkill(rawName, '');
+    const cleanSlug = slugifySkill(name, 'form');
+    const formId = (!rawFormId || rawFormId === rawNameSlug)
+        ? cleanSlug
+        : slugifySkill(sanitizeClassDisplayName(rawIdSource, 80) || rawIdSource, 'form');
+    const statusRaw = cleanStr(raw.status, 20).toLowerCase();
+    return {
+        id: formId,
+        formId,
+        name,
+        condition: cleanStr(raw.condition, 240),
+        status: TRANSFORM_STATUS_SET.has(statusRaw) ? statusRaw : 'available',
+        gmReady: raw.gmReady === true,
+        reason: cleanStr(raw.reason, 240),
+        replaceSkills: raw.replaceSkills === true,
+        addedAt: clampInt(raw.addedAt, 0, Number.MAX_SAFE_INTEGER, 0),
+    };
+}
+
+function mergeDuplicateEvolutionItem(existing, incoming) {
+    if (!existing || !incoming) return existing;
+    const incomingNewer = (Number(incoming.addedAt) || 0) >= (Number(existing.addedAt) || 0);
+    if (incoming.condition && (incomingNewer || !existing.condition)) {
+        existing.condition = incoming.condition;
+    }
+    if (!existing.parents.length && incoming.parents.length) {
+        existing.parents = [...incoming.parents];
+    }
+    if (incoming.gmReady === true) {
+        existing.gmReady = true;
+    }
+    if (incoming.status === 'ready' || existing.gmReady) {
+        if (!(incoming.status === 'lost' && incomingNewer && !incoming.gmReady)) {
+            existing.status = 'ready';
+        }
+    } else if (existing.status === 'lost' && incoming.status === 'available' && incomingNewer) {
+        existing.status = 'available';
+        existing.reason = incoming.reason || '';
+    } else if (incoming.status === 'lost' && incomingNewer) {
+        existing.status = 'lost';
+        if (incoming.reason) existing.reason = incoming.reason;
+    }
+    if (incoming.reason && (incomingNewer || !existing.reason)) {
+        existing.reason = incoming.reason;
+    }
+    if (!existing.fromRaceId && incoming.fromRaceId) {
+        existing.fromRaceId = incoming.fromRaceId;
+    }
+    if (incoming.addedAt > existing.addedAt) {
+        existing.addedAt = incoming.addedAt;
+    }
+    return existing;
+}
+
+function mergeDuplicateTransformationItem(existing, incoming) {
+    if (!existing || !incoming) return existing;
+    const incomingNewer = (Number(incoming.addedAt) || 0) >= (Number(existing.addedAt) || 0);
+    if (incoming.condition && (incomingNewer || !existing.condition)) {
+        existing.condition = incoming.condition;
+    }
+    if (incoming.gmReady === true) {
+        existing.gmReady = true;
+    }
+    if (incoming.replaceSkills === true && incomingNewer) {
+        existing.replaceSkills = true;
+    }
+    if (incoming.status === 'unlocked' || (existing.status === 'unlocked' && !(incoming.status === 'lost' && incomingNewer))) {
+        existing.status = 'unlocked';
+    } else if (incoming.status === 'ready' || existing.gmReady) {
+        if (!(incoming.status === 'lost' && incomingNewer && !incoming.gmReady)) {
+            existing.status = 'ready';
+        }
+    } else if (existing.status === 'lost' && incoming.status === 'available' && incomingNewer) {
+        existing.status = 'available';
+        existing.reason = incoming.reason || '';
+    } else if (incoming.status === 'lost' && incomingNewer) {
+        existing.status = 'lost';
+        if (incoming.reason) existing.reason = incoming.reason;
+    }
+    if (incoming.reason && (incomingNewer || !existing.reason)) {
+        existing.reason = incoming.reason;
+    }
+    if (incoming.addedAt > existing.addedAt) {
+        existing.addedAt = incoming.addedAt;
+    }
+    return existing;
+}
+
+function isSameRosterRace(a, b) {
+    if (!a || !b) return false;
+    if (a.raceId && b.raceId && a.raceId === b.raceId) return true;
+    return areClassNamesEquivalent(a.name || a.raceId, b.name || b.raceId);
+}
+
+function isSameRosterTransformation(a, b) {
+    if (!a || !b) return false;
+    if (a.formId && b.formId && a.formId === b.formId) return true;
+    return areClassNamesEquivalent(a.name || a.formId, b.name || b.formId);
+}
+
+function matchesActiveRace(item, activeRaceId, activeRaceName) {
+    if (!item) return false;
+    if (activeRaceId && item.raceId === activeRaceId) return true;
+    if (activeRaceName && areClassNamesEquivalent(item.name || item.raceId, activeRaceName)) return true;
+    if (activeRaceId && areClassNamesEquivalent(item.name || item.raceId, activeRaceId)) return true;
+    return false;
+}
+
+export function normalizeRaceRoster(rawRoster, activeRaceId = '', activeRaceName = '') {
+    const src = rawRoster && typeof rawRoster === 'object' ? rawRoster : {};
+    const evolutions = [];
+    const transformations = [];
+
+    const evoList = Array.isArray(src.evolutions) ? src.evolutions : [];
+    for (const raw of evoList) {
+        const item = normalizeEvolutionRosterItem(raw);
+        if (!item) continue;
+        if (matchesActiveRace(item, activeRaceId, activeRaceName)) continue;
+
+        const duplicate = evolutions.find(existing => isSameRosterRace(existing, item));
+        if (duplicate) {
+            mergeDuplicateEvolutionItem(duplicate, item);
+            continue;
+        }
+        if (evolutions.length >= 24) continue;
+        evolutions.push(item);
+    }
+
+    const transformList = Array.isArray(src.transformations) ? src.transformations : [];
+    for (const raw of transformList) {
+        const item = normalizeTransformationRosterItem(raw);
+        if (!item) continue;
+
+        const duplicate = transformations.find(existing => isSameRosterTransformation(existing, item));
+        if (duplicate) {
+            mergeDuplicateTransformationItem(duplicate, item);
+            continue;
+        }
+        if (transformations.length >= 24) continue;
+        transformations.push(item);
+    }
+
+    return { evolutions, transformations };
+}
+
+export function createEmptyRaceFields(now = Date.now(), initialRaceName = '') {
+    const rawRaceName = cleanStr(initialRaceName, 80);
+    const raceName = sanitizeClassDisplayName(rawRaceName, 80) || rawRaceName;
+    const raceId = raceName ? slugifySkill(raceName, 'race') : '';
+    const raceHistory = {};
+    if (raceId) {
+        raceHistory[raceId] = {
+            raceId,
+            name: raceName,
+            kind: 'base',
+            awakened: false,
+            reclaimLocked: false,
+            reclaimSealedBy: '',
+            reclaimReason: '',
+            reclaimUnlocked: false,
+            lastActiveAt: now,
+        };
+    }
+    return {
+        raceId,
+        raceName,
+        bloodlineAwakened: false,
+        raceHistory,
+        forcedRaceArc: null,
+        raceRoster: { evolutions: [], transformations: [] },
+        activeFormId: '',
+        activeFormName: '',
+        raceAmbition: null,
+    };
+}
+
+export function normalizeRaceFields(raw) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+        return createEmptyRaceFields(0);
+    }
+    const rawRaceName = cleanStr(raw.raceName, 80);
+    const raceName = sanitizeClassDisplayName(rawRaceName, 80) || rawRaceName;
+    const raceId = slugifySkill(raw.raceId || raceName, '');
+    const bloodlineAwakened = raw.bloodlineAwakened === true;
+
+    const raceHistory = {};
+    if (raw.raceHistory && typeof raw.raceHistory === 'object' && !Array.isArray(raw.raceHistory)) {
+        for (const [key, entry] of Object.entries(raw.raceHistory)) {
+            const normalized = normalizeRaceHistoryEntry(entry, key);
+            if (normalized) raceHistory[normalized.raceId] = normalized;
+        }
+    }
+    if (raceId && !raceHistory[raceId]) {
+        raceHistory[raceId] = normalizeRaceHistoryEntry({
+            raceId,
+            name: raceName || raceId,
+            awakened: bloodlineAwakened,
+        }, raceId);
+    }
+
+    const resolvedRaceName = raceName || raceHistory[raceId]?.name || '';
+    const rawRaceRoster = raw.raceRoster && typeof raw.raceRoster === 'object' ? raw.raceRoster : {};
+    const raceRoster = normalizeRaceRoster(rawRaceRoster, raceId, resolvedRaceName);
+
+    const rawActiveFormName = cleanStr(raw.activeFormName, 80);
+    const activeFormName = sanitizeClassDisplayName(rawActiveFormName, 80) || rawActiveFormName;
+    const activeFormId = slugifySkill(raw.activeFormId || activeFormName, '');
+
+    return {
+        raceId,
+        raceName: resolvedRaceName,
+        bloodlineAwakened,
+        raceHistory,
+        forcedRaceArc: normalizeForcedRaceArc(raw.forcedRaceArc),
+        raceRoster,
+        activeFormId,
+        activeFormName: activeFormName || raceRoster.transformations.find(t => t.formId === activeFormId)?.name || '',
+        raceAmbition: normalizeAmbition(raw.raceAmbition),
+    };
+}
+
 function stripSnapshotsForClone(state) {
     const copy = cloneJson(state);
     if (copy && typeof copy === 'object') {
@@ -325,9 +635,10 @@ function stripSnapshotsForClone(state) {
  * @param {string} [name]
  * @param {string} [initialClassName]
  * @param {'party'|'benched'|'npc'} [role]
+ * @param {string} [initialRaceName]
  * @returns {object}
  */
-export function createEmptyCompanionClassState(name = '', initialClassName = '', role = 'party') {
+export function createEmptyCompanionClassState(name = '', initialClassName = '', role = 'party', initialRaceName = '') {
     const now = Date.now();
     const cleanName = cleanStr(name, 80);
     const id = slugifySkill(cleanName, '');
@@ -368,6 +679,7 @@ export function createEmptyCompanionClassState(name = '', initialClassName = '',
         roster: { promotions: [], hybrids: [], discoverables: [] },
         ambition: null,
         forcedArc: null,
+        ...createEmptyRaceFields(now, initialRaceName),
         recentEvents: [],
         lastSeenAt: now,
         updatedAt: now,
@@ -436,6 +748,7 @@ export function normalizeCompanionClassState(raw, fallbackId = '') {
         roster,
         ambition: normalizeAmbition(raw.ambition),
         forcedArc: normalizeForcedArc(raw.forcedArc),
+        ...normalizeRaceFields(raw),
         recentEvents,
         lastSeenAt: clampInt(raw.lastSeenAt, 0, Number.MAX_SAFE_INTEGER, 0),
         updatedAt: clampInt(raw.updatedAt, 0, Number.MAX_SAFE_INTEGER, 0),
@@ -446,9 +759,10 @@ export function normalizeCompanionClassState(raw, fallbackId = '') {
  * Create a clean per-chat Dynamic Class System state object.
  * @param {string} [chatId]
  * @param {string} [initialClassName]
+ * @param {string} [initialRaceName]
  * @returns {object}
  */
-export function createEmptyClassSystemState(chatId = '', initialClassName = '') {
+export function createEmptyClassSystemState(chatId = '', initialClassName = '', initialRaceName = '') {
     const now = Date.now();
     const rawName = cleanStr(initialClassName, 80);
     const name = sanitizeClassDisplayName(rawName, 80) || rawName;
@@ -488,6 +802,7 @@ export function createEmptyClassSystemState(chatId = '', initialClassName = '') 
         },
         ambition: null,
         forcedArc: null,
+        ...createEmptyRaceFields(now, initialRaceName),
         companions: {},
         appliedMessageKeys: [],
         snapshots: [],
@@ -598,6 +913,7 @@ export function normalizeClassSystemState(raw, chatId = '') {
         roster,
         ambition: normalizeAmbition(raw.ambition),
         forcedArc: normalizeForcedArc(raw.forcedArc),
+        ...normalizeRaceFields(raw),
         companions,
         appliedMessageKeys,
         snapshots,

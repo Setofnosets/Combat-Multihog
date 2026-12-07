@@ -3807,7 +3807,12 @@ function getClassSystemUiDeps() {
             const s = settings || getSettings();
             const chatId = getActiveChatId();
             if (!s || !chatId) return;
-            if (reason === 'toggle_track_companions') {
+            if (
+                reason === 'toggle_track_companions'
+                || reason === 'toggle_races'
+                || reason === 'toggle_race_evolutions'
+                || reason === 'toggle_transformations'
+            ) {
                 if (s.classSystemEnabled === true) {
                     const csState = ensureChatClassSystemState(s, chatId);
                     if (csState) {

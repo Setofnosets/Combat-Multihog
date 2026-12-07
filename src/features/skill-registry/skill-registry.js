@@ -37,12 +37,14 @@ export const SKILL_REGISTRY_VERSION = 2;
 export const MAX_REGISTRY_SKILLS = 400;
 export const MAX_REGISTRY_FORMS = 120;
 export const MAX_REGISTRY_CLASSES = 80;
+export const MAX_REGISTRY_RACES = 80;
 
 const SKILL_TYPES = new Set(['spell', 'ability', 'item', 'trait', 'technique', 'class-feature']);
 const SKILL_KINDS = new Set(['attack', 'heal', 'buff', 'special']);
 const STATUS_RANK = { inferred: 0, confirmed: 1, resolved: 2, conflict: 3 };
 const SOURCE_RANK = { inferred: 0, memo: 1, global: 2, architect: 3, lorebook: 3, compiler: 4, resolver: 4, fallback: 2, manual: 5 };
 const CLASS_KINDS = new Set(['base', 'promotion', 'hybrid', 'discoverable', 'forced']);
+const RACE_KINDS = new Set(['base', 'evolution', 'forced', 'hybrid']);
 const CLASS_COMBAT_TIERS = new Set(['low', 'medium', 'high']);
 const CLASS_HIT_DICE = new Set(['d6', 'd8', 'd10', 'd12']);
 const CLASS_SAVES = new Set(['fort', 'ref', 'will']);
@@ -112,7 +114,7 @@ function normalizeOwners(raw) {
         if (!obj) continue;
         const name = stringValue(obj.name, 80).trim();
         if (!name) continue;
-        const type = ['character', 'class', 'form', 'system', 'enemy'].includes(String(obj.type || '').toLowerCase())
+        const type = ['character', 'class', 'race', 'form', 'system', 'enemy'].includes(String(obj.type || '').toLowerCase())
             ? String(obj.type).toLowerCase()
             : 'character';
         const key = `${type}:${normalizeSkillKey(name)}`;
@@ -206,7 +208,7 @@ function titleFromKey(key) {
 }
 
 /**
- * @returns {{version:number, skills:Record<string,object>, forms:Record<string,object>, classes:Record<string,object>, updatedAt:number}}
+ * @returns {{version:number, skills:Record<string,object>, forms:Record<string,object>, classes:Record<string,object>, races:Record<string,object>, updatedAt:number}}
  */
 export function createEmptySkillRegistry() {
     return {
@@ -214,6 +216,7 @@ export function createEmptySkillRegistry() {
         skills: {},
         forms: {},
         classes: {},
+        races: {},
         updatedAt: 0,
     };
 }
@@ -326,10 +329,17 @@ export function normalizeSkillForm(raw, fallbackKey = '') {
         : null;
     const replaceSkills = raw.replaceSkills == null ? Array.isArray(skills) : raw.replaceSkills === true;
     const durationSource = raw.duration && typeof raw.duration === 'object' ? raw.duration : raw;
+    const compiled = raw.compiled === true || (raw.compiled !== false && stringValue(raw.source, 20).toLowerCase() === 'compiler');
     const form = {
         id: slugifySkill(raw.id || fallbackKey || name, 'form'),
         name,
         aliases: normalizeAliases(raw.aliases, name),
+        brief: stringValue(raw.brief || raw.description, 400).trim(),
+        condition: stringValue(raw.condition, 240).trim(),
+        lewdCompatible: raw.lewdCompatible === true,
+        compiled,
+        tags: normalizeTags(raw.tags),
+        statNotes: stringValue(raw.statNotes, 200).trim(),
         classLabel: stringValue(raw.classLabel, 80),
         maxHp: clampInt(raw.maxHp, 1, 999, null),
         hp: clampInt(raw.hp, 0, 999, null),
@@ -351,7 +361,7 @@ export function normalizeSkillForm(raw, fallbackKey = '') {
         willpowerDamage: stringValue(raw.willpowerDamage, 40),
         attackWillpowerOutcome: stringValue(raw.attackWillpowerOutcome, 20).toLowerCase(),
         replaceSkills,
-        skills: replaceSkills ? (skills || []) : [],
+        skills: skills || [],
         items: Array.isArray(raw.items) ? raw.items.slice(0, 8).map(item => cloneJson(item)) : [],
         inventory: Array.isArray(raw.inventory) ? raw.inventory.slice(0, 24).map(item => cloneJson(item)) : [],
         duration: {
@@ -557,13 +567,68 @@ export function normalizeSkillClass(raw, fallbackKey = '') {
     };
 }
 
+/**
+ * @param {any} raw
+ * @param {string} [fallbackKey]
+ * @returns {object|null}
+ */
+export function normalizeSkillRace(raw, fallbackKey = '') {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const name = stringValue(raw.name || titleFromKey(fallbackKey), 80).trim();
+    if (!name) return null;
+    const kindRaw = stringValue(raw.kind, 20).trim().toLowerCase();
+    const innateSkills = (Array.isArray(raw.innateSkills) ? raw.innateSkills : [])
+        .map(normalizeClassUnlockSkill)
+        .filter(Boolean)
+        .slice(0, 6);
+    const innateSkillNames = innateSkills.map(skill => skill?.name || '').filter(Boolean);
+    const awakenedSkill = raw.awakened && typeof raw.awakened === 'object'
+        ? normalizeClassUnlockSkill(raw.awakened.skill)
+        : null;
+    const awakened = awakenedSkill
+        ? {
+            minLevel: clampInt(raw.awakened.minLevel, 1, 20, 5),
+            skill: awakenedSkill,
+            awakeningTrigger: stringValue(raw.awakened.awakeningTrigger || raw.awakened.trigger, 240).trim(),
+        }
+        : null;
+    const awakenedSkillName = awakened?.skill?.name || '';
+    const explicitSkillIds = Array.isArray(raw.skillIds)
+        ? raw.skillIds.map(id => stringValue(id, 80).trim()).filter(Boolean)
+        : [];
+    return {
+        id: slugifySkill(raw.id || fallbackKey || name, 'race'),
+        name,
+        brief: stringValue(raw.brief || raw.description, 400).trim(),
+        kind: RACE_KINDS.has(kindRaw) ? kindRaw : 'base',
+        parents: normalizeClassParents(raw.parents),
+        lewdCompatible: raw.lewdCompatible === true,
+        traits: {
+            summary: stringValue(raw.traits?.summary || raw.traitSummary, 240).trim(),
+            affinities: normalizeTags(raw.traits?.affinities || raw.affinities),
+            weaknesses: normalizeTags(raw.traits?.weaknesses || raw.weaknesses),
+        },
+        innateSkills,
+        bonus: normalizeClassBonus(raw.bonus),
+        awakened,
+        evolutionSeeds: normalizePromotionSeeds(raw.evolutionSeeds),
+        compiled: raw.compiled === true || (raw.compiled !== false && stringValue(raw.source, 20).toLowerCase() === 'compiler'),
+        tags: normalizeTags(raw.tags),
+        skillIds: [...new Set([...explicitSkillIds, ...innateSkillNames, ...(awakenedSkillName ? [awakenedSkillName] : [])])].slice(0, 80),
+        source: stringValue(raw.source || 'memo', 20).toLowerCase(),
+        owners: normalizeOwners(raw.owners),
+        updatedAt: clampInt(raw.updatedAt, 0, Number.MAX_SAFE_INTEGER, 0),
+    };
+}
+
 function isNormalizedRegistry(value) {
     return !!value
         && typeof value === 'object'
         && value.version === SKILL_REGISTRY_VERSION
         && value.skills && typeof value.skills === 'object' && !Array.isArray(value.skills)
         && value.forms && typeof value.forms === 'object' && !Array.isArray(value.forms)
-        && value.classes && typeof value.classes === 'object' && !Array.isArray(value.classes);
+        && value.classes && typeof value.classes === 'object' && !Array.isArray(value.classes)
+        && value.races && typeof value.races === 'object' && !Array.isArray(value.races);
 }
 
 /**
@@ -606,6 +671,13 @@ export function normalizeSkillRegistry(raw) {
     for (const [key, cls] of Object.entries(rawClasses)) {
         const normalized = normalizeSkillClass(cls, key);
         if (normalized) registry.classes[slugifySkill(normalized.id || key, 'class')] = normalized;
+    }
+    const rawRaces = value.races && typeof value.races === 'object' && !Array.isArray(value.races)
+        ? value.races
+        : {};
+    for (const [key, race] of Object.entries(rawRaces)) {
+        const normalized = normalizeSkillRace(race, key);
+        if (normalized) registry.races[slugifySkill(normalized.id || key, 'race')] = normalized;
     }
     return { ok: true, registry, error: '' };
 }
@@ -663,8 +735,8 @@ export function mergeSkillRegistries(primary, secondary) {
         const existing = out.forms[formKey];
         if (!existing) {
             out.forms[formKey] = form;
-        } else if (existing.status !== 'resolved' && form.status === 'resolved') {
-            out.forms[formKey] = { ...form, id: existing.id || form.id };
+        } else {
+            mergeFormData(existing, form, { force: false });
         }
     }
     for (const [key, rawClass] of Object.entries(incoming.classes || {})) {
@@ -677,6 +749,17 @@ export function mergeSkillRegistries(primary, secondary) {
             continue;
         }
         mergeClassCardData(existing, cls, { force: false });
+    }
+    for (const [key, rawRace] of Object.entries(incoming.races || {})) {
+        const race = normalizeSkillRace(rawRace, key);
+        if (!race) continue;
+        const raceKey = slugifySkill(race.id || key, 'race');
+        const existing = out.races[raceKey];
+        if (!existing) {
+            out.races[raceKey] = race;
+            continue;
+        }
+        mergeRaceCardData(existing, race, { force: false });
     }
     out.updatedAt = Math.max(Number(out.updatedAt) || 0, Number(incoming.updatedAt) || 0, Date.now());
     return out;
@@ -741,6 +824,87 @@ function mergeClassCardData(existing, incoming, options = {}) {
         .map(tier => existing.unlocks?.[tier]?.skill?.name || '')
         .filter(Boolean);
     existing.skillIds = [...new Set([...(existing.skillIds || []), ...unlockSkillNames])].slice(0, 80);
+    existing.updatedAt = Math.max(Number(existing.updatedAt) || 0, Number(incoming.updatedAt) || 0);
+    return existing;
+}
+
+function mergeRaceCardData(existing, incoming, options = {}) {
+    const force = options.force === true;
+    const upgradeFromUncompiled = !existing.compiled && incoming.compiled === true;
+    const downgradeBlocked = existing.compiled === true && !incoming.compiled && !force;
+
+    existing.skillIds = [...new Set([...(existing.skillIds || []), ...(incoming.skillIds || [])])].slice(0, 80);
+    existing.owners = mergeOwners(existing.owners, incoming.owners);
+    existing.tags = [...new Set([...(existing.tags || []), ...(incoming.tags || [])])].slice(0, 24);
+    existing.parents = normalizeClassParents([...(existing.parents || []), ...(incoming.parents || [])]);
+
+    if (force) {
+        if (incoming.name) existing.name = incoming.name;
+        if (incoming.brief) existing.brief = incoming.brief;
+        existing.kind = incoming.kind || existing.kind || 'base';
+        existing.parents = normalizeClassParents(incoming.parents);
+        existing.lewdCompatible = incoming.lewdCompatible === true;
+        existing.traits = cloneJson(incoming.traits || { summary: '', affinities: [], weaknesses: [] });
+        existing.innateSkills = cloneJson(incoming.innateSkills || []);
+        existing.bonus = incoming.bonus ? cloneJson(incoming.bonus) : null;
+        existing.awakened = incoming.awakened ? cloneJson(incoming.awakened) : null;
+        existing.evolutionSeeds = cloneJson(incoming.evolutionSeeds || []);
+        existing.compiled = incoming.compiled === true;
+        existing.source = incoming.source || existing.source;
+    } else if (upgradeFromUncompiled) {
+        if (incoming.brief) existing.brief = incoming.brief;
+        existing.kind = incoming.kind || existing.kind || 'base';
+        existing.lewdCompatible = existing.lewdCompatible === true || incoming.lewdCompatible === true;
+        existing.traits = {
+            summary: incoming.traits?.summary || existing.traits?.summary || '',
+            affinities: incoming.traits?.affinities?.length
+                ? cloneJson(incoming.traits.affinities)
+                : cloneJson(existing.traits?.affinities || []),
+            weaknesses: incoming.traits?.weaknesses?.length
+                ? cloneJson(incoming.traits.weaknesses)
+                : cloneJson(existing.traits?.weaknesses || []),
+        };
+        if (incoming.innateSkills?.length) existing.innateSkills = cloneJson(incoming.innateSkills);
+        if (incoming.bonus) existing.bonus = cloneJson(incoming.bonus);
+        if (incoming.awakened) existing.awakened = cloneJson(incoming.awakened);
+        if (incoming.evolutionSeeds?.length) existing.evolutionSeeds = cloneJson(incoming.evolutionSeeds);
+        existing.compiled = true;
+        if ((SOURCE_RANK[incoming.source] || 0) >= (SOURCE_RANK[existing.source] || 0)) {
+            existing.source = incoming.source;
+        }
+    } else if (!downgradeBlocked) {
+        if (!existing.brief && incoming.brief) existing.brief = incoming.brief;
+        if (existing.kind === 'base' && incoming.kind && incoming.kind !== 'base') existing.kind = incoming.kind;
+        if (!existing.lewdCompatible && incoming.lewdCompatible === true) existing.lewdCompatible = true;
+        existing.traits = existing.traits || { summary: '', affinities: [], weaknesses: [] };
+        if (!existing.traits.summary && incoming.traits?.summary) existing.traits.summary = incoming.traits.summary;
+        if (!(existing.traits.affinities?.length) && incoming.traits?.affinities?.length) {
+            existing.traits.affinities = cloneJson(incoming.traits.affinities);
+        }
+        if (!(existing.traits.weaknesses?.length) && incoming.traits?.weaknesses?.length) {
+            existing.traits.weaknesses = cloneJson(incoming.traits.weaknesses);
+        }
+        if (!(existing.innateSkills?.length) && incoming.innateSkills?.length) {
+            existing.innateSkills = cloneJson(incoming.innateSkills);
+        }
+        if (!existing.bonus && incoming.bonus) existing.bonus = cloneJson(incoming.bonus);
+        if (!existing.awakened && incoming.awakened) existing.awakened = cloneJson(incoming.awakened);
+        if (!(existing.evolutionSeeds?.length) && incoming.evolutionSeeds?.length) {
+            existing.evolutionSeeds = cloneJson(incoming.evolutionSeeds);
+        }
+        if ((SOURCE_RANK[incoming.source] || 0) > (SOURCE_RANK[existing.source] || 0)) {
+            existing.source = incoming.source;
+        }
+    } else {
+        // Never downgrade a compiled Race Card with an uncompiled skeleton.
+        if (!existing.brief && incoming.brief) existing.brief = incoming.brief;
+    }
+
+    const raceSkillNames = [
+        ...(existing.innateSkills || []).map(skill => skill?.name || ''),
+        existing.awakened?.skill?.name || '',
+    ].filter(Boolean);
+    existing.skillIds = [...new Set([...(existing.skillIds || []), ...raceSkillNames])].slice(0, 80);
     existing.updatedAt = Math.max(Number(existing.updatedAt) || 0, Number(incoming.updatedAt) || 0);
     return existing;
 }
@@ -810,6 +974,99 @@ export function upsertSkillClass(settingsOrRegistry, rawClass, options = {}) {
 }
 
 /**
+ * Find a race entry (minimal skeleton or compiled Race Card) by name or id.
+ * @param {Record<string, any>|object} settingsOrRegistry
+ * @param {string} nameOrId
+ * @returns {object|null}
+ */
+export function findSkillRace(settingsOrRegistry, nameOrId) {
+    const registry = registryFrom(settingsOrRegistry);
+    const slug = slugifySkill(nameOrId, '');
+    if (!slug) return null;
+    if (registry.races[slug]) return registry.races[slug];
+    const nameKey = normalizeSkillKey(nameOrId);
+    for (const race of Object.values(registry.races || {})) {
+        if (!race) continue;
+        if (slugifySkill(race.id, '') === slug || normalizeSkillKey(race.name) === nameKey) {
+            return race;
+        }
+        if (Array.isArray(race.aliases) && race.aliases.some(alias => normalizeSkillKey(alias) === nameKey)) {
+            return race;
+        }
+    }
+    return null;
+}
+
+/**
+ * Insert or merge a race entry (minimal or compiled Race Card) without
+ * downgrading an existing compiled card unless `options.force` is true.
+ * @param {Record<string, any>|object} settingsOrRegistry
+ * @param {any} rawRace
+ * @param {{ force?: boolean }} [options]
+ * @returns {{ entry: object|null, created: boolean, changed: boolean }}
+ */
+export function upsertSkillRace(settingsOrRegistry, rawRace, options = {}) {
+    if (!settingsOrRegistry || typeof settingsOrRegistry !== 'object') {
+        return { entry: null, created: false, changed: false };
+    }
+    const registry = isNormalizedRegistry(settingsOrRegistry)
+        ? settingsOrRegistry
+        : ensureSkillRegistry(settingsOrRegistry);
+    const race = normalizeSkillRace(rawRace);
+    if (!race) return { entry: null, created: false, changed: false };
+    const now = Date.now();
+    race.updatedAt = race.updatedAt || now;
+    const key = slugifySkill(race.id || race.name, 'race');
+    const existing = registry.races[key] || findSkillRace(registry, race.name);
+    if (!existing) {
+        if (Object.keys(registry.races).length >= MAX_REGISTRY_RACES) {
+            const oldest = Object.entries(registry.races)
+                .filter(([, item]) => !item?.compiled)
+                .sort((a, b) => Number(a[1]?.updatedAt || 0) - Number(b[1]?.updatedAt || 0))[0];
+            if (oldest) delete registry.races[oldest[0]];
+            else return { entry: null, created: false, changed: false };
+        }
+        registry.races[key] = race;
+        registry.updatedAt = now;
+        return { entry: race, created: true, changed: true };
+    }
+    const before = JSON.stringify(existing);
+    mergeRaceCardData(existing, race, { force: options.force === true });
+    existing.updatedAt = now;
+    registry.updatedAt = now;
+    return { entry: existing, created: false, changed: before !== JSON.stringify(existing) };
+}
+
+/**
+ * Delete a race entry from the registry by name or id.
+ * @param {Record<string, any>|object} settingsOrRegistry
+ * @param {string} nameOrId
+ * @returns {boolean}
+ */
+export function deleteSkillRace(settingsOrRegistry, nameOrId) {
+    if (!settingsOrRegistry || typeof settingsOrRegistry !== 'object') return false;
+    const registry = isNormalizedRegistry(settingsOrRegistry)
+        ? settingsOrRegistry
+        : ensureSkillRegistry(settingsOrRegistry);
+    const slug = slugifySkill(nameOrId, '');
+    if (slug && registry.races[slug]) {
+        delete registry.races[slug];
+        registry.updatedAt = Date.now();
+        return true;
+    }
+    const found = findSkillRace(registry, nameOrId);
+    if (!found) return false;
+    for (const [key, item] of Object.entries(registry.races || {})) {
+        if (item === found) {
+            delete registry.races[key];
+            registry.updatedAt = Date.now();
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
  * @param {Record<string, any>|object} input settings or registry
  * @param {string} name
  * @param {{ ownerName?: string, formId?: string }} [options]
@@ -842,16 +1099,132 @@ export function findSkillRegistryEntry(input, name, options = {}) {
     return matches[0];
 }
 
+export function findSkillForm(settingsOrRegistry, nameOrId) {
+    const registry = registryFrom(settingsOrRegistry);
+    const slug = slugifySkill(nameOrId, '');
+    if (!slug) return null;
+    if (registry.forms[slug]) return registry.forms[slug];
+    const nameKey = normalizeSkillKey(nameOrId);
+    for (const form of Object.values(registry.forms || {})) {
+        if (!form) continue;
+        if (slugifySkill(form.id, '') === slug || normalizeSkillKey(form.name) === nameKey) {
+            return form;
+        }
+        if (Array.isArray(form.aliases) && form.aliases.some(alias => normalizeSkillKey(alias) === nameKey)) {
+            return form;
+        }
+    }
+    return null;
+}
+
 export function getSkillRegistryForm(input, formIdOrName) {
-    const registry = registryFrom(input);
-    const key = slugifySkill(formIdOrName, '');
-    if (!key) return null;
-    if (registry.forms[key]) return registry.forms[key];
-    const nameKey = normalizeSkillKey(formIdOrName);
-    return Object.values(registry.forms).find(form =>
-        normalizeSkillKey(form.name) === nameKey
-        || (form.aliases || []).some(alias => normalizeSkillKey(alias) === nameKey)
-    ) || null;
+    return findSkillForm(input, formIdOrName);
+}
+
+function mergeFormData(existing, form, options = {}) {
+    const force = options.force === true;
+    const upgradeFromUncompiled = !existing.compiled && form.compiled === true;
+    const downgradeBlocked = existing.compiled === true && !form.compiled && !force;
+
+    existing.aliases = normalizeAliases([...(existing.aliases || []), form.name, ...(form.aliases || [])], existing.name);
+    existing.owners = mergeOwners(existing.owners, form.owners);
+    existing.tags = [...new Set([...(existing.tags || []), ...(form.tags || [])])].slice(0, 24);
+
+    if (force || upgradeFromUncompiled || (!downgradeBlocked && existing.status !== 'resolved' && form.status === 'resolved')) {
+        const priorSkills = (existing.status === 'resolved' && Array.isArray(existing.skills) && existing.skills.length)
+            ? cloneJson(existing.skills)
+            : null;
+        const mergedAliases = existing.aliases;
+        const mergedOwners = existing.owners;
+        const mergedTags = existing.tags;
+        Object.assign(existing, form, {
+            id: existing.id,
+            aliases: mergedAliases,
+            owners: mergedOwners,
+            tags: mergedTags,
+        });
+        if (priorSkills && !force && (!form.skills || !form.skills.length)) existing.skills = priorSkills;
+        if (upgradeFromUncompiled) existing.compiled = true;
+        if (!force && form.status === 'resolved') existing.status = 'resolved';
+    } else if (!downgradeBlocked) {
+        if (!existing.brief && form.brief) existing.brief = form.brief;
+        if (!existing.condition && form.condition) existing.condition = form.condition;
+        if (!existing.lewdCompatible && form.lewdCompatible === true) existing.lewdCompatible = true;
+        if (!existing.statNotes && form.statNotes) existing.statNotes = form.statNotes;
+        if (!existing.classLabel && form.classLabel) existing.classLabel = form.classLabel;
+        if (existing.maxHp == null && form.maxHp != null) existing.maxHp = form.maxHp;
+        if (existing.hp == null && form.hp != null) existing.hp = form.hp;
+        if (existing.maxWillpower == null && form.maxWillpower != null) existing.maxWillpower = form.maxWillpower;
+        if (existing.willpower == null && form.willpower != null) existing.willpower = form.willpower;
+        if (existing.ac == null && form.ac != null) existing.ac = form.ac;
+        if (existing.attackBonus == null && form.attackBonus != null) existing.attackBonus = form.attackBonus;
+        if (existing.spellAttackBonus == null && form.spellAttackBonus != null) existing.spellAttackBonus = form.spellAttackBonus;
+        if (existing.spellSaveDC == null && form.spellSaveDC != null) existing.spellSaveDC = form.spellSaveDC;
+        if (existing.attackRange == null && form.attackRange != null) existing.attackRange = form.attackRange;
+        if (!existing.damage && form.damage) existing.damage = form.damage;
+        if (!existing.damageType && form.damageType) existing.damageType = form.damageType;
+        if (existing.speed == null && form.speed != null) existing.speed = form.speed;
+        if (existing.level == null && form.level != null) existing.level = form.level;
+        if (!existing.notes && form.notes) existing.notes = form.notes;
+        if (!existing.glyph && form.glyph) existing.glyph = form.glyph;
+        if (!existing.color && form.color) existing.color = form.color;
+        if (existing.status !== 'resolved' && !existing.skills?.length && form.skills?.length) {
+            existing.skills = cloneJson(form.skills);
+            existing.replaceSkills = form.replaceSkills === true;
+        }
+        if (form.duration?.rounds && !existing.duration?.rounds) existing.duration = cloneJson(form.duration);
+        if ((SOURCE_RANK[form.source] || 0) > (SOURCE_RANK[existing.source] || 0)) {
+            existing.source = form.source;
+        }
+    } else {
+        // Never downgrade a compiled Transformation Form with an uncompiled entry.
+        if (!existing.brief && form.brief) existing.brief = form.brief;
+        if (!existing.condition && form.condition) existing.condition = form.condition;
+        if (!existing.statNotes && form.statNotes) existing.statNotes = form.statNotes;
+    }
+    existing.updatedAt = Math.max(Number(existing.updatedAt) || 0, Number(form.updatedAt) || 0);
+    return existing;
+}
+
+/**
+ * Insert or merge a transformation/aspect form into `registry.forms`.
+ * @param {Record<string, any>|object} settingsOrRegistry
+ * @param {any} rawForm
+ * @param {{ force?: boolean }} [options]
+ * @returns {{ entry: object|null, created: boolean, changed: boolean }}
+ */
+export function upsertSkillForm(settingsOrRegistry, rawForm, options = {}) {
+    if (!settingsOrRegistry || typeof settingsOrRegistry !== 'object') {
+        return { entry: null, created: false, changed: false };
+    }
+    const registry = isNormalizedRegistry(settingsOrRegistry)
+        ? settingsOrRegistry
+        : ensureSkillRegistry(settingsOrRegistry);
+    const form = normalizeSkillForm(rawForm);
+    if (!form) return { entry: null, created: false, changed: false };
+    const now = Date.now();
+    form.updatedAt = form.updatedAt || now;
+    const key = slugifySkill(form.id || form.name, 'form');
+    const existing = registry.forms[key] || findSkillForm(registry, form.name);
+    if (!existing) {
+        if (Object.keys(registry.forms).length >= MAX_REGISTRY_FORMS) {
+            const entries = Object.entries(registry.forms);
+            const uncompiled = entries
+                .filter(([, item]) => !item?.compiled)
+                .sort((a, b) => Number(a[1]?.updatedAt || 0) - Number(b[1]?.updatedAt || 0));
+            const oldest = uncompiled[0]
+                || entries.sort((a, b) => Number(a[1]?.updatedAt || 0) - Number(b[1]?.updatedAt || 0))[0];
+            if (oldest) delete registry.forms[oldest[0]];
+        }
+        registry.forms[key] = form;
+        registry.updatedAt = now;
+        return { entry: form, created: true, changed: true };
+    }
+    const before = JSON.stringify(existing);
+    mergeFormData(existing, form, { force: options.force === true });
+    existing.updatedAt = now;
+    registry.updatedAt = now;
+    return { entry: existing, created: false, changed: before !== JSON.stringify(existing) };
 }
 
 function mergeEntryMechanics(existing, incoming, opts = {}) {
@@ -997,44 +1370,7 @@ function pruneSkillRegistry(registry) {
 }
 
 function upsertForm(registry, rawForm, options = {}) {
-    const form = normalizeSkillForm(rawForm);
-    if (!form) return null;
-    const key = slugifySkill(form.id || form.name, 'form');
-    const existing = registry.forms[key];
-    if (!existing) {
-        if (Object.keys(registry.forms).length >= MAX_REGISTRY_FORMS) {
-            const oldest = Object.entries(registry.forms)
-                .sort((a, b) => Number(a[1].updatedAt || 0) - Number(b[1].updatedAt || 0))[0];
-            if (oldest) delete registry.forms[oldest[0]];
-        }
-        form.updatedAt = Date.now();
-        registry.forms[key] = form;
-        return form;
-    }
-    const before = JSON.stringify(existing);
-    existing.aliases = normalizeAliases([...(existing.aliases || []), form.name, ...(form.aliases || [])], existing.name);
-    existing.owners = mergeOwners(existing.owners, form.owners);
-    if (options.force === true || (existing.status !== 'resolved' && form.status === 'resolved')) {
-        const keepSkills = existing.status === 'resolved' && Array.isArray(existing.skills) && existing.skills.length;
-        Object.assign(existing, form, { id: existing.id });
-        if (keepSkills && (!form.skills || !form.skills.length)) existing.skills = cloneJson(existing.skills);
-        existing.status = 'resolved';
-    } else {
-        if (!existing.classLabel && form.classLabel) existing.classLabel = form.classLabel;
-        if (existing.maxHp == null && form.maxHp != null) existing.maxHp = form.maxHp;
-        if (existing.ac == null && form.ac != null) existing.ac = form.ac;
-        if (existing.attackBonus == null && form.attackBonus != null) existing.attackBonus = form.attackBonus;
-        if (existing.attackRange == null && form.attackRange != null) existing.attackRange = form.attackRange;
-        if (!existing.damage && form.damage) existing.damage = form.damage;
-        if (existing.status !== 'resolved' && !existing.skills?.length && form.skills?.length) {
-            existing.skills = cloneJson(form.skills);
-            existing.replaceSkills = true;
-        }
-        if (form.duration?.rounds && !existing.duration?.rounds) existing.duration = cloneJson(form.duration);
-    }
-    existing.updatedAt = Date.now();
-    registry.updatedAt = existing.updatedAt;
-    return before !== JSON.stringify(existing) ? existing : existing;
+    return upsertSkillForm(registry, rawForm, options).entry;
 }
 
 /**
@@ -1299,11 +1635,18 @@ function targetSelectorFor(groupIds, ctx) {
 
 function formFromTransformEffect(effect, ctx = {}) {
     const formId = slugifySkill(effect.formId || effect.name || effect.classLabel || 'form', 'form');
-    const replaceSkills = Array.isArray(effect.skills) || effect.replaceSkills === true;
+    const replaceSkills = effect.replaceSkills == null
+        ? Array.isArray(effect.skills)
+        : effect.replaceSkills === true;
     const incomplete = effect.skillsResolutionFailed === true;
     return normalizeSkillForm({
         id: formId,
         name: effect.name || effect.classLabel || 'Transformed Form',
+        brief: effect.brief || effect.description || '',
+        condition: effect.condition || '',
+        lewdCompatible: effect.lewdCompatible === true,
+        tags: effect.tags,
+        statNotes: effect.statNotes || '',
         classLabel: effect.classLabel || '',
         maxHp: effect.maxHp,
         hp: effect.hp,
@@ -1325,12 +1668,13 @@ function formFromTransformEffect(effect, ctx = {}) {
         willpowerDamage: effect.willpowerDamage,
         attackWillpowerOutcome: effect.attackWillpowerOutcome,
         replaceSkills,
-        skills: replaceSkills ? (effect.skills || []) : [],
+        skills: effect.skills || [],
         items: effect.items || [],
         inventory: effect.inventory || [],
         duration: { rounds: effect.rounds || 0, permanent: effect.permanent === true },
-        source: 'resolver',
-        status: incomplete ? 'inferred' : (replaceSkills || effect.name || effect.ac != null ? 'resolved' : 'confirmed'),
+        source: effect.source || 'resolver',
+        compiled: effect.compiled,
+        status: incomplete ? 'inferred' : (replaceSkills || Array.isArray(effect.skills) || effect.name || effect.ac != null ? 'resolved' : 'confirmed'),
         incomplete,
         owners: ctx.casterName ? [{ type: 'character', name: ctx.casterName }] : [],
         updatedAt: Date.now(),

@@ -19,7 +19,14 @@ import {
 import { applyLevelUpMasteryTick } from '../src/features/class-system/class-system-engine.js';
 import { buildClassSystemGmSection } from '../src/features/class-system/class-system-prompts.js';
 import { buildFallbackClassCard } from '../src/features/class-system/class-system-compiler.js';
-import { createEmptySkillRegistry, findSkillRegistryEntry, upsertSkillClass } from '../src/features/skill-registry/skill-registry.js';
+import { buildFallbackRaceCard, buildFallbackTransformationForm } from '../src/features/class-system/class-system-races.js';
+import {
+    createEmptySkillRegistry,
+    findSkillRegistryEntry,
+    upsertSkillClass,
+    upsertSkillRace,
+    upsertSkillForm,
+} from '../src/features/skill-registry/skill-registry.js';
 import {
     isClassesOocCommand,
     extractPcClassAndLevelFromMemo,
@@ -975,6 +982,446 @@ Mastery: ((XPBAR)) 30/100
             expect(settings.classSystemByChat[chatId].companions.lyra.activeClassName).toBe('Paladin');
             expect(settings.classSystemByChat[chatId].companions['lady-vespera']?.forcedArc?.className).toBe('Thrall');
             expect(settings.currentMemo).toContain('Companions: Lyra — Paladin (Novice, 0/100)');
+        } finally {
+            globalThis.toastr = prevToastr;
+        }
+    });
+
+    it('defaults Race System opt-in settings to false, normalizes non-booleans, registers CHAT_STATE_GLOBAL_UI_KEYS, and exposes checkboxes in settings.html', async () => {
+        const defaults = buildDefaultSettings();
+        expect(defaults.classSystemRacesEnabled).toBe(false);
+        expect(defaults.classSystemRaceEvolutionsEnabled).toBe(false);
+        expect(defaults.classSystemTransformationsEnabled).toBe(false);
+
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemRacesEnabled');
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemRaceEvolutionsEnabled');
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemTransformationsEnabled');
+
+        const fresh = getSettings();
+        expect(fresh.classSystemRacesEnabled).toBe(false);
+        expect(fresh.classSystemRaceEvolutionsEnabled).toBe(false);
+        expect(fresh.classSystemTransformationsEnabled).toBe(false);
+
+        for (const badVal of ['yes', 1, null, {}]) {
+            testExtensionSettings.rpg_tracker = {
+                classSystemRacesEnabled: badVal,
+                classSystemRaceEvolutionsEnabled: badVal,
+                classSystemTransformationsEnabled: badVal,
+            };
+            const normalized = getSettings();
+            expect(normalized.classSystemRacesEnabled).toBe(false);
+            expect(normalized.classSystemRaceEvolutionsEnabled).toBe(false);
+            expect(normalized.classSystemTransformationsEnabled).toBe(false);
+        }
+
+        testExtensionSettings.rpg_tracker = {
+            classSystemRacesEnabled: true,
+            classSystemRaceEvolutionsEnabled: true,
+            classSystemTransformationsEnabled: true,
+        };
+        const enabled = getSettings();
+        expect(enabled.classSystemRacesEnabled).toBe(true);
+        expect(enabled.classSystemRaceEvolutionsEnabled).toBe(true);
+        expect(enabled.classSystemTransformationsEnabled).toBe(true);
+
+        const { readFileSync } = await import('node:fs');
+        const settingsHtml = readFileSync(new URL('../settings.html', import.meta.url), 'utf8');
+        expect(settingsHtml).toContain('id="rpg_class_system_races_enabled"');
+        expect(settingsHtml).toContain('for="rpg_class_system_races_enabled"');
+        expect(settingsHtml).toContain('id="rpg_class_system_race_evolutions_enabled"');
+        expect(settingsHtml).toContain('for="rpg_class_system_race_evolutions_enabled"');
+        expect(settingsHtml).toContain('id="rpg_class_system_transformations_enabled"');
+        expect(settingsHtml).toContain('for="rpg_class_system_transformations_enabled"');
+    });
+
+    it('preserves and rolls back hidden lineage hooks on state.raceAmbition across swipes without leaking into [CLASS_SYSTEM] or firing toasts', () => {
+        const chatId = 'chat-swipe-lineage-hooks';
+        const initialState = createEmptyClassSystemState(chatId, 'Warrior');
+        initialState.raceId = 'goblin';
+        initialState.raceName = 'Goblin';
+        initialState.raceHistory = {
+            goblin: {
+                raceId: 'goblin',
+                name: 'Goblin',
+                kind: 'base',
+                awakened: false,
+                lastActiveAt: Date.now(),
+            },
+        };
+        initialState.raceAmbition = {
+            targetName: 'Hobgoblin',
+            targetRaceId: 'hobgoblin',
+            kind: 'evolution',
+            status: 'active',
+            steps: [
+                { id: 's1', label: 'Survive the blood crucible', type: 'narrative', done: false, rule: null, hooks: [] },
+            ],
+            hooks: [],
+        };
+
+        const settings = {
+            classSystemEnabled: true,
+            classSystemRacesEnabled: true,
+            classSystemRaceEvolutionsEnabled: true,
+            classSystemTransformationsEnabled: true,
+            classSystemRequireCapstone: false,
+            classSystemAllowLewdClasses: false,
+            classSystemByChat: { [chatId]: initialState },
+            skillRegistry: createEmptySkillRegistry(),
+            currentMemo: '[CHARACTER]\nAria (Warrior): 28/28 HP\nSpecies: Goblin\n[/CHARACTER]',
+            modules: { abilities: true },
+        };
+
+        const aiMsg = {
+            is_user: false,
+            swipe_id: 0,
+            mes: [
+                'A scarred war-chief mutters about the red trial beneath the citadel.',
+                '<!-- Lineage hook: Hobgoblin [s1] — Rumors of an underground blood crucible beneath the citadel -->',
+            ].join('\n'),
+        };
+        const chat = [
+            { is_user: true, mes: 'I ask the war-chief about the trials.' },
+            aiMsg,
+        ];
+
+        const prevToastr = globalThis.toastr;
+        const calls = [];
+        globalThis.toastr = {
+            info: (msg, title) => calls.push({ level: 'info', msg, title }),
+            success: (msg, title) => calls.push({ level: 'success', msg, title }),
+            warning: (msg, title) => calls.push({ level: 'warning', msg, title }),
+        };
+        try {
+            // Swipe 0 plants hidden lineage hook on state.raceAmbition, keeps it out of [CLASS_SYSTEM], and fires 0 toasts
+            const res0 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(res0.changed).toBe(true);
+            expect(res0.applied).toBe(1);
+            expect(calls).toHaveLength(0);
+            expect(settings.classSystemByChat[chatId].raceAmbition.steps[0].hooks).toHaveLength(1);
+            expect(settings.classSystemByChat[chatId].raceAmbition.steps[0].hooks[0]).toMatchObject({
+                status: 'active',
+                summary: 'Rumors of an underground blood crucible beneath the citadel',
+            });
+            expect(settings.currentMemo).toContain('[CLASS_SYSTEM]');
+            expect(settings.currentMemo).toContain('Lineage Goal: Hobgoblin');
+            expect(settings.currentMemo).not.toContain('Rumors of an underground blood crucible beneath the citadel');
+            expect(settings.currentMemo).not.toContain('<!--');
+
+            // Pre-gen rollback clears the lineage hook before Swipe 1
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, {
+                mode: 'pregen',
+                forceRollbackToBase: true,
+                markPending: true,
+            })).toBe(true);
+            expect(settings.classSystemByChat[chatId].raceAmbition.steps[0].hooks).toHaveLength(0);
+
+            // Swipe 1 has no lineage hook -> remains empty and silent
+            aiMsg.swipe_id = 1;
+            aiMsg.mes = 'The war-chief drinks in silence.';
+            const res1 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(res1.applied).toBe(0);
+            expect(settings.classSystemByChat[chatId].raceAmbition.steps[0].hooks).toHaveLength(0);
+            expect(calls).toHaveLength(0);
+
+            // Swipe Left back to Swipe 0 -> restores the planted lineage hook without firing toasts
+            aiMsg.swipe_id = 0;
+            aiMsg.mes = [
+                'A scarred war-chief mutters about the red trial beneath the citadel.',
+                '<!-- Lineage hook: Hobgoblin [s1] — Rumors of an underground blood crucible beneath the citadel -->',
+            ].join('\n');
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+            expect(settings.classSystemByChat[chatId].raceAmbition.steps[0].hooks).toHaveLength(1);
+            expect(settings.classSystemByChat[chatId].raceAmbition.steps[0].hooks[0].summary).toBe(
+                'Rumors of an underground blood crucible beneath the citadel',
+            );
+            expect(calls).toHaveLength(0);
+
+            // Swipe Right back to Swipe 1 -> rolls back the lineage hook cleanly
+            aiMsg.swipe_id = 1;
+            aiMsg.mes = 'The war-chief drinks in silence.';
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+            expect(settings.classSystemByChat[chatId].raceAmbition.steps[0].hooks).toHaveLength(0);
+            expect(calls).toHaveLength(0);
+        } finally {
+            globalThis.toastr = prevToastr;
+        }
+    });
+
+    it('processes Race evolution with [CHARACTER] Species sync, [CLASS_SYSTEM] Race update, skillRegistry swap, toast, and clean swipe rollback', () => {
+        const chatId = 'chat-swipe-race-evo';
+        const registry = createEmptySkillRegistry();
+        upsertSkillClass(registry, buildFallbackClassCard('Warrior'));
+        upsertSkillRace(registry, buildFallbackRaceCard('Goblin'));
+        upsertSkillRace(registry, buildFallbackRaceCard('Hobgoblin'));
+
+        const settings = {
+            classSystemEnabled: true,
+            classSystemRacesEnabled: true,
+            classSystemRaceEvolutionsEnabled: true,
+            classSystemTransformationsEnabled: true,
+            classSystemRequireCapstone: false,
+            classSystemAllowLewdClasses: false,
+            classSystemByChat: {},
+            skillRegistry: registry,
+            currentMemo: '[CHARACTER]\nAria (Warrior): 28/28 HP\nSpecies: Goblin\n[/CHARACTER]',
+            modules: { abilities: true },
+        };
+
+        const aiMsg = {
+            is_user: false,
+            swipe_id: 0,
+            mes: 'Aria inspects the glowing brazier in the crucible chamber.',
+        };
+        const chat = [
+            { is_user: true, mes: 'I step toward the brazier.' },
+            aiMsg,
+        ];
+
+        const prevToastr = globalThis.toastr;
+        const calls = [];
+        globalThis.toastr = {
+            info: (msg, title) => calls.push({ level: 'info', msg, title }),
+            success: (msg, title) => calls.push({ level: 'success', msg, title }),
+            warning: (msg, title) => calls.push({ level: 'warning', msg, title }),
+        };
+        try {
+            // Swipe 0 seeds Goblin race state and Goblin innate skills
+            const res0 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(res0.applied).toBe(0);
+            expect(settings.classSystemByChat[chatId].raceName).toBe('Goblin');
+            expect(settings.currentMemo).toContain('Race: ((BADGE)) Goblin');
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Mutable Anatomy')?.owners).toEqual(
+                expect.arrayContaining([expect.objectContaining({ type: 'character', name: 'Aria' })]),
+            );
+            expect(calls).toHaveLength(0);
+
+            // Pre-gen rollback before generating Swipe 1
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, {
+                mode: 'pregen',
+                forceRollbackToBase: true,
+                markPending: true,
+            })).toBe(true);
+
+            // Swipe 1 evolves Goblin -> Hobgoblin
+            aiMsg.swipe_id = 1;
+            aiMsg.mes = [
+                'Crimson fire reshapes Aria\'s frame into towering martial poise.',
+                '*(Race evolution: Goblin → Hobgoblin. Reason: Survived the blood crucible)*',
+            ].join('\n');
+
+            const res1 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(res1.changed).toBe(true);
+            expect(res1.applied).toBe(1);
+
+            const evolvedState = settings.classSystemByChat[chatId];
+            expect(evolvedState.raceName).toBe('Hobgoblin');
+            expect(evolvedState.raceId).toBe('hobgoblin');
+
+            // [CHARACTER] Species: synced via syncSpeciesInMemo and [CLASS_SYSTEM] Race: updated
+            expect(settings.currentMemo).toContain('Species: Hobgoblin');
+            expect(settings.currentMemo).not.toContain('Species: Goblin');
+            expect(settings.currentMemo).toContain('Race: ((BADGE)) Hobgoblin');
+
+            // Racial skills swapped in skillRegistry (Hobgoblin gained, Goblin shelved)
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Adaptive Grit')?.owners).toEqual(
+                expect.arrayContaining([expect.objectContaining({ type: 'character', name: 'Aria' })]),
+            );
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Mutable Anatomy')?.owners.some(
+                owner => owner.type === 'character' && owner.name === 'Aria',
+            )).toBe(false);
+
+            // Toast fired for race evolution
+            expect(calls).toHaveLength(1);
+            expect(calls[0]).toMatchObject({
+                level: 'success',
+                title: 'Class System',
+                msg: 'Race Evolved: Goblin → Hobgoblin',
+            });
+
+            // Swipe Left back to Swipe 0 -> rolls back race, [CLASS_SYSTEM] Race:, and restores Goblin skills
+            aiMsg.swipe_id = 0;
+            aiMsg.mes = 'Aria inspects the glowing brazier in the crucible chamber.';
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+            expect(settings.classSystemByChat[chatId].raceName).toBe('Goblin');
+            expect(settings.classSystemByChat[chatId].raceId).toBe('goblin');
+            expect(settings.currentMemo).toContain('Race: ((BADGE)) Goblin');
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Mutable Anatomy')?.owners).toEqual(
+                expect.arrayContaining([expect.objectContaining({ type: 'character', name: 'Aria' })]),
+            );
+
+            // Swipe Right back to Swipe 1 -> restores Hobgoblin cleanly
+            aiMsg.swipe_id = 1;
+            aiMsg.mes = [
+                'Crimson fire reshapes Aria\'s frame into towering martial poise.',
+                '*(Race evolution: Goblin → Hobgoblin. Reason: Survived the blood crucible)*',
+            ].join('\n');
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+            expect(settings.classSystemByChat[chatId].raceName).toBe('Hobgoblin');
+            expect(settings.currentMemo).toContain('Race: ((BADGE)) Hobgoblin');
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Adaptive Grit')?.owners).toEqual(
+                expect.arrayContaining([expect.objectContaining({ type: 'character', name: 'Aria' })]),
+            );
+        } finally {
+            globalThis.toastr = prevToastr;
+        }
+    });
+
+    it('processes companion Forced race change and PC Transformation active with [PARTY] species sync, Active Form update, companion-prefixed toast, and clean swipe rollback', () => {
+        const chatId = 'chat-swipe-forced-race-transform';
+        const registry = createEmptySkillRegistry();
+        upsertSkillClass(registry, buildFallbackClassCard('Warrior'));
+        upsertSkillClass(registry, buildFallbackClassCard('Cleric'));
+        upsertSkillRace(registry, buildFallbackRaceCard('Human'));
+        upsertSkillRace(registry, buildFallbackRaceCard('High Elf'));
+        upsertSkillRace(registry, buildFallbackRaceCard('Vampire', { allowLewdClasses: true }));
+        upsertSkillForm(registry, buildFallbackTransformationForm('Dragon Aspect'));
+
+        const initialMemo = [
+            '[CHARACTER]',
+            'Aria (Warrior): 28/28 HP',
+            'Species: Human',
+            '[/CHARACTER]',
+            '',
+            '[PARTY]',
+            'Lyra (High Elf, Cleric): 24/24 HP | AC 16',
+            '[/PARTY]',
+        ].join('\n');
+
+        const settings = {
+            classSystemEnabled: true,
+            classSystemTrackCompanions: true,
+            classSystemRacesEnabled: true,
+            classSystemRaceEvolutionsEnabled: true,
+            classSystemTransformationsEnabled: true,
+            classSystemRequireCapstone: false,
+            classSystemAllowLewdClasses: true,
+            classSystemByChat: {},
+            skillRegistry: registry,
+            currentMemo: initialMemo,
+            modules: { abilities: true },
+        };
+
+        const aiMsg = {
+            is_user: false,
+            swipe_id: 0,
+            mes: 'Lyra wards the chapel doorway while Aria watches the shadows.',
+        };
+        const chat = [
+            { is_user: true, mes: 'We hold the chapel entrance.' },
+            aiMsg,
+        ];
+
+        const prevToastr = globalThis.toastr;
+        const calls = [];
+        globalThis.toastr = {
+            info: (msg, title) => calls.push({ level: 'info', msg, title }),
+            success: (msg, title) => calls.push({ level: 'success', msg, title }),
+            warning: (msg, title) => calls.push({ level: 'warning', msg, title }),
+        };
+        try {
+            // Swipe 0 enrolls Lyra as High Elf Cleric and Aria as Human Warrior
+            const res0 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(res0.applied).toBe(0);
+            expect(settings.classSystemByChat[chatId].raceName).toBe('Human');
+            expect(settings.classSystemByChat[chatId].companions.lyra).toMatchObject({
+                name: 'Lyra',
+                role: 'party',
+                raceName: 'High Elf',
+                activeClassName: 'Cleric',
+            });
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Fey Ancestry')?.owners).toEqual(
+                expect.arrayContaining([expect.objectContaining({ type: 'character', name: 'Lyra' })]),
+            );
+            expect(calls).toHaveLength(0);
+
+            // Pre-gen rollback before generating Swipe 1
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, {
+                mode: 'pregen',
+                forceRollbackToBase: true,
+                markPending: true,
+            })).toBe(true);
+
+            // Swipe 1 applies Forced race change on Lyra and Transformation active on PC Aria
+            aiMsg.swipe_id = 1;
+            aiMsg.mes = [
+                'Fangs sink into Lyra\'s throat as Aria ignites an ancient draconic mantle.',
+                '*(Forced race change [Lyra]: High Elf → Vampire. Cause: Crimson bite)*',
+                '*(Transformation active: Dragon Aspect)*',
+            ].join('\n');
+
+            const res1 = processClassSystemForAssistantMessage(chat, settings, chatId);
+            expect(res1.changed).toBe(true);
+            expect(res1.applied).toBe(2);
+
+            const stateAfter1 = settings.classSystemByChat[chatId];
+            expect(stateAfter1.companions.lyra.raceName).toBe('Vampire');
+            expect(stateAfter1.companions.lyra.forcedRaceArc).toMatchObject({
+                raceName: 'Vampire',
+                priorRaceName: 'High Elf',
+                cause: 'Crimson bite',
+            });
+            expect(stateAfter1.activeFormName).toBe('Dragon Aspect');
+            expect(stateAfter1.activeFormId).toBe('dragon-aspect');
+
+            // [PARTY] species updated to Vampire, [CLASS_SYSTEM] reflects Forced Race and Active Form
+            expect(settings.currentMemo).toContain('Lyra (Vampire, Cleric): 24/24 HP | AC 16');
+            expect(settings.currentMemo).not.toContain('Lyra (High Elf, Cleric): 24/24 HP');
+            expect(settings.currentMemo).toContain('Forced Race: Vampire');
+            expect(settings.currentMemo).toContain('Active Form: ((BADGE)) Dragon Aspect');
+
+            // Skill registry updates Lyra's racial skills and adds Dragon Aspect form skill for Aria
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Intoxicating Glamour')?.owners).toEqual(
+                expect.arrayContaining([expect.objectContaining({ type: 'character', name: 'Lyra' })]),
+            );
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Fey Ancestry')?.owners.some(
+                owner => owner.type === 'character' && owner.name === 'Lyra',
+            )).toBe(false);
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Dragon Aspect Resonance')?.owners).toEqual(
+                expect.arrayContaining([expect.objectContaining({ type: 'character', name: 'Aria' })]),
+            );
+
+            // Companion-prefixed forced race change toast + PC transformation toast fired
+            expect(calls).toHaveLength(2);
+            expect(calls[0]).toMatchObject({
+                level: 'warning',
+                title: 'Class System',
+                msg: 'Lyra — Forced Race Change: High Elf → Vampire',
+            });
+            expect(calls[1]).toMatchObject({
+                level: 'success',
+                title: 'Class System',
+                msg: 'Transformation Active: Dragon Aspect',
+            });
+
+            // Swipe Left back to Swipe 0 -> rolls back Lyra's forced race, PC's active form, [CLASS_SYSTEM] memo, and Lyra's racial skill
+            aiMsg.swipe_id = 0;
+            aiMsg.mes = 'Lyra wards the chapel doorway while Aria watches the shadows.';
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+
+            const rolledState = settings.classSystemByChat[chatId];
+            expect(rolledState.companions.lyra.raceName).toBe('High Elf');
+            expect(rolledState.companions.lyra.forcedRaceArc).toBeNull();
+            expect(rolledState.activeFormName).toBe('');
+            expect(settings.currentMemo).not.toContain('Active Form:');
+            expect(settings.currentMemo).not.toContain('Forced Race: Vampire');
+            expect(findSkillRegistryEntry(settings.skillRegistry, 'Fey Ancestry')?.owners).toEqual(
+                expect.arrayContaining([expect.objectContaining({ type: 'character', name: 'Lyra' })]),
+            );
+
+            // Swipe Right back to Swipe 1 -> cleanly restores Lyra's Vampire forcedRaceArc and Aria's Dragon Aspect
+            aiMsg.swipe_id = 1;
+            aiMsg.mes = [
+                'Fangs sink into Lyra\'s throat as Aria ignites an ancient draconic mantle.',
+                '*(Forced race change [Lyra]: High Elf → Vampire. Cause: Crimson bite)*',
+                '*(Transformation active: Dragon Aspect)*',
+            ].join('\n');
+            expect(handleClassSystemSwipeRollback(chat, settings, chatId, { mode: 'swipe' })).toBe(true);
+            expect(settings.classSystemByChat[chatId].companions.lyra.raceName).toBe('Vampire');
+            expect(settings.classSystemByChat[chatId].companions.lyra.forcedRaceArc?.cause).toBe('Crimson bite');
+            expect(settings.classSystemByChat[chatId].activeFormName).toBe('Dragon Aspect');
+            expect(settings.currentMemo).toContain('Active Form: ((BADGE)) Dragon Aspect');
+            expect(settings.currentMemo).toContain('Forced Race: Vampire');
         } finally {
             globalThis.toastr = prevToastr;
         }

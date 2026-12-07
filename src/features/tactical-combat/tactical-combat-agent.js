@@ -278,6 +278,27 @@ function compactRegistryClass(cls) {
     };
 }
 
+function compactRegistryRace(race) {
+    return {
+        name: race.name,
+        brief: String(race.brief || '').slice(0, 140),
+        traits: race.traits?.summary || '',
+        weaknesses: Array.isArray(race.traits?.weaknesses) ? race.traits.weaknesses.slice(0, 4) : [],
+        innateSkills: (race.innateSkills || []).map(s => s?.name).filter(Boolean).slice(0, 4),
+        awakenedSkill: race.awakened?.skill?.name || '',
+    };
+}
+
+function compactRegistryForm(form) {
+    return {
+        id: form.id,
+        name: form.name,
+        replaceSkills: form.replaceSkills === true,
+        brief: String(form.brief || '').slice(0, 140),
+        skills: (form.skills || []).map(s => s?.name).filter(Boolean).slice(0, 4),
+    };
+}
+
 /**
  * Context JSON for the Encounter Architect.
  * @param {object} context
@@ -303,6 +324,14 @@ export function buildEncounterRequestPayload(context, settings, options = {}) {
     const knownClasses = Object.values(registry.classes || {})
         .slice(0, 10)
         .map(compactRegistryClass);
+    const knownRaces = Object.values(registry.races || {})
+        .filter(r => r?.name && (r.compiled || r.innateSkills?.length))
+        .slice(0, 12)
+        .map(compactRegistryRace);
+    const knownForms = Object.values(registry.forms || {})
+        .filter(f => f?.name && (f.compiled || f.skills?.length))
+        .slice(0, 10)
+        .map(compactRegistryForm);
     const partyLevels = (context?.playerUnits || []).map(u => Math.max(1, Number(u?.level) || 1));
     const avgPartyLevel = partyLevels.length
         ? Math.max(1, Math.round(partyLevels.reduce((s, n) => s + n, 0) / partyLevels.length))
@@ -337,6 +366,8 @@ export function buildEncounterRequestPayload(context, settings, options = {}) {
         ...(sceneCreatures.length ? { sceneCreatures } : {}),
         ...(knownSkills.length ? { knownSkills } : {}),
         ...(knownClasses.length ? { knownClasses } : {}),
+        ...(knownRaces.length ? { knownRaces } : {}),
+        ...(knownForms.length ? { knownForms } : {}),
         rules: {
             enemyCount: '1-8 (exact present count only — solo 3v1 bosses and 1v1 duels are valid; NEVER pad established fights with extra enemies)',
             rosterFidelity: 'If rosterLocked is true, or existingCombat / enemyNames / sceneCreatures establishes exact combatants, match that exact count and those exact identities.',
@@ -1322,6 +1353,7 @@ export function normalizeSpecialEffects(value, state, options = {}) {
             effects.push({
                 type,
                 targetId: target.id,
+                ...(raw.replaceSkills != null ? { replaceSkills: raw.replaceSkills === true } : {}),
                 name: raw.name == null ? undefined : String(raw.name).slice(0, 80),
                 classLabel: raw.classLabel == null ? undefined : String(raw.classLabel).slice(0, 80),
                 ac: raw.ac == null ? undefined : numberOr(raw.ac, target.ac, 1, 40),

@@ -9,9 +9,11 @@ import {
     CLASS_MASTERY_TIERS,
     CLASS_MAX_CUMULATIVE_SAVE_BONUS,
     CLASS_MAX_CUMULATIVE_SKILL_BONUS,
+    CLASS_RACE_DEFAULT_AWAKEN_LEVEL,
     CLASS_SYSTEM_MAX_NPC_CONTEXT,
     CLASS_SYSTEM_MAX_SNAPSHOTS,
     CLASS_SYSTEM_VERSION,
+    RACE_KINDS,
     areClassNamesEquivalent,
     clampMastery,
     getMasteryTier,
@@ -19,9 +21,19 @@ import {
 } from '../src/features/class-system/class-system-constants.js';
 import { parseClassSystemAnnotations } from '../src/features/class-system/class-system-annotations.js';
 import {
+    captureClassSystemSnapshot,
     createEmptyClassSystemState,
+    createEmptyCompanionClassState,
+    createEmptyRaceFields,
     getClassSystemState,
     normalizeClassSystemState,
+    normalizeCompanionClassState,
+    normalizeEvolutionRosterItem,
+    normalizeForcedRaceArc,
+    normalizeRaceFields,
+    normalizeRaceHistoryEntry,
+    normalizeRaceRoster,
+    normalizeTransformationRosterItem,
     removeClassSystemState,
     rollbackClassSystemToMessage,
     saveClassSystemSnapshot,
@@ -33,6 +45,10 @@ import {
     DEFAULT_CLASS_DISCOVERY_PROMPT,
     DEFAULT_CLASS_SYSTEM_COMPANIONS_ADDENDUM,
     DEFAULT_CLASS_SYSTEM_GM_PROMPT,
+    DEFAULT_RACE_EVOLUTIONS_ADDENDUM,
+    DEFAULT_RACE_SYSTEM_ADDENDUM,
+    DEFAULT_TRANSFORMATIONS_ADDENDUM,
+    buildAmbitionHookLines,
     buildClassSystemGmSection,
 } from '../src/features/class-system/class-system-prompts.js';
 import {
@@ -72,6 +88,7 @@ import {
     stripClassSystemBlock,
     syncClassSkillsIntoMemo,
     syncCompanionClassHeaderInPartyMemo,
+    syncSpeciesInMemo,
 } from '../src/features/class-system/class-system-memo.js';
 import {
     extractClassLorebookHints,
@@ -87,6 +104,8 @@ import {
     findSkillClass,
     findSkillRegistryEntry,
     upsertSkillClass,
+    upsertSkillForm,
+    upsertSkillRace,
 } from '../src/features/skill-registry/skill-registry.js';
 
 function makeSettings(overrides = {}) {
@@ -2357,4 +2376,541 @@ describe('Companion & NPC Class Tracking End-to-End & Codex UI', () => {
         expect(compHtml).toContain('Silver Dawn envoy arrived in town');
     });
 });
+
+describe('per-character race, bloodline, roster & snapshot fields', () => {
+    it('exports RACE_KINDS and CLASS_RACE_DEFAULT_AWAKEN_LEVEL', () => {
+        expect(RACE_KINDS).toEqual(['base', 'evolution', 'forced', 'hybrid']);
+        expect(Object.isFrozen(RACE_KINDS)).toBe(true);
+        expect(CLASS_RACE_DEFAULT_AWAKEN_LEVEL).toBe(5);
+    });
+
+    it('creates empty race fields cleanly in user and companion states (including optional initialRaceName)', () => {
+        const emptyRace = createEmptyRaceFields(1234);
+        expect(emptyRace).toEqual({
+            raceId: '',
+            raceName: '',
+            bloodlineAwakened: false,
+            raceHistory: {},
+            forcedRaceArc: null,
+            raceRoster: { evolutions: [], transformations: [] },
+            activeFormId: '',
+            activeFormName: '',
+            raceAmbition: null,
+        });
+
+        const userState = createEmptyClassSystemState('chat-race-1', 'Warrior');
+        expect(userState.raceId).toBe('');
+        expect(userState.raceRoster).toEqual({ evolutions: [], transformations: [] });
+
+        const compNoRace = createEmptyCompanionClassState('Lyra', 'Cleric', 'party');
+        expect(compNoRace.raceId).toBe('');
+        expect(compNoRace.raceHistory).toEqual({});
+
+        const compWithRace = createEmptyCompanionClassState('Sylvi', 'Ranger', 'party', 'Wood Elf');
+        expect(compWithRace.raceId).toBe('wood-elf');
+        expect(compWithRace.raceName).toBe('Wood Elf');
+        expect(compWithRace.bloodlineAwakened).toBe(false);
+        expect(compWithRace.raceHistory['wood-elf']).toMatchObject({
+            raceId: 'wood-elf',
+            name: 'Wood Elf',
+            kind: 'base',
+            awakened: false,
+            reclaimLocked: false,
+            reclaimUnlocked: false,
+        });
+    });
+
+    it('normalizes race history, forced race arc, evolutions/transformations rosters, and race ambitions', () => {
+        const hist = normalizeRaceHistoryEntry({
+            name: 'High Elf',
+            kind: 'evolution',
+            awakened: true,
+            reclaimLocked: true,
+            reclaimSealedBy: 'vampire-thrall',
+            reclaimReason: 'Blood curse',
+            reclaimUnlocked: true,
+            lastActiveAt: 500,
+        });
+        expect(hist).toEqual({
+            raceId: 'high-elf',
+            name: 'High Elf',
+            kind: 'evolution',
+            awakened: true,
+            reclaimLocked: true,
+            reclaimSealedBy: 'vampire-thrall',
+            reclaimReason: 'Blood curse',
+            reclaimUnlocked: true,
+            lastActiveAt: 500,
+        });
+        expect(normalizeRaceHistoryEntry({ name: 'Dwarf', kind: 'invalid' }).kind).toBe('base');
+
+        expect(normalizeForcedRaceArc({
+            raceName: 'Vampire Thrall',
+            priorRaceName: 'High Elf',
+            cause: 'Bitten in the crypt',
+            startedAt: 900,
+        })).toEqual({
+            raceId: 'vampire-thrall',
+            raceName: 'Vampire Thrall',
+            priorRaceId: 'high-elf',
+            priorRaceName: 'High Elf',
+            cause: 'Bitten in the crypt',
+            startedAt: 900,
+        });
+        expect(normalizeForcedRaceArc(null)).toBeNull();
+
+        const evoItem = normalizeEvolutionRosterItem({
+            name: 'Solar Elf [Ready]',
+            condition: 'Bathe in the Sunwell',
+            parents: ['High Elf', 'High Elf'],
+            status: 'ready',
+            gmReady: true,
+            fromRaceId: 'high-elf',
+            addedAt: 100,
+        });
+        expect(evoItem).toMatchObject({
+            id: 'solar-elf',
+            raceId: 'solar-elf',
+            name: 'Solar Elf',
+            parents: ['High Elf'],
+            status: 'ready',
+            gmReady: true,
+            fromRaceId: 'high-elf',
+        });
+
+        const transItem = normalizeTransformationRosterItem({
+            name: 'Vampire Lord',
+            condition: 'Awaken crimson blood',
+            status: 'unlocked',
+            replaceSkills: true,
+            addedAt: 200,
+        });
+        expect(transItem).toMatchObject({
+            id: 'vampire-lord',
+            formId: 'vampire-lord',
+            name: 'Vampire Lord',
+            status: 'unlocked',
+            replaceSkills: true,
+        });
+
+        // Deduplicates evolutions across canonical names, skips active race, and caps each bucket at 24
+        const manyEvos = [
+            { name: 'High Elf', status: 'available', addedAt: 1 }, // matches active race -> skipped
+            { name: 'Solar Elf', condition: 'Old', status: 'available', addedAt: 10 },
+            { name: 'The Solar-Elf', condition: 'New', status: 'ready', gmReady: true, addedAt: 20 }, // canonical dup -> merged
+        ];
+        for (let i = 0; i < 30; i += 1) {
+            manyEvos.push({ name: `Lineage Variant ${i}`, addedAt: 30 + i });
+        }
+        const manyTransforms = [];
+        for (let i = 0; i < 30; i += 1) {
+            manyTransforms.push({ name: `Form Variant ${i}`, status: i === 0 ? 'unlocked' : 'available', addedAt: 10 + i });
+        }
+        const roster = normalizeRaceRoster({ evolutions: manyEvos, transformations: manyTransforms }, 'high-elf', 'High Elf');
+        expect(roster.evolutions).toHaveLength(24);
+        expect(roster.evolutions.some(e => e.raceId === 'high-elf')).toBe(false);
+        expect(roster.evolutions.filter(e => e.raceId === 'solar-elf')).toHaveLength(1);
+        expect(roster.evolutions.find(e => e.raceId === 'solar-elf')).toMatchObject({
+            condition: 'New',
+            status: 'ready',
+            gmReady: true,
+        });
+        expect(roster.transformations).toHaveLength(24);
+
+        // normalizeRaceFields auto-creates raceHistory[raceId] when missing and preserves raceAmbition kinds
+        const normalizedFields = normalizeRaceFields({
+            raceName: 'Dragonkin',
+            bloodlineAwakened: true,
+            activeFormName: 'Elder Wyrm',
+            raceAmbition: { targetName: 'Elder Wyrm', kind: 'transformation' },
+        });
+        expect(normalizedFields.raceId).toBe('dragonkin');
+        expect(normalizedFields.raceHistory.dragonkin).toMatchObject({
+            raceId: 'dragonkin',
+            name: 'Dragonkin',
+            awakened: true,
+        });
+        expect(normalizedFields.activeFormId).toBe('elder-wyrm');
+        expect(normalizedFields.raceAmbition.kind).toBe('transformation');
+
+        const normEvoAmb = normalizeRaceFields({ raceAmbition: { targetName: 'Archfey', kind: 'evolution' } });
+        expect(normEvoAmb.raceAmbition.kind).toBe('evolution');
+        const normReclaimAmb = normalizeRaceFields({ raceAmbition: { targetName: 'Elf', kind: 'reclaim_race' } });
+        expect(normReclaimAmb.raceAmbition.kind).toBe('reclaim_race');
+    });
+
+    it('preserves all race fields for user and companions across snapshots and rollback', () => {
+        const state = createEmptyClassSystemState('chat-race-snap', 'Warrior', 'Half-Elf');
+        state.bloodlineAwakened = true;
+        state.activeFormId = 'moonlit-aspect';
+        state.activeFormName = 'Moonlit Aspect';
+        state.raceRoster.evolutions.push(normalizeEvolutionRosterItem({ name: 'High Elf', status: 'ready', gmReady: true }));
+        state.raceRoster.transformations.push(normalizeTransformationRosterItem({ name: 'Moonlit Aspect', status: 'unlocked', replaceSkills: false }));
+        state.raceAmbition = { targetName: 'High Elf', kind: 'evolution', steps: [] };
+        state.companions.lyra = normalizeCompanionClassState({
+            id: 'lyra',
+            name: 'Lyra',
+            activeClassName: 'Cleric',
+            raceName: 'Human',
+            bloodlineAwakened: false,
+            raceRoster: {
+                evolutions: [{ name: 'Aasimar', status: 'available' }],
+                transformations: [{ name: 'Seraphic Wings', status: 'ready' }],
+            },
+            raceAmbition: { targetName: 'Aasimar', kind: 'evolution', steps: [] },
+        });
+
+        const captured = captureClassSystemSnapshot(state);
+        expect(captured.snapshots).toBeUndefined();
+        expect(captured.raceId).toBe('half-elf');
+        expect(captured.bloodlineAwakened).toBe(true);
+        expect(captured.activeFormId).toBe('moonlit-aspect');
+        expect(captured.raceRoster.evolutions[0].raceId).toBe('high-elf');
+        expect(captured.raceAmbition.kind).toBe('evolution');
+        expect(captured.companions.lyra.raceId).toBe('human');
+        expect(captured.companions.lyra.raceRoster.transformations[0].formId).toBe('seraphic-wings');
+        expect(captured.companions.lyra.raceAmbition.kind).toBe('evolution');
+
+        saveClassSystemSnapshot(state, 1);
+
+        // Mutate via forced race arc on message 2, then roll back to message 1
+        state.raceId = 'vampire';
+        state.raceName = 'Vampire';
+        state.forcedRaceArc = normalizeForcedRaceArc({
+            raceName: 'Vampire',
+            priorRaceName: 'Half-Elf',
+            cause: 'Curse of blood',
+            startedAt: 200,
+        });
+        state.companions.lyra.raceId = 'thrall';
+        state.companions.lyra.raceName = 'Thrall';
+        saveClassSystemSnapshot(state, 2);
+
+        const rolled = rollbackClassSystemToMessage(state, 1);
+        expect(rolled.ok).toBe(true);
+        expect(state.raceId).toBe('half-elf');
+        expect(state.raceName).toBe('Half-Elf');
+        expect(state.forcedRaceArc).toBeNull();
+        expect(state.activeFormId).toBe('moonlit-aspect');
+        expect(state.companions.lyra.raceId).toBe('human');
+        expect(state.companions.lyra.raceRoster.evolutions[0].raceId).toBe('aasimar');
+    });
+});
+
+describe('Race System GM prompt integration, canonical world races, memo serialization & syncSpeciesInMemo', () => {
+    it('gates race, evolution, and transformation addenda strictly on opt-in toggles and formats lineage ambitions cleanly', () => {
+        const settings = makeSettings({
+            classSystemRacesEnabled: false,
+            classSystemRaceEvolutionsEnabled: true,
+            classSystemTransformationsEnabled: true,
+            classSystemTrackCompanions: true,
+        });
+        const state = createEmptyClassSystemState('chat-race-gm', 'Warrior', 'High Elf');
+        state.bloodlineAwakened = true;
+        state.activeFormId = 'starlight-aspect';
+        state.activeFormName = 'Starlight Aspect';
+        state.raceRoster.evolutions.push(normalizeEvolutionRosterItem({ name: 'Solar Elf', status: 'ready', gmReady: true }));
+        state.raceRoster.transformations.push(normalizeTransformationRosterItem({ name: 'Starlight Aspect', status: 'unlocked', replaceSkills: false }));
+        state.raceAmbition = {
+            targetName: 'Solar Elf',
+            kind: 'evolution',
+            status: 'active',
+            steps: [
+                { id: 'sun-rite', label: 'Bathe in the Sunwell', type: 'narrative', done: false, hooks: [{ id: 'h1', summary: 'Rumor of Sunwell pilgrimage', status: 'active' }] },
+                { id: 'lvl-6', label: 'Reach Level 6', type: 'mechanical', done: false },
+            ],
+        };
+
+        // Disabled -> NO race addenda or race context
+        const offPrompt = buildClassSystemGmSection(settings, state, settings.skillRegistry);
+        expect(offPrompt).not.toContain('Race & Species Heritage System');
+        expect(offPrompt).not.toContain('Active Race:');
+        expect(offPrompt).not.toContain('Pinned Lineage/Form Ambition');
+
+        // Race system only -> includes DEFAULT_RACE_SYSTEM_ADDENDUM, excludes evolutions & transformations addenda
+        const raceOnlySettings = { ...settings, classSystemRacesEnabled: true, classSystemRaceEvolutionsEnabled: false, classSystemTransformationsEnabled: false };
+        const raceOnlyPrompt = buildClassSystemGmSection(raceOnlySettings, state, settings.skillRegistry);
+        expect(raceOnlyPrompt).toContain(DEFAULT_RACE_SYSTEM_ADDENDUM);
+        expect(raceOnlyPrompt).not.toContain(DEFAULT_RACE_EVOLUTIONS_ADDENDUM);
+        expect(raceOnlyPrompt).not.toContain(DEFAULT_TRANSFORMATIONS_ADDENDUM);
+        expect(raceOnlyPrompt).toContain('Active Race: High Elf (Bloodline Awakened)');
+        expect(raceOnlyPrompt).not.toContain('Known Evolutions:');
+        expect(raceOnlyPrompt).not.toContain('Known Transformations:');
+
+        // All three enabled + compiled races & forms + canonical world races + companions
+        upsertSkillRace(settings, {
+            name: 'High Elf',
+            compiled: true,
+            traits: { summary: 'Astral grace and keen arcane perception', affinities: ['Arcane', 'Light'], weaknesses: ['Cold Iron'] },
+            innateSkills: [{ name: 'Darkvision', passive: true }, { name: 'Fey Step', utility: true }],
+        });
+        upsertSkillRace(settings, {
+            name: 'Goblin',
+            compiled: true,
+            traits: { summary: 'Cavern-adapted raiders', weaknesses: ['Sunlight'] },
+            innateSkills: [{ name: 'Pack Tactics', passive: true }],
+        });
+        upsertSkillRace(settings, {
+            name: 'Wood Elf',
+            compiled: true,
+            traits: { summary: 'Forest agility', affinities: ['Nature'] },
+            innateSkills: [{ name: 'Forest Stride', passive: true }],
+        });
+        // Add 6 extra scene-mentioned compiled races to verify cap at 6
+        for (let i = 1; i <= 7; i += 1) {
+            upsertSkillRace(settings, {
+                name: `SceneRace${i}`,
+                compiled: true,
+                traits: { summary: `Trait ${i}` },
+                innateSkills: [{ name: `Skill${i}`, passive: true }],
+            });
+        }
+        upsertSkillRace(settings, {
+            name: 'UncompiledOgre',
+            compiled: false,
+            traits: { summary: 'Should be ignored because not compiled' },
+        });
+        upsertSkillForm(settings, {
+            name: 'Starlight Aspect',
+            compiled: true,
+            replaceSkills: false,
+            skills: [{ name: 'Astral Beam', kind: 'attack', damage: '1d8' }],
+        });
+        upsertSkillForm(settings, {
+            name: 'Wyrm True Form',
+            compiled: true,
+            replaceSkills: true,
+            skills: [{ name: 'Dragon Breath', kind: 'attack', damage: '2d8' }],
+        });
+
+        state.companions.lyra = normalizeCompanionClassState({
+            id: 'lyra',
+            name: 'Lyra',
+            role: 'party',
+            activeClassName: 'Cleric',
+            mastery: 58,
+            raceName: 'Wood Elf',
+            activeFormName: 'Seraphic Wings',
+            raceAmbition: {
+                targetName: 'Aasimar',
+                kind: 'evolution',
+                status: 'ready',
+                steps: [{ id: 's1', label: 'Ascend', type: 'narrative', done: true }],
+            },
+        });
+
+        const fullSettings = makeSettings({
+            skillRegistry: settings.skillRegistry,
+            classSystemRacesEnabled: true,
+            classSystemRaceEvolutionsEnabled: true,
+            classSystemTransformationsEnabled: true,
+            classSystemTrackCompanions: true,
+        });
+        const fullPrompt = buildClassSystemGmSection(fullSettings, state, settings.skillRegistry, {
+            presentNames: ['Goblin Chief', 'UncompiledOgre'],
+            recentNarrative: 'SceneRace1, SceneRace2, SceneRace3, SceneRace4, SceneRace5, SceneRace6, and SceneRace7 watched from the ridge.',
+        });
+
+        expect(fullPrompt).toContain(DEFAULT_RACE_SYSTEM_ADDENDUM);
+        expect(fullPrompt).toContain(DEFAULT_RACE_EVOLUTIONS_ADDENDUM);
+        expect(fullPrompt).toContain(DEFAULT_TRANSFORMATIONS_ADDENDUM);
+        expect(fullPrompt).toContain('Active Race: High Elf (Bloodline Awakened) — Astral grace and keen arcane perception | Affinities: Arcane, Light | Weaknesses: Cold Iron');
+        expect(fullPrompt).toContain('Active Transformation Form: Starlight Aspect (Additive Aspect)');
+        expect(fullPrompt).toContain('Known Evolutions: Solar Elf [Ready]');
+        expect(fullPrompt).toContain('Known Transformations: Starlight Aspect [Active]');
+        expect(fullPrompt).toContain('Canonical World Races (apply consistently to all members of these species):');
+        expect(fullPrompt).toContain('- High Elf: Darkvision, Fey Step |');
+        expect(fullPrompt).toContain('- Goblin: Pack Tactics |');
+        expect(fullPrompt).toContain('- Wood Elf: Forest Stride |');
+        expect(fullPrompt).not.toContain('UncompiledOgre');
+        // Verify canonical races cap <= 6 lines
+        const canonicalHeaderIdx = fullPrompt.indexOf('Canonical World Races (apply consistently to all members of these species):');
+        const canonicalEndIdx = fullPrompt.indexOf('Party Companion Classes:', canonicalHeaderIdx);
+        const canonicalBlockLines = fullPrompt.slice(canonicalHeaderIdx, canonicalEndIdx).split('\n').slice(1).filter(l => l.startsWith('- '));
+        expect(canonicalBlockLines).toHaveLength(6);
+
+        // Forced Race Arc seals prior race in raceHistory, and Full-Shift form renders (Full-Shift)
+        state.raceId = 'dusk-thrall';
+        state.raceName = 'Dusk Thrall';
+        state.activeFormId = 'wyrm-true-form';
+        state.activeFormName = 'Wyrm True Form';
+        state.forcedRaceArc = normalizeForcedRaceArc({
+            raceName: 'Dusk Thrall',
+            priorRaceName: 'High Elf',
+            cause: 'Moonstone curse',
+        });
+        state.raceHistory['high-elf'] = normalizeRaceHistoryEntry({
+            name: 'High Elf',
+            reclaimLocked: true,
+            reclaimSealedBy: 'dusk-thrall',
+            reclaimReason: 'Moonstone curse',
+        });
+        const forcedPrompt = buildClassSystemGmSection(fullSettings, state, settings.skillRegistry);
+        expect(forcedPrompt).toContain('Active Race: Dusk Thrall');
+        expect(forcedPrompt).toContain('Forced Race Arc Active: Dusk Thrall (Cause: Moonstone curse).');
+        expect(forcedPrompt).toContain('Sealed Past Races');
+        expect(forcedPrompt).toContain('High Elf (Sealed — Moonstone curse)');
+        expect(forcedPrompt).toContain('Active Transformation Form: Wyrm True Form (Full-Shift)');
+
+        expect(fullPrompt).toContain('Lyra — Wood Elf · Cleric (Adept, 58/100, Form: Seraphic Wings, Lineage: Aasimar)');
+        expect(fullPrompt).toContain('Pinned Lineage/Form Ambition: Solar Elf (OOC');
+        expect(fullPrompt).toContain('Lineage ambition progress: Solar Elf [<step-id>]. Milestone:');
+        expect(fullPrompt).toContain('<!-- Lineage hook: Solar Elf [<step-id>]');
+        expect(fullPrompt).toContain('<!-- Lineage hook closed: Solar Elf [<step-id>]');
+        expect(fullPrompt).toContain('Pinned Lineage/Form Ambition (Lyra): Aasimar has ALL checklist steps complete (READY)');
+        expect(fullPrompt).toContain('Race evolution [Lyra]');
+        expect(fullPrompt).toContain('Transformation unlocked [Lyra]');
+        expect(fullPrompt).toContain('Race reclaimed [Lyra]');
+
+        // Direct buildAmbitionHookLines check: class mode unchanged vs lineage mode
+        const classLines = buildAmbitionHookLines({ targetName: 'Knight', status: 'ready', steps: [] }, '').join('\n');
+        expect(classLines).toContain('Pinned Ambition: Knight');
+        expect(classLines).toContain('Class change');
+        const lineageLines = buildAmbitionHookLines({ targetName: 'Solar Elf', status: 'blocked', blockedReason: 'Sunwell sealed', steps: [] }, 'Lyra', { mode: 'lineage' }).join('\n');
+        expect(lineageLines).toContain('Pinned Lineage/Form Ambition (Lyra): Solar Elf is currently BLOCKED (Sunwell sealed)');
+    });
+
+    it('renders race, forced race arc, active form, lineage goal, evolutions, transformations, and companion races in [CLASS_SYSTEM] without leaking hidden hooks', () => {
+        const settings = makeSettings();
+        upsertSkillClass(settings, makeClassCard('Warrior'));
+
+        // Empty raceName -> untouched existing lines
+        const noRaceState = createEmptyClassSystemState('chat-no-race', 'Warrior');
+        const noRaceBlock = buildClassSystemMemoBlock(noRaceState, settings.skillRegistry);
+        expect(noRaceBlock).not.toContain('Race:');
+        expect(noRaceBlock).not.toContain('Lineage Goal:');
+
+        const state = createEmptyClassSystemState('chat-race-memo', 'Warrior', 'High Elf');
+        state.bloodlineAwakened = true;
+        state.forcedRaceArc = normalizeForcedRaceArc({ raceName: 'Vampire Thrall', priorRaceName: 'High Elf', cause: 'Blood pact' });
+        state.activeFormId = 'vampire-lord';
+        state.activeFormName = 'Vampire Lord';
+        state.raceAmbition = {
+            targetName: 'Solar Elf',
+            kind: 'evolution',
+            status: 'active',
+            hooks: [{ id: 'gh', summary: 'SECRET_LINEAGE_GENERAL_HOOK', status: 'active' }],
+            steps: [
+                { id: 's1', label: 'Purify the blood pact', type: 'narrative', done: true, hooks: [{ id: 'sh1', summary: 'SECRET_LINEAGE_STEP_HOOK', status: 'active' }] },
+                { id: 's2', label: 'Bathe in the Sunwell', type: 'narrative', done: false },
+            ],
+        };
+        state.raceRoster.evolutions = [
+            normalizeEvolutionRosterItem({ name: 'Solar Elf', status: 'ready', gmReady: true, condition: 'Sunwell rite' }),
+            normalizeEvolutionRosterItem({ name: 'Lost Form', status: 'lost', reason: 'Corrupted' }),
+        ];
+        state.raceRoster.transformations = [
+            normalizeTransformationRosterItem({ name: 'Vampire Lord', status: 'unlocked' }),
+            normalizeTransformationRosterItem({ name: 'Dire Bat', status: 'unlocked', condition: 'Nightfall' }),
+            normalizeTransformationRosterItem({ name: 'Astral Aspect', status: 'ready', gmReady: true }),
+            normalizeTransformationRosterItem({ name: 'Mist Form', status: 'available', condition: 'Survive fog' }),
+            normalizeTransformationRosterItem({ name: 'Dead Form', status: 'lost', reason: 'Banished' }),
+        ];
+        state.companions.lyra = normalizeCompanionClassState({
+            id: 'lyra',
+            name: 'Lyra',
+            role: 'party',
+            activeClassName: 'Cleric',
+            mastery: 58,
+            raceName: 'High Elf',
+        });
+
+        const memoBlock = buildClassSystemMemoBlock(state, settings.skillRegistry);
+        expect(memoBlock).toContain('Active Class: ((BADGE)) Warrior (Novice)');
+        expect(memoBlock).toContain('Mastery: ((XPBAR)) 0/100');
+        expect(memoBlock).toContain('Race: ((BADGE)) High Elf (Awakened)');
+        expect(memoBlock).toContain('Forced Race Arc: ((INFO)) Vampire Thrall · Blood pact');
+        expect(memoBlock).toContain('Active Form: ((BADGE)) Vampire Lord');
+        expect(memoBlock).toContain('Lineage Goal: Solar Elf — Progress: ((PROGRESS)) 1/2 (Active)');
+        expect(memoBlock).toContain('((OBJ)) ✓ Purify the blood pact');
+        expect(memoBlock).toContain('((OBJ)) ○ Bathe in the Sunwell');
+        expect(memoBlock).toContain('Evolutions: Solar Elf [Ready] (Sunwell rite)');
+        expect(memoBlock).not.toContain('Lost Form');
+        expect(memoBlock).toContain('Transformations: Vampire Lord [Active]; Dire Bat [Unlocked] (Nightfall); Astral Aspect [Ready]; Mist Form (Survive fog)');
+        expect(memoBlock).not.toContain('Dead Form');
+        expect(memoBlock).toContain('Companions: Lyra — High Elf · Cleric (Adept, 58/100)');
+        expect(memoBlock).not.toContain('SECRET_LINEAGE_GENERAL_HOOK');
+        expect(memoBlock).not.toContain('SECRET_LINEAGE_STEP_HOOK');
+
+        // Opting out via includeRaces: false keeps output free of race/form/lineage/evolution/transformation lines
+        const suppressedBlock = buildClassSystemMemoBlock(state, settings.skillRegistry, { includeRaces: false });
+        expect(suppressedBlock).not.toContain('Race:');
+        expect(suppressedBlock).not.toContain('Forced Race Arc:');
+        expect(suppressedBlock).not.toContain('Active Form:');
+        expect(suppressedBlock).not.toContain('Lineage Goal:');
+        expect(suppressedBlock).not.toContain('Evolutions:');
+        expect(suppressedBlock).not.toContain('Transformations:');
+        expect(suppressedBlock).toContain('Companions: Lyra — Cleric (Adept, 58/100)');
+    });
+
+    it('synchronizes PC and companion species in [CHARACTER] and [PARTY] without corrupting single-segment class headers', () => {
+        // 1. Explicit Species/Race line in [CHARACTER]
+        const pcExplicit = `[CHARACTER]
+Aria (Paladin): 24/24 HP
+Species: Human
+[/CHARACTER]`;
+        expect(syncSpeciesInMemo(pcExplicit, 'Aria', 'High Elf', true)).toBe(`[CHARACTER]
+Aria (Paladin): 24/24 HP
+Species: High Elf
+[/CHARACTER]`);
+
+        // 2. Multi-part header in [CHARACTER] (comma & slash with Level preserved)
+        const pcMultiComma = `[CHARACTER]
+Aria (Human, Paladin, Level 4): 32/32 HP
+[/CHARACTER]`;
+        expect(syncSpeciesInMemo(pcMultiComma, 'Aria', 'Solar Elf', true)).toBe(`[CHARACTER]
+Aria (Solar Elf, Paladin, Level 4): 32/32 HP
+[/CHARACTER]`);
+
+        const pcMultiSlash = `[CHARACTER]
+Aria (Human / Paladin, Lv 4): 32/32 HP
+[/CHARACTER]`;
+        expect(syncSpeciesInMemo(pcMultiSlash, 'Aria', 'Solar Elf', true)).toBe(`[CHARACTER]
+Aria (Solar Elf / Paladin, Lv 4): 32/32 HP
+[/CHARACTER]`);
+
+        // 3. Single-segment class header in [CHARACTER] must NEVER be corrupted!
+        const pcClassOnly = `[CHARACTER]
+Aria (Paladin): 24/24 HP
+[/CHARACTER]`;
+        expect(syncSpeciesInMemo(pcClassOnly, 'Aria', 'High Elf', true)).toBe(pcClassOnly);
+
+        const pcClassWithLevel = `[CHARACTER]
+Aria (Paladin, Level 4): 32/32 HP
+[/CHARACTER]`;
+        expect(syncSpeciesInMemo(pcClassWithLevel, 'Aria', 'High Elf', true)).toBe(pcClassWithLevel);
+
+        // 4. Companion entries in [PARTY]: explicit Race line vs multi-part header vs single-segment protection
+        const partyMemo = `[CHARACTER]
+Aria (Paladin): 24/24 HP
+[/CHARACTER]
+
+[PARTY]
+- Lyra (Cleric, Lv 3): 24/24 HP
+Race: Human
+* <b>Sera</b> (High Elf, Cleric, Level 4): 20/20 HP
+• ((NPC)) Kael (Half-Elf / Rogue): 22/22 HP
+Bram (Fighter): 28/28 HP
+[/PARTY]`;
+
+        let syncedParty = syncSpeciesInMemo(partyMemo, 'Lyra', 'Aasimar', false);
+        syncedParty = syncSpeciesInMemo(syncedParty, 'sera', 'Solar Elf', false);
+        syncedParty = syncSpeciesInMemo(syncedParty, 'Kael', 'Dark Elf', false);
+        syncedParty = syncSpeciesInMemo(syncedParty, 'Bram', 'Dwarf', false); // Single-segment class-only -> untouched
+
+        expect(syncedParty).toBe(`[CHARACTER]
+Aria (Paladin): 24/24 HP
+[/CHARACTER]
+
+[PARTY]
+- Lyra (Cleric, Lv 3): 24/24 HP
+Race: Aasimar
+* <b>Sera</b> (Solar Elf, Cleric, Level 4): 20/20 HP
+• ((NPC)) Kael (Dark Elf / Rogue): 22/22 HP
+Bram (Fighter): 28/28 HP
+[/PARTY]`);
+    });
+});
+
+
 

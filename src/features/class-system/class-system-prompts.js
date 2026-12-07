@@ -8,7 +8,7 @@
  */
 
 import * as classSystemConstants from './class-system-constants.js';
-import { findSkillClass, slugifySkill } from '../skill-registry/skill-registry.js';
+import { findSkillClass, findSkillForm, findSkillRace, slugifySkill } from '../skill-registry/skill-registry.js';
 
 const { getMasteryTier } = classSystemConstants;
 const CLASS_SYSTEM_MAX_NPC_CONTEXT = Number(classSystemConstants.CLASS_SYSTEM_MAX_NPC_CONTEXT) > 0
@@ -86,6 +86,43 @@ export const DEFAULT_CLASS_SYSTEM_COMPANIONS_ADDENDUM = `### Companion & Recurri
   - Ambition annotations: \`*(Ambition set [<Name>]: <ClassName>)*\`, \`*(Ambition cleared [<Name>])*\`, \`*(Ambition progress [<Name>]: <ClassName> [<step-id>]. Milestone: <...>)*\`
   - Hidden ambition hooks: \`<!-- Ambition hook [<Name>]: <ClassName> [<step-id>] — <lead> -->\` and \`<!-- Ambition hook closed [<Name>]: <ClassName> [<step-id>] — <reason> -->\`
 - Use \`[<Name>]\` selectively for meaningful companion/NPC growth, forced arcs, or companion ambitions rather than spamming mastery ticks for background bystanders.`;
+
+export const DEFAULT_RACE_SYSTEM_ADDENDUM = `### Race & Species Heritage System (Opt-In Enabled)
+- **Canonical Species Consistency:** Compiled Race Cards and \`Canonical World Races\` in \`[CLASS_SYSTEM_CONTEXT]\` are canonical across ALL members of that species (PC, companions, NPCs, and enemies). Consistently honor their innate racial traits, sensory abilities (such as Darkvision or keen senses), affinities, and weaknesses in narration and world reactions.
+- **Establishing Species & Early Bloodline Awakening:**
+  - If a character's species was previously unset and is established in narration, emit: \`*(Race: <RaceName>)*\`
+  - If a character awakens their dormant racial bloodline skill early through a defining narrative ordeal before reaching its normal level threshold, emit: \`*(Bloodline awakened: <RaceName> — <reason>)*\`
+- **Companion Targeting:** When companion tracking is enabled, bracketed \`[<CharName>]\` target syntax works on all race, bloodline, evolution, transformation, and lineage annotations (e.g. \`*(Race [Lyra]: High Elf)*\`, \`*(Bloodline awakened [Lyra]: High Elf — ...)*\`).`;
+
+export const DEFAULT_RACE_EVOLUTIONS_ADDENDUM = `### Optional Racial Evolutions & Lineage Ambitions (Opt-In Enabled)
+- Surface racial evolution paths organically when bloodline awakenings, catalysts, relics, ancestral rites, or world lore justify them—never reveal duplicate evolutions already listed under \`Known Evolutions\` in \`[CLASS_SYSTEM_CONTEXT]\` or {{user}}'s active race.
+- **Evolution & Lineage Annotations:**
+  - Reveal an evolution option: \`*(Evolution option revealed: <RaceName>. Condition: <...>)*\`
+  - Mark an evolution ready/unlocked in play: \`*(Evolution option ready: <RaceName>. Reason: <...>)*\`
+  - Update an evolution's condition: \`*(Evolution option updated: <RaceName>. New condition: <...>)*\`
+  - Mark a lost evolution path: \`*(Evolution option lost: <RaceName>. Reason: <...>)*\`
+  - Perform a racial evolution transition: \`*(Race evolution: <OldRace> → <NewRace>. Reason: <...>)*\`
+  - Lineage Ambition set / cleared / milestone:
+    - \`*(Lineage ambition set: <Target>)*\`
+    - \`*(Lineage ambition cleared)*\`
+    - \`*(Lineage ambition progress: <Target> [<step-id>]. Milestone: <...>)*\` — emit ONLY when an unmet narrative milestone is fully fulfilled; NEVER re-emit for completed (\`✓\`) or mechanical steps.
+  - Hidden GM-only Lineage hook tags (invisible to the player, remembered across turns):
+    - Plant/update a lead: \`<!-- Lineage hook: <Target> [<step-id>] — <concise lead> -->\`
+    - Retire/close a lead: \`<!-- Lineage hook closed: <Target> [<step-id>] — <reason> -->\``;
+
+export const DEFAULT_TRANSFORMATIONS_ADDENDUM = `### Optional Transformations & Forced Species Arcs (Opt-In Enabled)
+- **Toggleable Forms (Full-Shift & Additive Aspects):** Forms may be discovered in story, unlocked, lost, toggled active, and ended without erasing the character's underlying species:
+  - Discover a form: \`*(Transformation discovered: <FormName>. Condition: <...>)*\`
+  - Unlock a form: \`*(Transformation unlocked: <FormName>. Reason: <...>)*\`
+  - Lose access to a form: \`*(Transformation lost: <FormName>. Reason: <...>)*\`
+  - Activate a form: \`*(Transformation active: <FormName>)*\`
+  - End / revert a form: \`*(Transformation ended: <FormName>)*\`
+- **Forced Species Transformations & Reclaim:** Curses, dark rituals, parasitic bindings, or transformative afflictions can force a species change, sealing the original race until cured or reclaimed:
+  - Forced species change (seals original race): \`*(Forced race change: <OldRace> → <NewRace>. Cause: <...>)*\`
+  - Reclaim / unseal original race (never snap back casually without earning a cure or purification): \`*(Race reclaimed: <RaceName>. Reason: <...>)*\`
+- **Lineage Ambitions & Hidden Hooks for Forms / Reclaim:** Characters can pin a Lineage Ambition to unlock a transformation form or reclaim a sealed original race using:
+  - \`*(Lineage ambition set: <Target>)*\`, \`*(Lineage ambition cleared)*\`, \`*(Lineage ambition progress: <Target> [<step-id>]. Milestone: <...>)*\`
+  - \`<!-- Lineage hook: <Target> [<step-id>] — <concise lead> -->\` and \`<!-- Lineage hook closed: <Target> [<step-id>] — <reason> -->\``;
 
 export const DEFAULT_CLASS_COMPILER_PROMPT = `You are the Dynamic Class Card Compiler. Given a class name, campaign setting, active lorebooks, and recent narrative context, compile ONE balanced, story-grounded Class Card as a single strict JSON object.
 
@@ -282,13 +319,22 @@ function isNameMentionedInText(name, text) {
     return rx.test(text);
 }
 
-function formatCompanionContextEntry(comp) {
+function formatCompanionContextEntry(comp, options = {}) {
+    const includeRaces = options?.includeRaces === true;
     const className = comp.activeClassName || comp.className || 'Unclassed';
+    const raceName = includeRaces ? String(comp.raceName || '').trim() : '';
+    const classDisplay = raceName ? `${raceName} · ${className}` : className;
     const mastery = Math.max(0, Math.min(100, Math.round(Number(comp.mastery) || 0)));
     const tierLabel = getMasteryTier(mastery).label;
     const extras = [];
     if (comp.forcedArc?.className) {
         extras.push(`Forced: ${comp.forcedArc.className}`);
+    }
+    if (includeRaces && comp.forcedRaceArc?.raceName) {
+        extras.push(`Forced Race: ${comp.forcedRaceArc.raceName}`);
+    }
+    if (includeRaces && comp.activeFormName) {
+        extras.push(`Form: ${comp.activeFormName}`);
     }
     const sealedNames = Object.values(comp.history || {})
         .filter(entry => entry && entry.classId && entry.classId !== comp.activeClassId && entry.reclaimLocked === true && entry.name)
@@ -299,20 +345,33 @@ function formatCompanionContextEntry(comp) {
     if (comp.ambition?.targetName) {
         extras.push(`Ambition: ${comp.ambition.targetName}`);
     }
+    if (includeRaces && comp.raceAmbition?.targetName) {
+        extras.push(`Lineage: ${comp.raceAmbition.targetName}`);
+    }
     const extraStr = extras.length > 0 ? `, ${extras.join(', ')}` : '';
-    return `${comp.name} — ${className} (${tierLabel}, ${mastery}/100${extraStr})`;
+    return `${comp.name} — ${classDisplay} (${tierLabel}, ${mastery}/100${extraStr})`;
 }
 
 /**
  * Build rich GM ambition hook lines for either `{{user}}` (`subjectName = ''`)
  * or a tracked companion/NPC (`subjectName = 'Name'`).
  *
+ * Supports `options.mode === 'lineage'` for Racial Evolution / Transformation /
+ * Race Reclaim ambitions alongside the default `'class'` mode.
+ *
  * @param {object|null} ambition
  * @param {string} [subjectName]
+ * @param {{ mode?: 'class'|'lineage' }} [options]
  * @returns {string[]}
  */
-function buildAmbitionHookLines(ambition, subjectName = '') {
+export function buildAmbitionHookLines(ambition, subjectName = '', options = {}) {
     if (!ambition || !ambition.targetName) return [];
+
+    const isLineage = options?.mode === 'lineage';
+    const labelPrefix = isLineage ? 'Pinned Lineage/Form Ambition' : 'Pinned Ambition';
+    const progressTag = isLineage ? 'Lineage ambition progress' : 'Ambition progress';
+    const hookTag = isLineage ? 'Lineage hook' : 'Ambition hook';
+    const hookClosedTag = isLineage ? 'Lineage hook closed' : 'Ambition hook closed';
 
     const cleanSubject = String(subjectName || '').trim();
     const targetBracket = cleanSubject ? ` [${cleanSubject}]` : '';
@@ -325,12 +384,20 @@ function buildAmbitionHookLines(ambition, subjectName = '') {
     const completedSteps = steps.filter(s => s && s.done);
 
     if (ambition.status === 'blocked') {
+        const alternateHint = isLineage
+            ? 'alternate catalyst, cure, or unconventional route'
+            : 'alternate mentor, relic, or unconventional route';
         return [
-            `Pinned Ambition${headerScope}: ${ambition.targetName} is currently BLOCKED (${ambition.blockedReason || 'original path lost'}). If organically fitting, surface rumors of an alternate mentor, relic, or unconventional route without forcing it.`,
+            `${labelPrefix}${headerScope}: ${ambition.targetName} is currently BLOCKED (${ambition.blockedReason || 'original path lost'}). If organically fitting, surface rumors of an ${alternateHint} without forcing it.`,
         ];
     }
 
     if (ambition.status === 'ready') {
+        if (isLineage) {
+            return [
+                `${labelPrefix}${headerScope}: ${ambition.targetName} has ALL checklist steps complete (READY) — do NOT emit ${progressTag} or ${hookTag}. When ${subjectLabel} takes a fitting moment to embrace the transition, emit *(Race evolution${targetBracket}: <OldRace> → ${ambition.targetName}. Reason: ...)*, *(Transformation unlocked${targetBracket}: ${ambition.targetName}. Reason: ...)*, or *(Race reclaimed${targetBracket}: ${ambition.targetName}. Reason: ...)*.`,
+            ];
+        }
         return [
             `Pinned Ambition${headerScope}: ${ambition.targetName} has ALL checklist steps complete (READY) — do NOT emit Ambition progress or Ambition hook. When ${subjectLabel} takes a fitting moment to embrace the transition, emit *(Class change${targetBracket}: <Old> → ${ambition.targetName}. Reason: ...)* or *(Hybrid class formed${targetBracket}: ${ambition.targetName} — combines <ClassA> and <ClassB>. Reason: ...)*.`,
         ];
@@ -338,7 +405,7 @@ function buildAmbitionHookLines(ambition, subjectName = '') {
 
     if (unmetNarrative.length === 0 && unmetMechanical.length > 0) {
         const lines = [
-            `Pinned Ambition${headerScope}: ${ambition.targetName} — All narrative milestones are COMPLETE.`,
+            `${labelPrefix}${headerScope}: ${ambition.targetName} — All narrative milestones are COMPLETE.`,
         ];
         if (completedSteps.length > 0) {
             lines.push('Completed steps:');
@@ -350,13 +417,13 @@ function buildAmbitionHookLines(ambition, subjectName = '') {
         for (const step of unmetMechanical) {
             lines.push(`- ○ [${step.id}] ${step.label} — tracked automatically by code`);
         }
-        lines.push('Do NOT emit Ambition progress or Ambition hook again; wait for code-tracked mechanical progress to finish.');
+        lines.push(`Do NOT emit ${progressTag} or ${hookTag} again; wait for code-tracked mechanical progress to finish.`);
         return lines;
     }
 
     if (unmetNarrative.length > 0) {
         const lines = [
-            `Pinned Ambition${headerScope}: ${ambition.targetName} (OOC — NPCs do not know this goal).`,
+            `${labelPrefix}${headerScope}: ${ambition.targetName} (OOC — NPCs do not know this goal).`,
             `Unmet narrative milestones to weave organic hooks for (never railroad; let ${subjectLabel} choose whether to pursue them):`,
         ];
 
@@ -381,23 +448,23 @@ function buildAmbitionHookLines(ambition, subjectName = '') {
         }
 
         if (completedSteps.length > 0) {
-            lines.push('Already completed (DONE — NEVER re-emit Ambition progress or Ambition hook for these):');
+            lines.push(`Already completed (DONE — NEVER re-emit ${progressTag} or ${hookTag} for these):`);
             for (const step of completedSteps) {
                 lines.push(`- ✓ [${step.id}] ${step.label}`);
             }
         }
 
         if (unmetMechanical.length > 0) {
-            lines.push('Auto-tracked mechanical requirements (tracked by code — NEVER emit Ambition progress for these):');
+            lines.push(`Auto-tracked mechanical requirements (tracked by code — NEVER emit ${progressTag} for these):`);
             for (const step of unmetMechanical) {
                 lines.push(`- ○ [${step.id}] ${step.label}`);
             }
         }
 
         lines.push(
-            `- If you plant a new subtle lead/rumor/clue for an unmet step (avoid duplicating active leads above), append hidden tag: <!-- Ambition hook${targetBracket}: ${ambition.targetName} [<step-id>] — <short lead summary> -->`,
-            `- If a planted lead goes stale or is abandoned, append: <!-- Ambition hook closed${targetBracket}: ${ambition.targetName} [<step-id>] — <summary or reason> -->`,
-            `- Emit *(Ambition progress${targetBracket}: ${ambition.targetName} [<step-id>]. Milestone: <summary>)* ONLY when that milestone is fully completed.`,
+            `- If you plant a new subtle lead/rumor/clue for an unmet step (avoid duplicating active leads above), append hidden tag: <!-- ${hookTag}${targetBracket}: ${ambition.targetName} [<step-id>] — <short lead summary> -->`,
+            `- If a planted lead goes stale or is abandoned, append: <!-- ${hookClosedTag}${targetBracket}: ${ambition.targetName} [<step-id>] — <summary or reason> -->`,
+            `- Emit *(${progressTag}${targetBracket}: ${ambition.targetName} [<step-id>]. Milestone: <summary>)* ONLY when that milestone is fully completed.`,
         );
         return lines;
     }
@@ -405,18 +472,180 @@ function buildAmbitionHookLines(ambition, subjectName = '') {
     return [];
 }
 
+function formatRaceTraitsCompact(raceCard) {
+    if (!raceCard || typeof raceCard !== 'object') return '';
+    const bits = [];
+    if (raceCard.traits?.summary) bits.push(raceCard.traits.summary);
+    if (Array.isArray(raceCard.traits?.affinities) && raceCard.traits.affinities.length) {
+        bits.push(`Affinities: ${raceCard.traits.affinities.join(', ')}`);
+    }
+    if (Array.isArray(raceCard.traits?.weaknesses) && raceCard.traits.weaknesses.length) {
+        bits.push(`Weaknesses: ${raceCard.traits.weaknesses.join(', ')}`);
+    }
+    return bits.join(' | ');
+}
+
+function collectCanonicalWorldRaceLines(state, registry, trackedCompanions, extraContext = {}) {
+    const races = Object.values(registry?.races || {});
+    if (!races.length) return [];
+
+    const compiledRaces = races.filter(race => race && race.compiled === true && race.name);
+    if (!compiledRaces.length) return [];
+
+    const activeRaceIds = new Set();
+    const activeRaceNames = new Set();
+    const addRaceRef = (id, name) => {
+        const cleanId = slugifySkill(id || name || '', '');
+        if (cleanId) activeRaceIds.add(cleanId);
+        const cleanName = String(name || '').trim().toLowerCase();
+        if (cleanName) activeRaceNames.add(cleanName);
+    };
+
+    if (state && typeof state === 'object') {
+        addRaceRef(state.raceId, state.raceName);
+    }
+    for (const comp of trackedCompanions) {
+        if (!comp) continue;
+        addRaceRef(comp.raceId, comp.raceName);
+    }
+
+    const presentText = Array.isArray(extraContext?.presentNames)
+        ? extraContext.presentNames.map(n => String(n || '').trim()).filter(Boolean).join(' ')
+        : '';
+    const recentNarrative = String(extraContext?.recentNarrative || '');
+
+    const matched = [];
+    const seenIds = new Set();
+    for (const race of compiledRaces) {
+        const raceId = slugifySkill(race.id || race.name, '');
+        if (!raceId || seenIds.has(raceId)) continue;
+        const raceLower = String(race.name || '').trim().toLowerCase();
+        const aliasList = Array.isArray(race.aliases) ? race.aliases : [];
+
+        const matchesStateOrComp = activeRaceIds.has(raceId)
+            || (raceLower && activeRaceNames.has(raceLower))
+            || aliasList.some(a => activeRaceNames.has(String(a || '').trim().toLowerCase()));
+
+        const candidateNames = [race.name, ...aliasList].filter(Boolean);
+        const mentionedInScene = candidateNames.some(candidate =>
+            isNameMentionedInText(candidate, presentText) || isNameMentionedInText(candidate, recentNarrative),
+        );
+
+        if (!matchesStateOrComp && !mentionedInScene) continue;
+        seenIds.add(raceId);
+        matched.push(race);
+        if (matched.length >= 6) break;
+    }
+
+    if (!matched.length) return [];
+
+    const lines = ['Canonical World Races (apply consistently to all members of these species):'];
+    for (const race of matched) {
+        const innateNames = (Array.isArray(race.innateSkills) ? race.innateSkills : [])
+            .map(skill => skill?.name)
+            .filter(Boolean);
+        const innatePart = innateNames.length
+            ? innateNames.join(', ')
+            : (race.brief || 'Standard racial abilities');
+        const traitsPart = formatRaceTraitsCompact(race) || race.brief || 'Standard traits';
+        lines.push(`- ${race.name}: ${innatePart} | ${traitsPart}`);
+    }
+    return lines;
+}
+
+function buildRaceContextLines(state, registry, trackedCompanions, extraContext = {}, options = {}) {
+    const lines = [];
+    const evolutionsEnabled = options.evolutionsEnabled === true;
+    const transformationsEnabled = options.transformationsEnabled === true;
+
+    if (state && typeof state === 'object') {
+        if (state.raceName) {
+            const raceCard = registry ? findSkillRace(registry, state.raceId || state.raceName) : null;
+            const awakenedTag = state.bloodlineAwakened ? ' (Bloodline Awakened)' : '';
+            const traitSummary = formatRaceTraitsCompact(raceCard);
+            lines.push(`Active Race: ${state.raceName}${awakenedTag}${traitSummary ? ` — ${traitSummary}` : ''}`);
+        }
+
+        if (state.forcedRaceArc?.raceName) {
+            lines.push(
+                `Forced Race Arc Active: ${state.forcedRaceArc.raceName}${state.forcedRaceArc.cause ? ` (Cause: ${state.forcedRaceArc.cause})` : ''}.`,
+            );
+        }
+
+        const sealedPastRaces = Object.values(state.raceHistory || {})
+            .filter(entry => entry && entry.raceId && entry.raceId !== state.raceId && entry.reclaimLocked === true);
+        if (sealedPastRaces.length) {
+            const sealedSummary = sealedPastRaces.map(entry => {
+                const statusTag = entry.reclaimUnlocked ? 'Reclaim Ready' : 'Sealed';
+                const causeNote = entry.reclaimReason ? ` — ${entry.reclaimReason}` : '';
+                return `${entry.name} (${statusTag}${causeNote})`;
+            }).join('; ');
+            lines.push(
+                `Sealed Past Races (blocked from casual revert until unsealed via *(Race reclaimed: <Name>. Reason: <...>)*; original race recovers on reclaim): ${sealedSummary}.`,
+            );
+        }
+
+        if (state.activeFormName) {
+            const formCard = registry ? findSkillForm(registry, state.activeFormId || state.activeFormName) : null;
+            const rosterForm = (Array.isArray(state.raceRoster?.transformations) ? state.raceRoster.transformations : [])
+                .find(t => t && (t.formId === state.activeFormId || t.name === state.activeFormName));
+            let modeTag = '';
+            if (formCard) {
+                modeTag = formCard.replaceSkills ? ' (Full-Shift)' : ' (Additive Aspect)';
+            } else if (rosterForm && typeof rosterForm.replaceSkills === 'boolean') {
+                modeTag = rosterForm.replaceSkills ? ' (Full-Shift)' : ' (Additive Aspect)';
+            }
+            lines.push(`Active Transformation Form: ${state.activeFormName}${modeTag}`);
+        }
+
+        if (evolutionsEnabled && Array.isArray(state.raceRoster?.evolutions)) {
+            const activeEvos = state.raceRoster.evolutions.filter(item => item && item.status !== 'lost' && item.name);
+            if (activeEvos.length > 0) {
+                const formatted = activeEvos.map(item => (item.status === 'ready' ? `${item.name} [Ready]` : item.name));
+                lines.push(`Known Evolutions: ${formatted.join(', ')}`);
+            }
+        }
+
+        if (transformationsEnabled && Array.isArray(state.raceRoster?.transformations)) {
+            const activeTransforms = state.raceRoster.transformations.filter(item => item && item.status !== 'lost' && item.name);
+            if (activeTransforms.length > 0) {
+                const formatted = activeTransforms.map(item => {
+                    const isActive = state.activeFormName && (
+                        (state.activeFormId && item.formId === state.activeFormId)
+                        || item.name.toLowerCase() === state.activeFormName.toLowerCase()
+                    );
+                    if (isActive) return `${item.name} [Active]`;
+                    if (item.status === 'unlocked') return `${item.name} [Unlocked]`;
+                    if (item.status === 'ready' || item.gmReady === true) return `${item.name} [Ready]`;
+                    return `${item.name} [Discovered]`;
+                });
+                lines.push(`Known Transformations: ${formatted.join(', ')}`);
+            }
+        }
+    }
+
+    const canonicalLines = collectCanonicalWorldRaceLines(state, registry, trackedCompanions, extraContext);
+    if (canonicalLines.length > 0) {
+        lines.push(...canonicalLines);
+    }
+
+    return lines;
+}
+
 /**
  * Assemble the live GM `<class_system>` prompt section for narrator context.
  *
  * - Returns `''` when `settings.classSystemEnabled === false`.
  * - Appends `[CLASS_AMBITION_HOOK]` when `{{user}}` (or tracked companions/NPCs)
- *   has an Ambition with unmet narrative milestones, mechanical-only waiting steps,
- *   or Ready / Blocked status.
+ *   has an Ambition (or Lineage Ambition when Race System is enabled) with unmet
+ *   narrative milestones, mechanical-only waiting steps, or Ready / Blocked status.
  * - Appends adult/lewd/seduction/transformation class guidance ONLY when
  *   `settings.classSystemAllowLewdClasses === true` (strictly independent of
  *   `settings.lewdCombatEnabled`).
  * - Appends companion/NPC tracking guidance, compact status context, and
  *   companion ambition hooks ONLY when `settings.classSystemTrackCompanions === true`.
+ * - Appends Race System, Optional Racial Evolutions, and Optional Transformations
+ *   guidance & context ONLY when their corresponding opt-in flags are enabled.
  *
  * @param {Record<string, any>} settings
  * @param {object|null} [state]
@@ -438,6 +667,20 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
     const trackCompanions = settings?.classSystemTrackCompanions === true;
     if (trackCompanions) {
         parts.push(DEFAULT_CLASS_SYSTEM_COMPANIONS_ADDENDUM);
+    }
+
+    const racesEnabled = settings?.classSystemRacesEnabled === true;
+    const evolutionsEnabled = racesEnabled && settings?.classSystemRaceEvolutionsEnabled === true;
+    const transformationsEnabled = racesEnabled && settings?.classSystemTransformationsEnabled === true;
+
+    if (racesEnabled) {
+        parts.push(DEFAULT_RACE_SYSTEM_ADDENDUM);
+        if (evolutionsEnabled) {
+            parts.push(DEFAULT_RACE_EVOLUTIONS_ADDENDUM);
+        }
+        if (transformationsEnabled) {
+            parts.push(DEFAULT_TRANSFORMATIONS_ADDENDUM);
+        }
     }
 
     const lorebookHints = String(extraContext?.lorebookHints || '').trim();
@@ -462,7 +705,7 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
         partyCompanions = activeCompanions.filter(comp => comp.role === 'party');
         if (partyCompanions.length > 0) {
             companionContextLines.push(
-                `Party Companion Classes: ${partyCompanions.map(formatCompanionContextEntry).join('; ')}`,
+                `Party Companion Classes: ${partyCompanions.map(comp => formatCompanionContextEntry(comp, { includeRaces: racesEnabled })).join('; ')}`,
             );
         }
 
@@ -470,13 +713,22 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
         relevantNpcs = nonParty
             .filter(comp => {
                 if (comp.forcedArc?.className || comp.ambition?.targetName) return true;
+                if (racesEnabled && (comp.forcedRaceArc?.raceName || comp.raceAmbition?.targetName)) return true;
                 if (presentNameSet.has(String(comp.name || '').trim().toLowerCase())) return true;
                 if (isNameMentionedInText(comp.name, recentNarrative)) return true;
                 return false;
             })
             .sort((a, b) => {
-                const aHasArcOrAmb = (a.forcedArc?.className || a.ambition?.targetName) ? 1 : 0;
-                const bHasArcOrAmb = (b.forcedArc?.className || b.ambition?.targetName) ? 1 : 0;
+                const aHasArcOrAmb = (
+                    a.forcedArc?.className
+                    || a.ambition?.targetName
+                    || (racesEnabled && (a.forcedRaceArc?.raceName || a.raceAmbition?.targetName))
+                ) ? 1 : 0;
+                const bHasArcOrAmb = (
+                    b.forcedArc?.className
+                    || b.ambition?.targetName
+                    || (racesEnabled && (b.forcedRaceArc?.raceName || b.raceAmbition?.targetName))
+                ) ? 1 : 0;
                 if (bHasArcOrAmb !== aHasArcOrAmb) return bHasArcOrAmb - aHasArcOrAmb;
                 const aTime = Number(a.lastSeenAt || a.updatedAt || 0);
                 const bTime = Number(b.lastSeenAt || b.updatedAt || 0);
@@ -486,10 +738,18 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
 
         if (relevantNpcs.length > 0) {
             companionContextLines.push(
-                `Tracked NPC Classes: ${relevantNpcs.map(formatCompanionContextEntry).join('; ')}`,
+                `Tracked NPC Classes: ${relevantNpcs.map(comp => formatCompanionContextEntry(comp, { includeRaces: racesEnabled })).join('; ')}`,
             );
         }
     }
+
+    const trackedCompanions = [...partyCompanions, ...relevantNpcs];
+    const raceContextLines = racesEnabled
+        ? buildRaceContextLines(state, registry, trackedCompanions, extraContext, {
+            evolutionsEnabled,
+            transformationsEnabled,
+        })
+        : [];
 
     if (state && typeof state === 'object' && state.activeClassName) {
         const tier = getMasteryTier(state.mastery);
@@ -553,6 +813,10 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
             );
         }
 
+        if (raceContextLines.length > 0) {
+            statusLines.push(...raceContextLines);
+        }
+
         if (companionContextLines.length > 0) {
             statusLines.push(...companionContextLines);
         }
@@ -565,8 +829,11 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
 
         statusLines.push(`[/CLASS_SYSTEM_CONTEXT]`);
         parts.push(statusLines.join('\n'));
-    } else if (lorebookHints || companionContextLines.length > 0) {
+    } else if (lorebookHints || companionContextLines.length > 0 || raceContextLines.length > 0) {
         const ctxLines = [`[CLASS_SYSTEM_CONTEXT]`];
+        if (raceContextLines.length > 0) {
+            ctxLines.push(...raceContextLines);
+        }
         if (companionContextLines.length > 0) {
             ctxLines.push(...companionContextLines);
         }
@@ -585,15 +852,29 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
         ambitionSections.push(userHookLines.join('\n'));
     }
 
+    if (racesEnabled && state?.raceAmbition?.targetName) {
+        const userLineageHookLines = buildAmbitionHookLines(state.raceAmbition, '', { mode: 'lineage' });
+        if (userLineageHookLines.length > 0) {
+            ambitionSections.push(userLineageHookLines.join('\n'));
+        }
+    }
+
     if (trackCompanions) {
         const seenCompanions = new Set();
-        for (const comp of [...partyCompanions, ...relevantNpcs]) {
+        for (const comp of trackedCompanions) {
             if (!comp || seenCompanions.has(comp)) continue;
             seenCompanions.add(comp);
-            if (!comp.ambition?.targetName) continue;
-            const compHookLines = buildAmbitionHookLines(comp.ambition, comp.name);
-            if (compHookLines.length > 0) {
-                ambitionSections.push(compHookLines.join('\n'));
+            if (comp.ambition?.targetName) {
+                const compHookLines = buildAmbitionHookLines(comp.ambition, comp.name);
+                if (compHookLines.length > 0) {
+                    ambitionSections.push(compHookLines.join('\n'));
+                }
+            }
+            if (racesEnabled && comp.raceAmbition?.targetName) {
+                const compLineageHookLines = buildAmbitionHookLines(comp.raceAmbition, comp.name, { mode: 'lineage' });
+                if (compLineageHookLines.length > 0) {
+                    ambitionSections.push(compLineageHookLines.join('\n'));
+                }
             }
         }
     }

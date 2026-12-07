@@ -3166,6 +3166,28 @@
                     </div>
 
                     <div class="rt-tc-field">
+                        <label class="checkbox_label" for="rpg_class_system_races_enabled">
+                            <input type="checkbox" id="rpg_class_system_races_enabled" />
+                            <span>Enable Race &amp; Species Registry (Opt-In)</span>
+                        </label>
+                        <div class="rt-tc-settings-note">Compiles one canonical Race Card per species in the Skill Registry (innate passives, active racial skill, and mid-level Bloodline Awakening) and adds <b>Lineage &amp; Forms</b> + <b>Race Encyclopedia</b> tabs to the Class Codex so racial traits apply consistently across characters, companions, and combat.</div>
+                    </div>
+
+                    <div id="rpg_class_system_race_suboptions" class="rt-tc-field" style="padding-left: 18px; border-left: 2px solid rgba(255,255,255,0.12); display: none;">
+                        <label class="checkbox_label" for="rpg_class_system_race_evolutions_enabled">
+                            <input type="checkbox" id="rpg_class_system_race_evolutions_enabled" />
+                            <span>Enable Racial Evolutions</span>
+                        </label>
+                        <div class="rt-tc-settings-note" style="margin-bottom: 8px;">Allows permanent species evolution trees (e.g. <em>Goblin → Hobgoblin → Oni</em>), lorebook evolution discovery, and a dedicated Lineage Ambition checklist alongside Class Ambition.</div>
+
+                        <label class="checkbox_label" for="rpg_class_system_transformations_enabled">
+                            <input type="checkbox" id="rpg_class_system_transformations_enabled" />
+                            <span>Enable Transformations &amp; Alternate Forms</span>
+                        </label>
+                        <div class="rt-tc-settings-note">Enables discoverable toggleable forms (Additive Aspect &amp; Full-Shift combat forms bridged into <code>registry.forms</code>) plus Forced Species Transformations with sealed-race reclaim arcs.</div>
+                    </div>
+
+                    <div class="rt-tc-field">
                         <label class="checkbox_label" for="rpg_class_system_allow_lewd_classes">
                             <input type="checkbox" id="rpg_class_system_allow_lewd_classes" />
                             <span>Allow Adult, Seduction &amp; Transformation Classes</span>

@@ -11,6 +11,8 @@ import {
     CLASS_MASTERY_TIERS,
     CLASS_MAX_CUMULATIVE_SAVE_BONUS,
     CLASS_MAX_CUMULATIVE_SKILL_BONUS,
+    CLASS_RACE_DEFAULT_AWAKEN_LEVEL,
+    RACE_KINDS,
     areClassNamesEquivalent,
     getMasteryTier,
     getMasteryTierIndex,
@@ -47,7 +49,29 @@ import {
     replaceClassSystemBlock,
     syncClassSkillsIntoMemo,
     syncCompanionClassHeaderInPartyMemo,
+    syncSpeciesInMemo,
 } from './class-system-memo.js';
+import {
+    advanceLineageAmbitionStep,
+    awakenCharacterBloodline,
+    buildFallbackRaceCard,
+    clearActiveTransformationForm,
+    clearLineageAmbition,
+    closeLineageHook,
+    compileRaceCardWithAgent,
+    compileTransformationFormWithAgent,
+    discoverRaceOptionsWithAgent,
+    evaluateLineageAmbitionStatus,
+    evaluateRaceTransitionEligibility,
+    evolveCharacterRace,
+    reclaimCharacterRace,
+    removeLineageHook,
+    setActiveTransformationForm,
+    setCharacterRace,
+    setLineageAmbition,
+    upsertEvolutionOption,
+    upsertTransformationOption,
+} from './class-system-races.js';
 import { DEFAULT_CLASS_SYSTEM_GM_PROMPT } from './class-system-prompts.js';
 import {
     getAvailableLorebookNames,
@@ -55,11 +79,16 @@ import {
     summarizeClassLorebookSelection,
 } from './class-system-lorebooks.js';
 import {
+    deleteSkillRace,
     ensureSkillRegistry,
     findSkillClass,
+    findSkillForm,
+    findSkillRace,
     normalizeSkillKey,
     slugifySkill,
     upsertSkillClass,
+    upsertSkillForm,
+    upsertSkillRace,
 } from '../skill-registry/skill-registry.js';
 
 const CODEX_OVERLAY_ID = 'rt-class-codex-overlay';
@@ -674,7 +703,10 @@ function renderRosterSection(state, evalCtx = {}) {
 }
 
 function renderMasteredAndHistorySection(state, registry, evalCtx = {}) {
-    const loadout = computeActiveClassLoadout(state, registry);
+    const loadout = computeActiveClassLoadout(state, registry, {
+        level: evalCtx.level,
+        racesEnabled: evalCtx.settings?.classSystemRacesEnabled === true,
+    });
     const capstoneByClass = new Map(
         (loadout.capstoneSkills || []).map(skill => [skill.sourceClassId, skill]),
     );
@@ -989,13 +1021,859 @@ function renderCompanionHeaderBanner(comp) {
     </div>`;
 }
 
+function renderMainCodexTabs(activeTab, settings = {}) {
+    if (settings?.classSystemRacesEnabled !== true) return '';
+    const tab = activeTab === 'lineage' || activeTab === 'encyclopedia' ? activeTab : 'classes';
+    return `<div class="rt-cs-main-tabs" role="tablist" aria-label="Class Codex Views">
+        <button type="button" class="rt-cs-main-tab${tab === 'classes' ? ' is-active' : ''}" data-cs-action="select-main-tab" data-tab="classes" role="tab" aria-selected="${tab === 'classes' ? 'true' : 'false'}">Classes</button>
+        <button type="button" class="rt-cs-main-tab${tab === 'lineage' ? ' is-active' : ''}" data-cs-action="select-main-tab" data-tab="lineage" role="tab" aria-selected="${tab === 'lineage' ? 'true' : 'false'}">Lineage &amp; Forms</button>
+        <button type="button" class="rt-cs-main-tab${tab === 'encyclopedia' ? ' is-active' : ''}" data-cs-action="select-main-tab" data-tab="encyclopedia" role="tab" aria-selected="${tab === 'encyclopedia' ? 'true' : 'false'}">Race Encyclopedia</button>
+    </div>`;
+}
+
+function renderRaceTraitsChips(traits) {
+    if (!traits || typeof traits !== 'object') return '';
+    const affinities = Array.isArray(traits.affinities) ? traits.affinities.filter(Boolean) : [];
+    const weaknesses = Array.isArray(traits.weaknesses) ? traits.weaknesses.filter(Boolean) : [];
+    const summaryHtml = traits.summary ? `<div class="rt-cs-hint">${escapeHtml(traits.summary)}</div>` : '';
+    const chipsHtml = (affinities.length || weaknesses.length)
+        ? `<div class="rt-cs-race-traits">
+            ${affinities.map(a => `<span class="rt-cs-trait-chip">${escapeHtml(a)}</span>`).join('')}
+            ${weaknesses.map(w => `<span class="rt-cs-weakness-chip">Weak: ${escapeHtml(w)}</span>`).join('')}
+        </div>`
+        : '';
+    return `${summaryHtml}${chipsHtml}`;
+}
+
+function renderRaceCardBody(card, subject = null, evalCtx = {}) {
+    if (!card) return '';
+    const briefHtml = card.brief ? `<p class="rt-cs-brief">${escapeHtml(card.brief)}</p>` : '';
+    const traitsHtml = renderRaceTraitsChips(card.traits);
+    const bonusText = formatTierBonus(card.bonus);
+    const bonusHtml = bonusText
+        ? `<div class="rt-cs-meta-line"><span class="rt-cs-subhead">Bounded Racial Bonus</span> <span class="rt-cs-bonus-pill">${escapeHtml(bonusText)}</span></div>`
+        : '';
+
+    const innateList = Array.isArray(card.innateSkills) ? card.innateSkills : [];
+    const innateHtml = innateList.length
+        ? `<div class="rt-cs-tier-list">${innateList.map(sk => {
+            const badges = formatSkillBadges(sk);
+            return `<div class="rt-cs-tier-item rt-cs-tier-unlocked">
+                <div class="rt-cs-tier-item-head">
+                    <span class="rt-cs-tier-skill-name">${escapeHtml(sk.name)}</span>
+                    <div class="rt-cs-tier-meta">
+                        ${badges.map(b => `<span class="rt-cs-mini-badge">${escapeHtml(b)}</span>`).join('')}
+                    </div>
+                </div>
+                ${sk.brief ? `<div class="rt-cs-tier-skill-brief">${escapeHtml(sk.brief)}</div>` : ''}
+            </div>`;
+        }).join('')}</div>`
+        : `<div class="rt-cs-empty-inline">No innate skills compiled yet.</div>`;
+
+    let awakenedHtml = '';
+    if (card.awakened?.skill?.name) {
+        const minLevel = Math.max(1, Math.round(Number(card.awakened.minLevel) || CLASS_RACE_DEFAULT_AWAKEN_LEVEL || 5));
+        const charLevel = Number(evalCtx?.level) || 1;
+        const isAwakened = subject
+            ? (subject.bloodlineAwakened === true || charLevel >= minLevel)
+            : false;
+        const awSkill = card.awakened.skill;
+        const awBadges = formatSkillBadges(awSkill);
+        const stateClass = subject
+            ? (isAwakened ? 'rt-cs-tier-unlocked' : 'rt-cs-tier-upcoming')
+            : 'rt-cs-tier-preview';
+        const stateLabel = subject
+            ? (isAwakened ? 'Awakened' : `Latent (Lv. ${minLevel}+ or Story)`)
+            : `Awakens Lv. ${minLevel}+`;
+        awakenedHtml = `<div class="rt-cs-subhead">Bloodline Awakening</div>
+            <div class="rt-cs-tier-item ${stateClass}">
+                <div class="rt-cs-tier-item-head">
+                    <span class="rt-cs-tier-skill-name">${escapeHtml(awSkill.name)}</span>
+                    <div class="rt-cs-tier-meta">
+                        ${awBadges.map(b => `<span class="rt-cs-mini-badge">${escapeHtml(b)}</span>`).join('')}
+                        <span class="rt-cs-tier-state">${escapeHtml(stateLabel)}</span>
+                    </div>
+                </div>
+                ${awSkill.brief ? `<div class="rt-cs-tier-skill-brief">${escapeHtml(awSkill.brief)}</div>` : ''}
+            </div>`;
+    }
+
+    return `${briefHtml}
+        ${traitsHtml}
+        ${bonusHtml}
+        <div class="rt-cs-subhead">Innate Racial Skills</div>
+        ${innateHtml}
+        ${awakenedHtml}`;
+}
+
+function renderInlineRaceEditor(editingRaceId, subject, registry) {
+    const cleanId = slugifySkill(editingRaceId, '');
+    if (!cleanId) return '';
+    const existingCard = registry ? findSkillRace(registry, cleanId) : null;
+    const histEntry = subject?.raceHistory?.[cleanId] || null;
+    const raceName = existingCard?.name
+        || (subject?.raceId === cleanId ? subject.raceName : '')
+        || histEntry?.name
+        || cleanId;
+
+    const brief = existingCard?.brief || '';
+    const kind = existingCard?.kind || histEntry?.kind || 'base';
+    const traitSummary = existingCard?.traits?.summary || '';
+    const affinities = Array.isArray(existingCard?.traits?.affinities) ? existingCard.traits.affinities.join(', ') : '';
+    const weaknesses = Array.isArray(existingCard?.traits?.weaknesses) ? existingCard.traits.weaknesses.join(', ') : '';
+    const bonusType = existingCard?.bonus?.type || '';
+    const bonusTarget = existingCard?.bonus?.target || '';
+    const awakenedMinLevel = Number(existingCard?.awakened?.minLevel) || CLASS_RACE_DEFAULT_AWAKEN_LEVEL || 5;
+
+    const kindList = Array.isArray(RACE_KINDS) && RACE_KINDS.length ? RACE_KINDS : ['base', 'evolution', 'forced', 'hybrid'];
+    const opt = (val, current, label) =>
+        `<option value="${escapeHtml(val)}"${val === current ? ' selected' : ''}>${escapeHtml(label)}</option>`;
+
+    return `<div class="rt-cs-editor" data-cs-race-editor="1" data-race-id="${escapeHtml(cleanId)}" data-race-name="${escapeHtml(raceName)}">
+        <div class="rt-cs-editor-head">
+            <strong>Edit Race Card — ${escapeHtml(raceName)}</strong>
+        </div>
+        <div class="rt-cs-editor-grid">
+            <label class="rt-cs-field rt-cs-field-full">
+                <span>Brief</span>
+                <textarea class="rt-cs-input" data-cs-race-field="brief" rows="2">${escapeHtml(brief)}</textarea>
+            </label>
+            <label class="rt-cs-field">
+                <span>Kind</span>
+                <select class="rt-cs-input" data-cs-race-field="kind">
+                    ${kindList.map(k => opt(k, kind, titleCase(k))).join('')}
+                </select>
+            </label>
+            <label class="rt-cs-field">
+                <span>Awakening Min Level</span>
+                <input type="number" min="1" max="20" class="rt-cs-input" data-cs-race-field="awakenedMinLevel" value="${awakenedMinLevel}" />
+            </label>
+            <label class="rt-cs-field">
+                <span>Bounded Bonus Type</span>
+                <select class="rt-cs-input" data-cs-race-field="bonusType">
+                    ${opt('', bonusType, 'None')}
+                    ${opt('save', bonusType, '+1 Save')}
+                    ${opt('skill', bonusType, '+1 Skill')}
+                </select>
+            </label>
+            <label class="rt-cs-field">
+                <span>Bonus Target (fort/ref/will or Skill)</span>
+                <input type="text" class="rt-cs-input" data-cs-race-field="bonusTarget" value="${escapeHtml(bonusTarget)}" placeholder="e.g. fort or Perception" />
+            </label>
+            <label class="rt-cs-field rt-cs-field-full">
+                <span>Trait Summary</span>
+                <input type="text" class="rt-cs-input" data-cs-race-field="traitSummary" value="${escapeHtml(traitSummary)}" placeholder="Concise summary of racial biology &amp; senses…" />
+            </label>
+            <label class="rt-cs-field">
+                <span>Affinities (comma-separated)</span>
+                <input type="text" class="rt-cs-input" data-cs-race-field="affinities" value="${escapeHtml(affinities)}" placeholder="arcane, keen-senses" />
+            </label>
+            <label class="rt-cs-field">
+                <span>Weaknesses (comma-separated)</span>
+                <input type="text" class="rt-cs-input" data-cs-race-field="weaknesses" value="${escapeHtml(weaknesses)}" placeholder="iron, radiant" />
+            </label>
+        </div>
+        <div class="rt-cs-editor-actions">
+            <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="save-race-card" data-race-id="${escapeHtml(cleanId)}" data-race-name="${escapeHtml(raceName)}">Save Race Card</button>
+            <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="cancel-race-edit">Cancel</button>
+        </div>
+    </div>`;
+}
+
+function renderActiveRaceSection(subject, registry, options = {}, evalCtx = {}) {
+    const activeRaceName = cleanStr(subject?.raceName, 80);
+    const activeRaceId = subject?.raceId || (activeRaceName ? slugifySkill(activeRaceName, 'race') : '');
+    const setRaceRowHtml = `<div class="rt-cs-inline-add-row">
+        <input type="text" class="rt-cs-input" data-cs-input="set-race-input" value="${escapeHtml(activeRaceName)}" placeholder="Set or change species/race (e.g. High Elf, Dragonkin)…" />
+        <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="set-race">${activeRaceName ? 'Change Race' : 'Set Race'}</button>
+    </div>`;
+
+    const forcedBanner = subject?.forcedRaceArc?.raceName
+        ? `<div class="rt-cs-banner rt-cs-banner-forced">
+            <div class="rt-cs-banner-text">
+                <strong>Forced Race Arc: ${escapeHtml(subject.forcedRaceArc.raceName)}</strong>
+                <span>${subject.forcedRaceArc.cause ? `${escapeHtml(subject.forcedRaceArc.cause)} · ` : ''}${subject.forcedRaceArc.priorRaceName ? `Prior race sealed: ${escapeHtml(subject.forcedRaceArc.priorRaceName)}` : 'Original lineage sealed until reclaimed'}</span>
+            </div>
+        </div>`
+        : '';
+
+    if (!activeRaceName) {
+        const standaloneEditor = options.editingRaceId
+            ? renderInlineRaceEditor(options.editingRaceId, subject, registry)
+            : '';
+        return `<section class="rt-cs-section rt-cs-active-section">
+            <div class="rt-cs-section-head"><h3>Active Race &amp; Bloodline</h3></div>
+            ${forcedBanner}
+            ${setRaceRowHtml}
+            <div class="rt-cs-empty">No active race/species set for this character yet. Enter a species above or assign one from the Race Encyclopedia.</div>
+            ${standaloneEditor}
+        </section>`;
+    }
+
+    const card = registry ? (findSkillRace(registry, activeRaceId) || findSkillRace(registry, activeRaceName)) : null;
+    const hist = activeRaceId ? (subject?.raceHistory?.[activeRaceId] || null) : null;
+    const kind = card?.kind || hist?.kind || 'base';
+    const isEditingActive = slugifySkill(options.editingRaceId || '', '') === activeRaceId;
+    const isAwakened = subject?.bloodlineAwakened === true;
+    const awakenedBadge = isAwakened
+        ? '<span class="rt-cs-status-badge rt-cs-status-ready">Bloodline Awakened</span>'
+        : '<span class="rt-cs-status-badge rt-cs-status-idle">Bloodline Latent</span>';
+    const awakenBtnHtml = !isAwakened
+        ? `<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="awaken-bloodline">Awaken Bloodline</button>`
+        : '';
+
+    const editorHtml = isEditingActive
+        ? renderInlineRaceEditor(activeRaceId, subject, registry)
+        : '';
+
+    const cardBodyHtml = card
+        ? renderRaceCardBody(card, subject, evalCtx)
+        : `<div class="rt-cs-empty">Race Card not compiled yet. Click <strong>Compile / Refresh Race Card</strong> to generate racial traits, innate skills, bloodline awakening, and evolution seeds.</div>`;
+
+    return `<section class="rt-cs-section rt-cs-active-section">
+        <div class="rt-cs-section-head">
+            <div class="rt-cs-title-group">
+                <h3 class="rt-cs-active-name">${escapeHtml(activeRaceName)}</h3>
+                <span class="rt-cs-mini-badge">${escapeHtml(titleCase(kind))}</span>
+                ${awakenedBadge}
+            </div>
+            <div class="rt-cs-head-actions">
+                <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="compile-race" data-race-id="${escapeHtml(activeRaceId)}" data-race-name="${escapeHtml(activeRaceName)}">Compile / Refresh Race Card</button>
+                <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="edit-race-card" data-race-id="${escapeHtml(activeRaceId)}" data-race-name="${escapeHtml(activeRaceName)}">${isEditingActive ? 'Close Editor' : 'Edit Race Card'}</button>
+                ${awakenBtnHtml}
+            </div>
+        </div>
+        ${setRaceRowHtml}
+        ${forcedBanner}
+        ${editorHtml}
+        ${cardBodyHtml}
+    </section>`;
+}
+
+function renderInspectedRaceSection(subject, registry, options = {}, evalCtx = {}) {
+    const inspectedId = slugifySkill(options.inspectedRaceId || '', '');
+    const activeId = slugifySkill(subject?.raceId || '', '');
+    if (!inspectedId || inspectedId === activeId) {
+        const editingId = slugifySkill(options.editingRaceId || '', '');
+        if (editingId && editingId !== activeId) {
+            return `<section class="rt-cs-section rt-cs-inspect-section">
+                ${renderInlineRaceEditor(editingId, subject, registry)}
+            </section>`;
+        }
+        return '';
+    }
+
+    const card = registry ? findSkillRace(registry, inspectedId) : null;
+    const displayName = card?.name || cleanStr(options.inspectedRaceName, 80) || inspectedId;
+    const isEditingThis = slugifySkill(options.editingRaceId || '', '') === inspectedId;
+
+    return `<section class="rt-cs-section rt-cs-inspect-section">
+        <div class="rt-cs-section-head">
+            <div class="rt-cs-title-group">
+                <h3>Inspecting Race: ${escapeHtml(displayName)}</h3>
+                ${card?.kind ? `<span class="rt-cs-mini-badge">${escapeHtml(titleCase(card.kind))}</span>` : ''}
+            </div>
+            <div class="rt-cs-head-actions">
+                <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="compile-race" data-race-id="${escapeHtml(inspectedId)}" data-race-name="${escapeHtml(displayName)}">Compile / Refresh Race Card</button>
+                <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="edit-race-card" data-race-id="${escapeHtml(inspectedId)}" data-race-name="${escapeHtml(displayName)}">${isEditingThis ? 'Close Editor' : 'Edit Race Card'}</button>
+                <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="close-inspect-race">Close Preview</button>
+            </div>
+        </div>
+        ${isEditingThis ? renderInlineRaceEditor(inspectedId, subject, registry) : ''}
+        ${card
+            ? renderRaceCardBody(card, null, evalCtx)
+            : `<div class="rt-cs-empty">No compiled Race Card stored for ${escapeHtml(displayName)} yet.</div>`}
+    </section>`;
+}
+
+function renderLineageAmbitionSection(subject, evalCtx = {}) {
+    const ambition = subject?.raceAmbition;
+    if (!ambition || !ambition.targetName) {
+        return `<section class="rt-cs-section rt-cs-ambition-section">
+            <div class="rt-cs-section-head">
+                <h3>Lineage &amp; Form Ambition</h3>
+                <span class="rt-cs-status-badge rt-cs-status-idle">None</span>
+            </div>
+            <p class="rt-cs-hint">Pin a Racial Evolution, Transformation Form, Reclaim Goal, or custom lineage goal to generate a 2–4 step checklist and organic narrative hooks.</p>
+            <div class="rt-cs-custom-ambition">
+                <input type="text" class="rt-cs-input" data-cs-input="custom-lineage-ambition" placeholder="Enter evolution, transformation form, or custom lineage goal…" />
+                <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="pin-custom-lineage-ambition">Pin Custom Lineage Goal</button>
+            </div>
+        </section>`;
+    }
+
+    const steps = Array.isArray(ambition.steps) ? ambition.steps : [];
+    const doneCount = steps.filter(s => s.done).length;
+    const totalCount = steps.length;
+    const status = ambition.status === 'ready' ? 'ready' : (ambition.status === 'blocked' ? 'blocked' : 'active');
+    const statusLabel = status === 'ready' ? 'Ready' : (status === 'blocked' ? 'Blocked' : 'Active');
+    const targetId = ambition.targetRaceId || ambition.targetClassId || slugifySkill(ambition.targetName, 'lineage');
+
+    const blockedHtml = status === 'blocked'
+        ? `<div class="rt-cs-banner rt-cs-banner-blocked">
+            <strong>Blocked:</strong> ${escapeHtml(ambition.blockedReason || 'Original lineage path lost — needs an alternate path.')}
+        </div>`
+        : '';
+
+    const stepsHtml = steps.length
+        ? `<div class="rt-cs-ambition-steps">${steps.map(step => {
+            const checked = step.done === true;
+            const mark = checked ? '✓' : '○';
+            const typeLabel = step.type === 'mechanical' ? 'Auto' : 'Story';
+            return `<button type="button" class="rt-cs-ambition-step${checked ? ' is-done' : ''}" data-cs-action="toggle-lineage-step" data-step-id="${escapeHtml(step.id)}" data-step-type="${escapeHtml(step.type || 'narrative')}" aria-pressed="${checked ? 'true' : 'false'}">
+                <span class="rt-cs-step-mark">${mark}</span>
+                <span class="rt-cs-step-body">
+                    <span class="rt-cs-step-label">${escapeHtml(step.label)}</span>
+                    ${step.completedNote ? `<span class="rt-cs-step-note">${escapeHtml(step.completedNote)}</span>` : ''}
+                </span>
+                <span class="rt-cs-mini-badge">${escapeHtml(typeLabel)}</span>
+            </button>`;
+        }).join('')}</div>`
+        : `<div class="rt-cs-empty">No checklist steps compiled yet.</div>`;
+
+    let readyActionBtn = '';
+    if (status === 'ready') {
+        const ambKind = ['evolution', 'transformation', 'reclaim_race', 'custom'].includes(ambition.kind)
+            ? ambition.kind
+            : 'custom';
+        const resolvedKind = ambKind === 'custom' && evalCtx.registry && findSkillForm(evalCtx.registry, ambition.targetName)
+            ? 'transformation'
+            : ambKind;
+        const elig = evaluateRaceTransitionEligibility(subject, {
+            kind: resolvedKind,
+            raceId: targetId,
+            raceName: ambition.targetName,
+            formId: targetId,
+            formName: ambition.targetName,
+            status: 'ready',
+        }, evalCtx) || { allowed: true, locked: false, bypassActive: false, softWarning: '', reasons: [], missingSummary: '' };
+        const disabledAttr = elig.locked ? ' disabled' : '';
+        const titleAttr = elig.locked
+            ? ` title="${escapeHtml((elig.reasons || []).join(' · '))}"`
+            : (elig.bypassActive ? ' title="Sandbox Mode: transition gates bypassed"' : '');
+        const gateChip = elig.locked && elig.missingSummary
+            ? `<span class="rt-cs-gate-chip">🔒 ${escapeHtml(elig.missingSummary)}</span>`
+            : '';
+
+        if (resolvedKind === 'transformation') {
+            readyActionBtn = `${gateChip}<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="activate-form" data-form-id="${escapeHtml(targetId)}" data-form-name="${escapeHtml(ambition.targetName)}"${disabledAttr}${titleAttr}>Shift / Activate</button>`;
+        } else if (resolvedKind === 'reclaim_race') {
+            readyActionBtn = `${gateChip}<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="reclaim-race" data-race-id="${escapeHtml(targetId)}" data-race-name="${escapeHtml(ambition.targetName)}"${disabledAttr}${titleAttr}>Reclaim Race</button>`;
+        } else {
+            readyActionBtn = `${gateChip}<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="evolve-race" data-race-id="${escapeHtml(targetId)}" data-race-name="${escapeHtml(ambition.targetName)}" data-status="ready"${disabledAttr}${titleAttr}>Evolve</button>`;
+        }
+    }
+
+    const collectedHooks = [];
+    for (const step of steps) {
+        const stepHooks = Array.isArray(step?.hooks) ? step.hooks : [];
+        for (const hook of stepHooks) {
+            if (!hook || !hook.summary) continue;
+            collectedHooks.push({
+                ...hook,
+                stepId: step.id || '',
+                stepLabel: step.label || step.id || 'Step',
+            });
+        }
+    }
+    const unlinkedHooks = Array.isArray(ambition.hooks) ? ambition.hooks : [];
+    for (const hook of unlinkedHooks) {
+        if (!hook || !hook.summary) continue;
+        collectedHooks.push({
+            ...hook,
+            stepId: '',
+            stepLabel: 'General',
+        });
+    }
+
+    const totalHooksCount = collectedHooks.length;
+    const activeHooksCount = collectedHooks.filter(h => (h.status || 'active') === 'active').length;
+    const closedHooksCount = totalHooksCount - activeHooksCount;
+
+    const hooksDrawerHtml = totalHooksCount > 0
+        ? `<details class="rt-cs-hooks-drawer">
+            <summary class="rt-cs-hooks-summary">Planted Hooks (Spoiler) — ${activeHooksCount} active${closedHooksCount ? `, ${closedHooksCount} closed` : ''}</summary>
+            <div class="rt-cs-hook-list">${collectedHooks.map(hook => {
+                const hookStatus = hook.status === 'resolved'
+                    ? 'resolved'
+                    : (hook.status === 'closed' ? 'closed' : 'active');
+                const hookStatusLabel = titleCase(hookStatus);
+                const stepBadgeText = hook.stepId ? hook.stepId : 'General';
+                const reasonHtml = hookStatus !== 'active' && hook.closedReason
+                    ? `<div class="rt-cs-hook-reason">${escapeHtml(hook.closedReason)}</div>`
+                    : '';
+                const closeBtnHtml = hookStatus === 'active'
+                    ? `<button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="close-lineage-hook" data-hook-id="${escapeHtml(hook.id || '')}" data-step-id="${escapeHtml(hook.stepId || '')}">Close</button>`
+                    : '';
+                return `<div class="rt-cs-hook-item rt-cs-hook-item-${escapeHtml(hookStatus)}" data-hook-id="${escapeHtml(hook.id || '')}">
+                    <div class="rt-cs-hook-main">
+                        <div class="rt-cs-hook-meta">
+                            <span class="rt-cs-status-badge rt-cs-hook-status-${escapeHtml(hookStatus)}">${escapeHtml(hookStatusLabel)}</span>
+                            <span class="rt-cs-mini-badge rt-cs-hook-step-badge" title="${escapeHtml(hook.stepLabel || stepBadgeText)}">${escapeHtml(stepBadgeText)}</span>
+                        </div>
+                        <div class="rt-cs-hook-summary-text">${escapeHtml(hook.summary)}</div>
+                        ${reasonHtml}
+                    </div>
+                    <div class="rt-cs-hook-actions">
+                        ${closeBtnHtml}
+                        <button type="button" class="rt-cs-btn rt-cs-btn-danger" data-cs-action="remove-lineage-hook" data-hook-id="${escapeHtml(hook.id || '')}" data-step-id="${escapeHtml(hook.stepId || '')}">Remove</button>
+                    </div>
+                </div>`;
+            }).join('')}</div>
+        </details>`
+        : '';
+
+    return `<section class="rt-cs-section rt-cs-ambition-section">
+        <div class="rt-cs-section-head">
+            <div class="rt-cs-title-group">
+                <h3>Lineage Ambition: ${escapeHtml(ambition.targetName)}</h3>
+                <span class="rt-cs-count-badge">${doneCount}/${totalCount}</span>
+                <span class="rt-cs-status-badge rt-cs-status-${escapeHtml(status)}">${escapeHtml(statusLabel)}</span>
+            </div>
+            <div class="rt-cs-head-actions">
+                ${readyActionBtn}
+                <button type="button" class="rt-cs-btn rt-cs-btn-danger" data-cs-action="clear-lineage-ambition">Clear Ambition</button>
+            </div>
+        </div>
+        ${blockedHtml}
+        ${stepsHtml}
+        ${hooksDrawerHtml}
+    </section>`;
+}
+
+function getSubjectEvolutionsWithCardSeeds(subject, registry) {
+    const baseList = Array.isArray(subject?.raceRoster?.evolutions) ? [...subject.raceRoster.evolutions] : [];
+    const activeName = cleanStr(subject?.raceName, 80);
+    const activeId = subject?.raceId || slugifySkill(activeName, '');
+    const card = registry && (activeId || activeName)
+        ? (findSkillRace(registry, activeId) || findSkillRace(registry, activeName))
+        : null;
+
+    if (card && Array.isArray(card.evolutionSeeds) && card.evolutionSeeds.length) {
+        for (const seed of card.evolutionSeeds) {
+            const seedName = cleanStr(seed?.name, 80);
+            if (!seedName) continue;
+            const seedId = slugifySkill(seedName, '');
+            if (!seedId || (activeId && seedId === activeId) || (activeName && areClassNamesEquivalent(seedName, activeName))) continue;
+            const exists = baseList.some(item =>
+                item && (
+                    item.raceId === seedId
+                    || normalizeSkillKey(item.name) === normalizeSkillKey(seedName)
+                    || areClassNamesEquivalent(item.name || item.raceId, seedName)
+                ),
+            );
+            if (exists) continue;
+            baseList.push({
+                id: seedId,
+                raceId: seedId,
+                name: seedName,
+                condition: cleanStr(seed?.condition || seed?.brief || `Awaken your ${card.name || activeName} heritage and complete an evolutionary trial.`, 240),
+                fromRaceId: activeId,
+                status: 'available',
+                reason: '',
+            });
+        }
+    }
+    return baseList;
+}
+
+function renderRacialEvolutionsSection(subject, registry, settings = {}, evalCtx = {}) {
+    if (settings?.classSystemRaceEvolutionsEnabled !== true) return '';
+    const evolutions = getSubjectEvolutionsWithCardSeeds(subject, registry);
+    const discoverBtnHtml = `<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="discover-race-options">🔍 Discover Evolutions &amp; Forms</button>`;
+
+    const listHtml = evolutions.length
+        ? `<div class="rt-cs-roster-list">${evolutions.map(item => {
+            const raceId = item.raceId || item.id || slugifySkill(item.name, 'race');
+            const status = cleanStr(item.status || 'available', 24).toLowerCase();
+            const statusLabel = titleCase(status);
+            const conditionText = status === 'lost'
+                ? (item.reason || item.condition || 'Path lost')
+                : (item.condition || '');
+            const elig = evaluateRaceTransitionEligibility(subject, {
+                kind: 'evolution',
+                raceId,
+                raceName: item.name,
+                status,
+                condition: item.condition,
+                reason: item.reason,
+            }, evalCtx) || {
+                allowed: status !== 'lost',
+                locked: status === 'lost',
+                bypassActive: false,
+                softWarning: '',
+                reasons: [],
+                missingSummary: '',
+            };
+            const disabledAttr = elig.locked ? ' disabled' : '';
+            const softWarnAttr = elig.allowed && elig.softWarning
+                ? ` data-soft-warning="${escapeHtml(elig.softWarning)}"`
+                : '';
+            const titleAttr = elig.locked
+                ? ` title="${escapeHtml((elig.reasons || []).join(' · '))}"`
+                : (elig.bypassActive
+                    ? ' title="Sandbox Mode: transition gates bypassed"'
+                    : (elig.allowed && elig.softWarning
+                        ? ` title="${escapeHtml('Evolution catalyst: ' + elig.softWarning)}"`
+                        : ''));
+            const gateChipHtml = elig.locked && elig.missingSummary
+                ? `<div class="rt-cs-gate-chip">🔒 ${escapeHtml(elig.missingSummary)}</div>`
+                : '';
+
+            return `<div class="rt-cs-roster-item rt-cs-roster-status-${escapeHtml(status)}" data-race-id="${escapeHtml(raceId)}">
+                <div class="rt-cs-roster-info">
+                    <div class="rt-cs-roster-head">
+                        <strong class="rt-cs-roster-name">${escapeHtml(item.name)}</strong>
+                        <span class="rt-cs-status-badge rt-cs-status-${escapeHtml(status)}">${escapeHtml(statusLabel)}</span>
+                    </div>
+                    ${conditionText ? `<div class="rt-cs-roster-cond">${escapeHtml(conditionText)}</div>` : ''}
+                    ${gateChipHtml}
+                </div>
+                <div class="rt-cs-roster-actions">
+                    <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="pin-lineage-goal" data-kind="evolution" data-target-id="${escapeHtml(raceId)}" data-target-name="${escapeHtml(item.name)}" data-condition="${escapeHtml(item.condition || '')}">Pin Goal</button>
+                    <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="inspect-race" data-race-id="${escapeHtml(raceId)}" data-race-name="${escapeHtml(item.name)}">Inspect</button>
+                    <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="evolve-race" data-race-id="${escapeHtml(raceId)}" data-race-name="${escapeHtml(item.name)}" data-status="${escapeHtml(status)}" data-condition="${escapeHtml(item.condition || '')}" data-reason="${escapeHtml(item.reason || '')}"${disabledAttr}${softWarnAttr}${titleAttr}>Evolve</button>
+                </div>
+            </div>`;
+        }).join('')}</div>`
+        : `<div class="rt-cs-empty-inline">No racial evolutions discovered yet. Compile your active Race Card or click Discover Evolutions &amp; Forms.</div>`;
+
+    return `<section class="rt-cs-section rt-cs-roster-section">
+        <div class="rt-cs-section-head">
+            <h3>Racial Evolutions</h3>
+            <div class="rt-cs-head-actions">${discoverBtnHtml}</div>
+        </div>
+        ${listHtml}
+    </section>`;
+}
+
+function renderTransformationsSection(subject, registry, settings = {}, options = {}, evalCtx = {}) {
+    if (settings?.classSystemTransformationsEnabled !== true) return '';
+    const forms = Array.isArray(subject?.raceRoster?.transformations) ? subject.raceRoster.transformations : [];
+    const activeFormName = cleanStr(subject?.activeFormName, 80);
+    const activeFormId = subject?.activeFormId || (activeFormName ? slugifySkill(activeFormName, 'form') : '');
+    const activeFormCard = registry && (activeFormId || activeFormName)
+        ? (findSkillForm(registry, activeFormId) || findSkillForm(registry, activeFormName))
+        : null;
+
+    const discoverBtnHtml = settings?.classSystemRaceEvolutionsEnabled === true
+        ? ''
+        : `<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="discover-race-options">🔍 Discover Evolutions &amp; Forms</button>`;
+
+    let activeFormBannerHtml = '';
+    if (activeFormName || activeFormId) {
+        const displayActiveForm = activeFormCard?.name || activeFormName || activeFormId;
+        const modeLabel = activeFormCard?.replaceSkills === true ? 'Full-Shift' : 'Additive Aspect';
+        const formSkillsHtml = Array.isArray(activeFormCard?.skills) && activeFormCard.skills.length
+            ? `<div class="rt-cs-race-traits">${activeFormCard.skills.map(sk => `<span class="rt-cs-trait-chip">${escapeHtml(sk.name)}</span>`).join('')}</div>`
+            : '';
+        activeFormBannerHtml = `<div class="rt-cs-form-active-banner">
+            <div class="rt-cs-banner-text">
+                <div class="rt-cs-title-group">
+                    <strong>Active Form: ${escapeHtml(displayActiveForm)}</strong>
+                    <span class="rt-cs-mini-badge">${escapeHtml(modeLabel)}</span>
+                </div>
+                ${activeFormCard?.notes ? `<span class="rt-cs-hint">${escapeHtml(activeFormCard.notes)}</span>` : ''}
+                ${formSkillsHtml}
+            </div>
+            <button type="button" class="rt-cs-btn rt-cs-btn-danger" data-cs-action="end-form">End Form</button>
+        </div>`;
+    }
+
+    const inspectedFormId = slugifySkill(options.inspectedFormId || '', '');
+    const inspectedFormCard = inspectedFormId && registry ? findSkillForm(registry, inspectedFormId) : null;
+    const inspectedFormHtml = inspectedFormCard
+        ? `<div class="rt-cs-editor">
+            <div class="rt-cs-section-head">
+                <div class="rt-cs-title-group">
+                    <strong>Form Card: ${escapeHtml(inspectedFormCard.name)}</strong>
+                    <span class="rt-cs-mini-badge">${inspectedFormCard.replaceSkills ? 'Full-Shift' : 'Additive Aspect'}</span>
+                </div>
+                <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="close-inspect-form">Close</button>
+            </div>
+            ${inspectedFormCard.notes || inspectedFormCard.brief ? `<div class="rt-cs-hint">${escapeHtml(inspectedFormCard.notes || inspectedFormCard.brief)}</div>` : ''}
+            ${Array.isArray(inspectedFormCard.skills) && inspectedFormCard.skills.length
+                ? `<div class="rt-cs-tier-list">${inspectedFormCard.skills.map(sk => {
+                    const badges = formatSkillBadges(sk);
+                    return `<div class="rt-cs-tier-item rt-cs-tier-unlocked">
+                        <div class="rt-cs-tier-item-head">
+                            <span class="rt-cs-tier-skill-name">${escapeHtml(sk.name)}</span>
+                            <div class="rt-cs-tier-meta">${badges.map(b => `<span class="rt-cs-mini-badge">${escapeHtml(b)}</span>`).join('')}</div>
+                        </div>
+                        ${sk.brief ? `<div class="rt-cs-tier-skill-brief">${escapeHtml(sk.brief)}</div>` : ''}
+                    </div>`;
+                }).join('')}</div>`
+                : ''}
+        </div>`
+        : '';
+
+    const listHtml = forms.length
+        ? `<div class="rt-cs-roster-list">${forms.map(item => {
+            const formId = item.formId || item.id || slugifySkill(item.name, 'form');
+            const formCard = registry ? (findSkillForm(registry, formId) || findSkillForm(registry, item.name)) : null;
+            const status = cleanStr(item.status || 'available', 24).toLowerCase();
+            const statusLabel = titleCase(status);
+            const isActiveForm = Boolean((activeFormId && activeFormId === formId) || (activeFormName && areClassNamesEquivalent(activeFormName, item.name)));
+            const isFullShift = formCard ? formCard.replaceSkills === true : item.replaceSkills === true;
+            const modeBadge = `<span class="rt-cs-mini-badge">${isFullShift ? 'Full-Shift' : 'Additive Aspect'}</span>`;
+            const conditionText = status === 'lost'
+                ? (item.reason || item.condition || 'Transformation lost')
+                : (item.condition || '');
+            const elig = evaluateRaceTransitionEligibility(subject, {
+                kind: 'transformation',
+                formId,
+                formName: item.name,
+                status,
+                condition: item.condition,
+                reason: item.reason,
+            }, evalCtx) || {
+                allowed: status === 'unlocked' || status === 'ready',
+                locked: status !== 'unlocked' && status !== 'ready',
+                bypassActive: false,
+                softWarning: '',
+                reasons: [],
+                missingSummary: '',
+            };
+            const shiftDisabledAttr = (elig.locked || isActiveForm) ? ' disabled' : '';
+            const shiftTitleAttr = isActiveForm
+                ? ' title="Currently active form"'
+                : (elig.locked
+                    ? ` title="${escapeHtml((elig.reasons || []).join(' · '))}"`
+                    : (elig.bypassActive ? ' title="Sandbox Mode: transition gates bypassed"' : ''));
+            const gateChipHtml = elig.locked && elig.missingSummary
+                ? `<div class="rt-cs-gate-chip">🔒 ${escapeHtml(elig.missingSummary)}</div>`
+                : '';
+            const unlockBtnHtml = status !== 'unlocked'
+                ? `<button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="unlock-form" data-form-id="${escapeHtml(formId)}" data-form-name="${escapeHtml(item.name)}">Unlock</button>`
+                : '';
+
+            return `<div class="rt-cs-roster-item rt-cs-roster-status-${escapeHtml(status)}" data-form-id="${escapeHtml(formId)}">
+                <div class="rt-cs-roster-info">
+                    <div class="rt-cs-roster-head">
+                        <strong class="rt-cs-roster-name">${escapeHtml(item.name)}</strong>
+                        <span class="rt-cs-status-badge rt-cs-status-${escapeHtml(status)}">${escapeHtml(statusLabel)}</span>
+                        ${modeBadge}
+                        ${isActiveForm ? '<span class="rt-cs-status-badge rt-cs-status-ready">Active</span>' : ''}
+                    </div>
+                    ${conditionText ? `<div class="rt-cs-roster-cond">${escapeHtml(conditionText)}</div>` : ''}
+                    ${gateChipHtml}
+                </div>
+                <div class="rt-cs-roster-actions">
+                    <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="activate-form" data-form-id="${escapeHtml(formId)}" data-form-name="${escapeHtml(item.name)}"${shiftDisabledAttr}${shiftTitleAttr}>${isActiveForm ? 'Active' : 'Shift / Activate'}</button>
+                    ${unlockBtnHtml}
+                    <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="pin-lineage-goal" data-kind="transformation" data-target-id="${escapeHtml(formId)}" data-target-name="${escapeHtml(item.name)}" data-condition="${escapeHtml(item.condition || '')}">Pin Goal</button>
+                    <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="compile-form" data-form-id="${escapeHtml(formId)}" data-form-name="${escapeHtml(item.name)}">Compile Form</button>
+                </div>
+            </div>`;
+        }).join('')}</div>`
+        : `<div class="rt-cs-empty-inline">No transformation forms discovered yet. Click Discover Evolutions &amp; Forms or add forms in the Race Encyclopedia.</div>`;
+
+    return `<section class="rt-cs-section rt-cs-roster-section">
+        <div class="rt-cs-section-head">
+            <h3>Transformations &amp; Alternate Forms</h3>
+            <div class="rt-cs-head-actions">${discoverBtnHtml}</div>
+        </div>
+        ${activeFormBannerHtml}
+        ${inspectedFormHtml}
+        ${listHtml}
+    </section>`;
+}
+
+function renderLineageHistorySection(subject, evalCtx = {}) {
+    const activeRaceId = slugifySkill(subject?.raceId || subject?.raceName || '', '');
+    const pastRaces = Object.values(subject?.raceHistory || {})
+        .filter(entry => entry && entry.raceId && entry.raceId !== activeRaceId && !(subject?.raceName && areClassNamesEquivalent(entry.name || entry.raceId, subject.raceName)))
+        .sort((a, b) => (Number(b.lastActiveAt) || 0) - (Number(a.lastActiveAt) || 0));
+
+    const listHtml = pastRaces.length
+        ? `<div class="rt-cs-past-list">${pastRaces.map(entry => {
+            const elig = evaluateRaceTransitionEligibility(subject, {
+                kind: 'reclaim_race',
+                raceId: entry.raceId,
+                raceName: entry.name,
+            }, evalCtx) || {
+                allowed: true,
+                locked: false,
+                bypassActive: false,
+                softWarning: '',
+                reasons: [],
+                missingSummary: '',
+                isSealedRace: entry.reclaimLocked === true,
+                isReclaimReady: entry.reclaimUnlocked === true,
+            };
+            const isSealed = entry.reclaimLocked === true;
+            const isReclaimReady = isSealed && (elig.isReclaimReady === true || entry.reclaimUnlocked === true);
+            const sealBadgeHtml = isSealed
+                ? (isReclaimReady
+                    ? '<span class="rt-cs-status-badge rt-cs-status-ready">Reclaim Ready</span>'
+                    : '<span class="rt-cs-status-badge rt-cs-status-blocked">Sealed</span>')
+                : '';
+            const sealReasonHtml = isSealed && entry.reclaimReason
+                ? `<div class="rt-cs-hint">Sealed: ${escapeHtml(entry.reclaimReason)}</div>`
+                : '';
+            const gateChipHtml = elig.locked && elig.missingSummary
+                ? `<span class="rt-cs-gate-chip">🔒 ${escapeHtml(elig.missingSummary)}</span>`
+                : '';
+            const disabledAttr = elig.locked ? ' disabled' : '';
+            const titleAttr = elig.locked
+                ? ` title="${escapeHtml((elig.reasons || []).join(' · '))}"`
+                : (elig.bypassActive ? ' title="Sandbox Mode: transition gates bypassed"' : '');
+            const pinReclaimBtnHtml = isSealed && !isReclaimReady
+                ? `<button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="pin-lineage-goal" data-kind="reclaim_race" data-target-id="${escapeHtml(entry.raceId)}" data-target-name="${escapeHtml(entry.name)}" data-condition="${escapeHtml(entry.reclaimReason || '')}">Pin Reclaim Goal</button>`
+                : '';
+            const reclaimBtnClass = isReclaimReady ? 'rt-cs-btn rt-cs-btn-primary' : 'rt-cs-btn rt-cs-btn-secondary';
+
+            return `<div class="rt-cs-past-item" data-race-id="${escapeHtml(entry.raceId)}">
+                <div class="rt-cs-past-info">
+                    <strong>${escapeHtml(entry.name)}</strong>
+                    <span class="rt-cs-mini-badge">${escapeHtml(titleCase(entry.kind || 'base'))}</span>
+                    ${entry.awakened ? '<span class="rt-cs-mini-badge">Awakened</span>' : ''}
+                    ${sealBadgeHtml}
+                    ${gateChipHtml}
+                    ${sealReasonHtml}
+                </div>
+                <div class="rt-cs-roster-actions">
+                    ${pinReclaimBtnHtml}
+                    <button type="button" class="${reclaimBtnClass}" data-cs-action="reclaim-race" data-race-id="${escapeHtml(entry.raceId)}" data-race-name="${escapeHtml(entry.name)}"${disabledAttr}${titleAttr}>Reclaim Race</button>
+                </div>
+            </div>`;
+        }).join('')}</div>`
+        : `<div class="rt-cs-empty-inline">No prior races recorded in lineage history yet.</div>`;
+
+    return `<section class="rt-cs-section rt-cs-history-section">
+        <div class="rt-cs-section-head"><h3>Lineage History &amp; Sealed Races</h3></div>
+        ${listHtml}
+    </section>`;
+}
+
+function getRaceHolders(state, raceCard, pcName = 'You') {
+    const holders = [];
+    if (!state || !raceCard) return holders;
+    const raceId = raceCard.id;
+    const raceName = raceCard.name;
+    const matchesRace = (subject) => {
+        if (!subject || (!subject.raceId && !subject.raceName)) return false;
+        if (raceId && subject.raceId === raceId) return true;
+        return Boolean(subject.raceName && areClassNamesEquivalent(subject.raceName, raceName));
+    };
+
+    if (matchesRace(state)) {
+        holders.push(cleanStr(pcName, 60) || 'You');
+    }
+    for (const comp of Object.values(state.companions || {})) {
+        if (!comp || !comp.name) continue;
+        if (matchesRace(comp)) {
+            const roleSuffix = comp.role === 'npc' ? ' (NPC)' : (comp.role === 'benched' ? ' (Benched)' : '');
+            holders.push(`${comp.name}${roleSuffix}`);
+        }
+    }
+    return holders;
+}
+
+function renderRaceEncyclopediaTab(state, activeSubject, selectedComp, registry, settings = {}, options = {}) {
+    const selectedCharLabel = selectedComp ? selectedComp.name : (cleanStr(options.pcName, 60) || 'You');
+    const races = Object.values(registry?.races || {})
+        .filter(r => r && r.name)
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+    const forms = Object.values(registry?.forms || {})
+        .filter(f => f && f.name)
+        .sort((a, b) => String(a.name || '').localeCompare(String(b.name || '')));
+
+    const quickAddHtml = `<section class="rt-cs-section">
+        <div class="rt-cs-section-head"><h3>Campaign Race &amp; Form Encyclopedia</h3></div>
+        <div class="rt-cs-inline-add-row">
+            <input type="text" class="rt-cs-input" data-cs-input="encyc-add-race" placeholder="New race/species name to compile…" />
+            <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="encyc-compile-race">Add &amp; Compile Race</button>
+        </div>
+        <div class="rt-cs-inline-add-row">
+            <input type="text" class="rt-cs-input" data-cs-input="encyc-add-form" placeholder="New transformation form name to compile…" />
+            <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="encyc-compile-form">Add &amp; Compile Form</button>
+        </div>
+    </section>`;
+
+    const racesHtml = races.length
+        ? `<div class="rt-cs-encyc-grid">${races.map(race => {
+            const raceId = race.id || slugifySkill(race.name, 'race');
+            const holders = getRaceHolders(state, race, options.pcName || 'You');
+            const holdersHtml = holders.length
+                ? `<div class="rt-cs-hint"><strong>Active on:</strong> ${escapeHtml(holders.join(', '))}</div>`
+                : `<div class="rt-cs-hint">Active on: None</div>`;
+            const skillBadges = [
+                ...(Array.isArray(race.innateSkills) ? race.innateSkills.map(s => s?.name).filter(Boolean) : []),
+                ...(race.awakened?.skill?.name ? [`★ ${race.awakened.skill.name}`] : []),
+            ];
+            const bonusText = formatTierBonus(race.bonus);
+            const isEditingThis = slugifySkill(options.editingRaceId || '', '') === raceId;
+            const editorHtml = isEditingThis ? renderInlineRaceEditor(raceId, activeSubject, registry) : '';
+
+            return `<div class="rt-cs-encyc-card" data-race-id="${escapeHtml(raceId)}">
+                <div class="rt-cs-section-head">
+                    <div class="rt-cs-title-group">
+                        <strong>${escapeHtml(race.name)}</strong>
+                        <span class="rt-cs-mini-badge">${escapeHtml(titleCase(race.kind || 'base'))}</span>
+                        <span class="rt-cs-status-badge ${race.compiled ? 'rt-cs-status-ready' : 'rt-cs-status-idle'}">${race.compiled ? 'Compiled' : 'Draft'}</span>
+                        ${bonusText ? `<span class="rt-cs-bonus-pill">${escapeHtml(bonusText)}</span>` : ''}
+                    </div>
+                </div>
+                ${holdersHtml}
+                ${race.brief ? `<div class="rt-cs-tier-skill-brief">${escapeHtml(race.brief)}</div>` : ''}
+                ${renderRaceTraitsChips(race.traits)}
+                ${skillBadges.length ? `<div class="rt-cs-race-traits">${skillBadges.map(n => `<span class="rt-cs-mini-badge">${escapeHtml(n)}</span>`).join('')}</div>` : ''}
+                ${editorHtml}
+                <div class="rt-cs-roster-actions">
+                    <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="encyc-assign-race" data-race-id="${escapeHtml(raceId)}" data-race-name="${escapeHtml(race.name)}">Assign to ${escapeHtml(selectedCharLabel)}</button>
+                    <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="compile-race" data-race-id="${escapeHtml(raceId)}" data-race-name="${escapeHtml(race.name)}">Compile / Refresh</button>
+                    <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="edit-race-card" data-race-id="${escapeHtml(raceId)}" data-race-name="${escapeHtml(race.name)}">${isEditingThis ? 'Close' : 'Edit'}</button>
+                    <button type="button" class="rt-cs-btn rt-cs-btn-danger" data-cs-action="encyc-delete-race" data-race-id="${escapeHtml(raceId)}" data-race-name="${escapeHtml(race.name)}">Delete</button>
+                </div>
+            </div>`;
+        }).join('')}</div>`
+        : `<div class="rt-cs-empty-inline">No races stored in the campaign registry yet. Use <strong>Add &amp; Compile Race</strong> above to create one.</div>`;
+
+    const formsHtml = forms.length
+        ? `<div class="rt-cs-encyc-grid">${forms.map(form => {
+            const formId = form.id || slugifySkill(form.name, 'form');
+            const isFullShift = form.replaceSkills === true;
+            const formSkills = Array.isArray(form.skills) ? form.skills.filter(s => s?.name) : [];
+            const activateBtnHtml = settings?.classSystemTransformationsEnabled === true
+                ? `<button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="encyc-activate-form" data-form-id="${escapeHtml(formId)}" data-form-name="${escapeHtml(form.name)}">Activate for ${escapeHtml(selectedCharLabel)}</button>`
+                : '';
+
+            return `<div class="rt-cs-encyc-card" data-form-id="${escapeHtml(formId)}">
+                <div class="rt-cs-section-head">
+                    <div class="rt-cs-title-group">
+                        <strong>${escapeHtml(form.name)}</strong>
+                        <span class="rt-cs-mini-badge">${isFullShift ? 'Full-Shift' : 'Additive Aspect'}</span>
+                    </div>
+                </div>
+                ${form.notes || form.brief ? `<div class="rt-cs-tier-skill-brief">${escapeHtml(form.notes || form.brief)}</div>` : ''}
+                ${formSkills.length ? `<div class="rt-cs-race-traits">${formSkills.map(s => `<span class="rt-cs-trait-chip">${escapeHtml(s.name)}</span>`).join('')}</div>` : ''}
+                <div class="rt-cs-roster-actions">
+                    <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="compile-form" data-form-id="${escapeHtml(formId)}" data-form-name="${escapeHtml(form.name)}">Compile / Refresh</button>
+                    ${activateBtnHtml}
+                </div>
+            </div>`;
+        }).join('')}</div>`
+        : `<div class="rt-cs-empty-inline">No transformation forms stored in the campaign registry yet. Use <strong>Add &amp; Compile Form</strong> above to create one.</div>`;
+
+    return `${quickAddHtml}
+        <section class="rt-cs-section">
+            <div class="rt-cs-section-head"><h3>Registered Races (${races.length})</h3></div>
+            ${racesHtml}
+        </section>
+        <section class="rt-cs-section">
+            <div class="rt-cs-section-head"><h3>Transformation Forms (${forms.length})</h3></div>
+            ${formsHtml}
+        </section>`;
+}
+
 /**
  * Pure, zero-DOM HTML builder for the Dynamic Class Codex modal content.
  *
  * @param {object|null} state
  * @param {object|null} registry
  * @param {Record<string, any>} [settings]
- * @param {{ editingClassId?: string, inspectedClassId?: string, inspectedClassName?: string, selectedCharacterId?: string, pcName?: string, statusMessage?: string, busyMessage?: string, pendingConfirm?: object|null, level?: number, inCombat?: boolean, sandboxBypass?: boolean, lorebooksOpen?: boolean, lorebooksLoading?: boolean, availableLorebooks?: string[] }} [options]
+ * @param {{ activeTab?: 'classes'|'lineage'|'encyclopedia', editingClassId?: string, inspectedClassId?: string, inspectedClassName?: string, editingRaceId?: string, inspectedRaceId?: string, inspectedRaceName?: string, inspectedFormId?: string, selectedCharacterId?: string, pcName?: string, statusMessage?: string, busyMessage?: string, pendingConfirm?: object|null, level?: number, inCombat?: boolean, sandboxBypass?: boolean, lorebooksOpen?: boolean, lorebooksLoading?: boolean, availableLorebooks?: string[] }} [options]
  * @returns {string}
  */
 export function buildClassCodexMarkup(state, registry, settings = {}, options = {}) {
@@ -1009,6 +1887,10 @@ export function buildClassCodexMarkup(state, registry, settings = {}, options = 
     const selectedCharacterId = selectedComp ? selectedComp.id : '';
     const isCompanion = Boolean(selectedComp);
     const activeSubject = selectedComp || safeState;
+    const racesEnabled = settings?.classSystemRacesEnabled === true;
+    const activeTab = racesEnabled && (safeOptions.activeTab === 'lineage' || safeOptions.activeTab === 'encyclopedia')
+        ? safeOptions.activeTab
+        : 'classes';
 
     const statusBanner = safeOptions.busyMessage
         ? `<div class="rt-cs-status-banner rt-cs-status-busy">${escapeHtml(safeOptions.busyMessage)}</div>`
@@ -1025,14 +1907,16 @@ export function buildClassCodexMarkup(state, registry, settings = {}, options = 
     const pendingConfirm = safeOptions.pendingConfirm && typeof safeOptions.pendingConfirm === 'object'
         ? safeOptions.pendingConfirm
         : null;
+    const confirmTargetName = pendingConfirm?.raceName || pendingConfirm?.formName || pendingConfirm?.className || '';
+    const confirmActionName = pendingConfirm?.raceTransitionKind ? 'confirm-race-transition' : 'confirm-transition';
     const confirmBar = pendingConfirm
         ? `<div class="rt-cs-confirm-bar" role="alert">
             <div class="rt-cs-confirm-text">
-                <strong>Confirm Transition${pendingConfirm.className ? ` to ${escapeHtml(pendingConfirm.className)}` : ''}:</strong>
+                <strong>Confirm Transition${confirmTargetName ? ` to ${escapeHtml(confirmTargetName)}` : ''}:</strong>
                 <span>${escapeHtml(pendingConfirm.warning || 'Narrative condition not yet fulfilled. Proceed anyway?')}</span>
             </div>
             <div class="rt-cs-confirm-actions">
-                <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="confirm-transition" data-class-id="${escapeHtml(pendingConfirm.classId || '')}" data-class-name="${escapeHtml(pendingConfirm.className || '')}">Confirm Transition</button>
+                <button type="button" class="rt-cs-btn rt-cs-btn-primary" data-cs-action="${escapeHtml(confirmActionName)}" data-class-id="${escapeHtml(pendingConfirm.classId || '')}" data-class-name="${escapeHtml(pendingConfirm.className || '')}">Confirm Transition</button>
                 <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="cancel-confirm">Cancel</button>
             </div>
         </div>`
@@ -1050,10 +1934,29 @@ export function buildClassCodexMarkup(state, registry, settings = {}, options = 
         : (safeState?.activeClassName ? `Active: ${escapeHtml(safeState.activeClassName)}` : 'Character Class Progression &amp; Ambitions');
 
     const switcherBar = renderCharacterSwitcherBar(safeState, settings, safeOptions, selectedCharacterId);
+    const mainTabsBar = renderMainCodexTabs(activeTab, settings);
     const companionBar = isCompanion ? renderCompanionHeaderBanner(selectedComp) : '';
     const rosterSubject = isCompanion && activeSubject
         ? { ...activeSubject, roster: getSubjectRosterWithCardSeeds(activeSubject, registry) }
         : activeSubject;
+
+    let tabBodyHtml = '';
+    if (activeTab === 'lineage') {
+        tabBodyHtml = `${renderActiveRaceSection(activeSubject, registry, safeOptions, evalCtx)}
+            ${renderInspectedRaceSection(activeSubject, registry, safeOptions, evalCtx)}
+            ${renderLineageAmbitionSection(activeSubject, evalCtx)}
+            ${renderRacialEvolutionsSection(activeSubject, registry, settings, evalCtx)}
+            ${renderTransformationsSection(activeSubject, registry, settings, safeOptions, evalCtx)}
+            ${renderLineageHistorySection(activeSubject, evalCtx)}`;
+    } else if (activeTab === 'encyclopedia') {
+        tabBodyHtml = renderRaceEncyclopediaTab(safeState, activeSubject, selectedComp, registry, settings, safeOptions);
+    } else {
+        tabBodyHtml = `${renderActiveClassSection(activeSubject, registry, safeOptions)}
+            ${renderInspectedClassSection(activeSubject, registry, safeOptions)}
+            ${renderAmbitionSection(activeSubject, evalCtx)}
+            ${renderRosterSection(rosterSubject, evalCtx)}
+            ${renderMasteredAndHistorySection(activeSubject, registry, evalCtx)}`;
+    }
 
     return `<div class="rt-class-codex-modal" role="dialog" aria-modal="true" aria-label="Dynamic Class Codex">
         <div class="rt-cs-header">
@@ -1072,13 +1975,10 @@ export function buildClassCodexMarkup(state, registry, settings = {}, options = 
         ${confirmBar}
         <div class="rt-cs-body">
             ${switcherBar}
+            ${mainTabsBar}
             ${companionBar}
             ${renderCodexLorebooksBar(settings, safeOptions)}
-            ${renderActiveClassSection(activeSubject, registry, safeOptions)}
-            ${renderInspectedClassSection(activeSubject, registry, safeOptions)}
-            ${renderAmbitionSection(activeSubject, evalCtx)}
-            ${renderRosterSection(rosterSubject, evalCtx)}
-            ${renderMasteredAndHistorySection(activeSubject, registry, evalCtx)}
+            ${tabBodyHtml}
         </div>
     </div>`;
 }
@@ -1306,6 +2206,42 @@ function ensureFallbackStyles() {
 :where(.rt-cs-hook-status-active) { background: rgba(56, 189, 248, 0.18); border-color: rgba(56, 189, 248, 0.45); }
 :where(.rt-cs-hook-status-resolved) { background: rgba(46, 204, 113, 0.18); border-color: rgba(46, 204, 113, 0.45); }
 :where(.rt-cs-hook-status-closed) { background: rgba(255, 255, 255, 0.08); border-color: rgba(255, 255, 255, 0.22); opacity: 0.8; }
+:where(.rt-cs-main-tabs) {
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1); padding-bottom: 8px;
+}
+:where(.rt-cs-main-tab) {
+    padding: 6px 12px; border-radius: 6px; border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(0, 0, 0, 0.24); color: inherit; cursor: pointer; font-size: 0.86em; font-weight: 600;
+}
+:where(.rt-cs-main-tab.is-active) {
+    background: rgba(124, 58, 237, 0.3); border-color: rgba(167, 139, 250, 0.72);
+}
+:where(.rt-cs-race-traits) {
+    display: flex; align-items: center; gap: 5px; flex-wrap: wrap;
+}
+:where(.rt-cs-trait-chip) {
+    display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font-size: 0.78em; font-weight: 600;
+    background: rgba(56, 189, 248, 0.16); border: 1px solid rgba(56, 189, 248, 0.42);
+}
+:where(.rt-cs-weakness-chip) {
+    display: inline-flex; align-items: center; padding: 2px 7px; border-radius: 999px; font-size: 0.78em; font-weight: 600;
+    background: rgba(231, 76, 60, 0.16); border: 1px solid rgba(231, 76, 60, 0.42); color: #fca5a5;
+}
+:where(.rt-cs-encyc-grid) {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px;
+}
+:where(.rt-cs-encyc-card) {
+    padding: 10px; border-radius: 8px; border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(0, 0, 0, 0.22); display: flex; flex-direction: column; gap: 7px;
+}
+:where(.rt-cs-form-active-banner) {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+    padding: 9px 11px; border-radius: 6px; border: 1px solid rgba(56, 189, 248, 0.48); background: rgba(56, 189, 248, 0.12);
+}
+:where(.rt-cs-inline-add-row) {
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+}
 `;
     document.head.appendChild(style);
 }
@@ -1469,9 +2405,14 @@ export function openClassCodexModal(deps = {}) {
     }
 
     const uiState = {
+        activeTab: 'classes',
         editingClassId: '',
         inspectedClassId: '',
         inspectedClassName: '',
+        editingRaceId: '',
+        inspectedRaceId: '',
+        inspectedRaceName: '',
+        inspectedFormId: '',
         selectedCharacterId: cleanStr(safeDeps.selectedCharacterId || '', 80),
         statusMessage: '',
         busyMessage: '',
@@ -1515,9 +2456,14 @@ export function openClassCodexModal(deps = {}) {
     const renderModal = () => {
         const { settings, registry, state, level, pcName, inCombat } = readWorkingContext();
         overlay.innerHTML = buildClassCodexMarkup(state, registry, settings, {
+            activeTab: uiState.activeTab,
             editingClassId: uiState.editingClassId,
             inspectedClassId: uiState.inspectedClassId,
             inspectedClassName: uiState.inspectedClassName,
+            editingRaceId: uiState.editingRaceId,
+            inspectedRaceId: uiState.inspectedRaceId,
+            inspectedRaceName: uiState.inspectedRaceName,
+            inspectedFormId: uiState.inspectedFormId,
             selectedCharacterId: uiState.selectedCharacterId,
             pcName: pcName || 'You',
             statusMessage: uiState.statusMessage,
@@ -1556,27 +2502,46 @@ export function openClassCodexModal(deps = {}) {
     const commitMutation = (state, settings, chatId, reason, opts = {}) => {
         const registry = ensureSkillRegistry(settings);
         const memo = String(getCurrentMemoFn() ?? settings.currentMemo ?? '');
-        const ownerName = extractOwnerNameFromMemo(memo);
+        const pcIdentity = extractPcIdentityFromMemo(memo);
+        const ownerName = pcIdentity.pcName || 'Player';
+        const pcName = ownerName;
+        const level = Number.isFinite(pcIdentity.level) && pcIdentity.level > 0 ? pcIdentity.level : undefined;
         const companion = opts.companion && typeof opts.companion === 'object' ? opts.companion : null;
+        const isCompanion = Boolean(companion);
+        const activeSubject = companion || state;
+        const racesEnabled = settings.classSystemRacesEnabled === true;
 
         let syncRes = null;
         if (!opts.skipRegistrySync) {
             if (companion) {
-                syncRes = syncClassLoadoutToRegistry(settings, companion, companion.name);
+                syncRes = syncClassLoadoutToRegistry(settings, companion, companion.name, { racesEnabled });
             } else {
-                syncRes = syncClassLoadoutToRegistry(settings, state, ownerName);
+                syncRes = syncClassLoadoutToRegistry(settings, state, ownerName, { level, racesEnabled });
             }
         }
 
         const persisted = setClassSystemState(settings, chatId, state) || state;
 
-        const classBlock = buildClassSystemMemoBlock(persisted, registry);
+        const classBlock = buildClassSystemMemoBlock(persisted, registry, {
+            includeCompanions: settings.classSystemTrackCompanions === true,
+            includeRaces: racesEnabled,
+            includeEvolutions: settings.classSystemRaceEvolutionsEnabled === true,
+            includeTransformations: settings.classSystemTransformationsEnabled === true,
+        });
         let nextMemo = replaceClassSystemBlock(memo, classBlock);
         if (!companion && syncRes && (!settings.modules || settings.modules.abilities !== false)) {
             nextMemo = syncClassSkillsIntoMemo(nextMemo, syncRes.loadout);
         }
         if (companion && opts.syncPartyHeader && typeof syncCompanionClassHeaderInPartyMemo === 'function') {
             nextMemo = syncCompanionClassHeaderInPartyMemo(nextMemo, companion.name, companion.activeClassName);
+        }
+        if (opts.syncSpecies === true && activeSubject?.raceName && typeof syncSpeciesInMemo === 'function') {
+            nextMemo = syncSpeciesInMemo(
+                nextMemo || settings.currentMemo || '',
+                isCompanion ? companion.name : pcName,
+                activeSubject.raceName,
+                !isCompanion,
+            );
         }
 
         setCurrentMemoFn(nextMemo);
@@ -1610,11 +2575,24 @@ export function openClassCodexModal(deps = {}) {
             return;
         }
 
+        if (action === 'select-main-tab') {
+            const tab = cleanStr(actionEl.dataset.tab || 'classes', 24);
+            uiState.activeTab = (tab === 'lineage' || tab === 'encyclopedia') ? tab : 'classes';
+            uiState.pendingConfirm = null;
+            uiState.statusMessage = '';
+            renderModal();
+            return;
+        }
+
         if (action === 'select-character') {
             uiState.selectedCharacterId = cleanStr(actionEl.dataset.charId || '', 80);
             uiState.editingClassId = '';
             uiState.inspectedClassId = '';
             uiState.inspectedClassName = '';
+            uiState.editingRaceId = '';
+            uiState.inspectedRaceId = '';
+            uiState.inspectedRaceName = '';
+            uiState.inspectedFormId = '';
             uiState.pendingConfirm = null;
             uiState.statusMessage = '';
             renderModal();
@@ -1672,6 +2650,36 @@ export function openClassCodexModal(deps = {}) {
             const targetId = slugifySkill(actionEl.dataset.classId || actionEl.dataset.className || '', '');
             if (!targetId) return;
             uiState.editingClassId = uiState.editingClassId === targetId ? '' : targetId;
+            uiState.statusMessage = '';
+            renderModal();
+            return;
+        }
+
+        if (action === 'cancel-race-edit') {
+            uiState.editingRaceId = '';
+            uiState.statusMessage = '';
+            renderModal();
+            return;
+        }
+
+        if (action === 'close-inspect-race') {
+            uiState.inspectedRaceId = '';
+            uiState.inspectedRaceName = '';
+            uiState.editingRaceId = '';
+            renderModal();
+            return;
+        }
+
+        if (action === 'close-inspect-form') {
+            uiState.inspectedFormId = '';
+            renderModal();
+            return;
+        }
+
+        if (action === 'edit-race-card') {
+            const targetId = slugifySkill(actionEl.dataset.raceId || actionEl.dataset.raceName || '', '');
+            if (!targetId) return;
+            uiState.editingRaceId = uiState.editingRaceId === targetId ? '' : targetId;
             uiState.statusMessage = '';
             renderModal();
             return;
@@ -2264,6 +3272,683 @@ export function openClassCodexModal(deps = {}) {
                 uiState.busyMessage = '';
                 renderModal();
             }
+            return;
+        }
+
+        if (action === 'set-race' || action === 'encyc-assign-race') {
+            const isEncyc = action === 'encyc-assign-race';
+            const rawInput = isEncyc
+                ? (actionEl.dataset.raceName || actionEl.dataset.raceId || '')
+                : (overlay.querySelector('[data-cs-input="set-race-input"]')?.value || '');
+            const raceName = sanitizeClassDisplayName(cleanStr(rawInput, 80), 80) || cleanStr(rawInput, 80);
+            if (!raceName) {
+                uiState.statusMessage = 'Enter a race or species name first.';
+                renderModal();
+                return;
+            }
+            const res = setCharacterRace(activeSubject, raceName, registry, {
+                resetAwakened: true,
+                evolutionsEnabled: settings.classSystemRaceEvolutionsEnabled === true,
+            });
+            if (!res.ok) {
+                uiState.statusMessage = `Could not set race to ${raceName}.`;
+                renderModal();
+                return;
+            }
+            const ownerLabel = isCompanion ? selectedComp.name : (pcName || 'Player');
+            if (!findSkillRace(registry, res.raceId)?.compiled && !findSkillRace(registry, res.raceName)?.compiled) {
+                uiState.busy = true;
+                uiState.busyMessage = `Compiling Race Card for ${res.raceName}…`;
+                renderModal();
+                try {
+                    await compileRaceCardWithAgent(
+                        res.raceName,
+                        {
+                            recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
+                            owners: [{ type: 'character', name: ownerLabel }],
+                        },
+                        settings,
+                        { force: false },
+                    ).catch(() => {});
+                    if (settings.classSystemRaceEvolutionsEnabled === true) {
+                        setCharacterRace(activeSubject, res.raceName, registry, {
+                            resetAwakened: false,
+                            evolutionsEnabled: true,
+                        });
+                    }
+                } finally {
+                    uiState.busy = false;
+                    uiState.busyMessage = '';
+                }
+            }
+            uiState.editingRaceId = '';
+            uiState.statusMessage = `Set race to ${res.raceName}.`;
+            commitMutation(state, settings, chatId, 'set_race', {
+                mirrorLorebook: true,
+                companion: selectedComp,
+                syncSpecies: true,
+            });
+            renderModal();
+            return;
+        }
+
+        if (action === 'compile-race' || action === 'encyc-compile-race') {
+            const rawName = action === 'encyc-compile-race'
+                ? (overlay.querySelector('[data-cs-input="encyc-add-race"]')?.value || '')
+                : (actionEl.dataset.raceName || activeSubject.raceName || '');
+            const targetName = sanitizeClassDisplayName(cleanStr(rawName, 80), 80) || cleanStr(rawName, 80);
+            if (!targetName) {
+                uiState.statusMessage = 'Enter a race name to compile first.';
+                renderModal();
+                return;
+            }
+            const existing = findSkillRace(registry, actionEl.dataset.raceId || targetName) || findSkillRace(registry, targetName);
+            uiState.busy = true;
+            uiState.busyMessage = `Compiling Race Card for ${targetName}…`;
+            renderModal();
+            try {
+                const res = await compileRaceCardWithAgent(
+                    targetName,
+                    {
+                        kind: existing?.kind || 'base',
+                        recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
+                    },
+                    settings,
+                    { force: true },
+                );
+                if (res.ok && res.raceCard) {
+                    upsertSkillRace(settings, res.raceCard, { force: true });
+                    const loreNote = res.lorebookBooksUsed?.length
+                        ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
+                        : '';
+                    uiState.statusMessage = res.fallback
+                        ? `Compiled ${res.raceCard.name} using local fallback.`
+                        : `Compiled Race Card for ${res.raceCard.name}${loreNote}.`;
+                    commitMutation(state, settings, chatId, 'compile_race_card', {
+                        skipRegistrySync: action === 'encyc-compile-race',
+                        mirrorLorebook: true,
+                        companion: selectedComp,
+                    });
+                } else {
+                    uiState.statusMessage = `Could not compile Race Card for ${targetName}.`;
+                }
+            } catch (_) {
+                uiState.statusMessage = `Race compilation failed for ${targetName}.`;
+            } finally {
+                uiState.busy = false;
+                uiState.busyMessage = '';
+                renderModal();
+            }
+            return;
+        }
+
+        if (action === 'save-race-card') {
+            const editor = overlay.querySelector('[data-cs-race-editor="1"]');
+            if (!editor) return;
+            const targetId = slugifySkill(
+                actionEl.dataset.raceId || editor.dataset.raceId || actionEl.dataset.raceName || '',
+                '',
+            );
+            const targetName = cleanStr(
+                actionEl.dataset.raceName || editor.dataset.raceName || targetId,
+                80,
+            );
+            if (!targetId || !targetName) return;
+
+            const briefVal = cleanStr(editor.querySelector('[data-cs-race-field="brief"]')?.value, 400);
+            const kindVal = cleanStr(editor.querySelector('[data-cs-race-field="kind"]')?.value, 20) || 'base';
+            const traitSummaryVal = cleanStr(editor.querySelector('[data-cs-race-field="traitSummary"]')?.value, 240);
+            const affinitiesVal = String(editor.querySelector('[data-cs-race-field="affinities"]')?.value || '')
+                .split(',').map(s => cleanStr(s, 40)).filter(Boolean);
+            const weaknessesVal = String(editor.querySelector('[data-cs-race-field="weaknesses"]')?.value || '')
+                .split(',').map(s => cleanStr(s, 40)).filter(Boolean);
+            const bonusTypeVal = cleanStr(editor.querySelector('[data-cs-race-field="bonusType"]')?.value, 16);
+            const bonusTargetVal = cleanStr(editor.querySelector('[data-cs-race-field="bonusTarget"]')?.value, 60);
+            const minLvlRaw = Math.round(Number(editor.querySelector('[data-cs-race-field="awakenedMinLevel"]')?.value));
+            const minLvlVal = Number.isFinite(minLvlRaw) ? Math.max(1, Math.min(20, minLvlRaw)) : (CLASS_RACE_DEFAULT_AWAKEN_LEVEL || 5);
+
+            const existing = findSkillRace(registry, targetId) || findSkillRace(registry, targetName);
+            const baseCard = existing
+                ? JSON.parse(JSON.stringify(existing))
+                : buildFallbackRaceCard(targetName, {
+                    kind: kindVal,
+                    allowLewdClasses: settings.classSystemAllowLewdClasses === true,
+                });
+
+            baseCard.id = existing?.id || targetId;
+            baseCard.name = existing?.name || targetName;
+            baseCard.kind = kindVal;
+            if (briefVal) baseCard.brief = briefVal;
+            baseCard.traits = {
+                summary: traitSummaryVal,
+                affinities: affinitiesVal,
+                weaknesses: weaknessesVal,
+            };
+            baseCard.bonus = (bonusTypeVal && bonusTargetVal)
+                ? { type: bonusTypeVal, target: bonusTargetVal, value: 1 }
+                : null;
+            if (baseCard.awakened && typeof baseCard.awakened === 'object') {
+                baseCard.awakened.minLevel = minLvlVal;
+            }
+            baseCard.compiled = true;
+            baseCard.source = 'manual';
+            baseCard.updatedAt = Date.now();
+
+            upsertSkillRace(settings, baseCard, { force: true });
+            uiState.editingRaceId = '';
+            uiState.statusMessage = `Saved Race Card for ${baseCard.name}.`;
+            commitMutation(state, settings, chatId, 'save_race_card', { mirrorLorebook: true, companion: selectedComp });
+            renderModal();
+            return;
+        }
+
+        if (action === 'encyc-delete-race') {
+            const targetId = slugifySkill(actionEl.dataset.raceId || actionEl.dataset.raceName || '', '');
+            const targetName = cleanStr(actionEl.dataset.raceName || targetId, 80);
+            if (!targetId && !targetName) return;
+            const removed = deleteSkillRace(registry, targetId || targetName);
+            if (removed) {
+                if (uiState.editingRaceId === targetId) uiState.editingRaceId = '';
+                if (uiState.inspectedRaceId === targetId) {
+                    uiState.inspectedRaceId = '';
+                    uiState.inspectedRaceName = '';
+                }
+                uiState.statusMessage = `Deleted ${targetName} from Race Encyclopedia.`;
+                commitMutation(state, settings, chatId, 'delete_race_card', {
+                    skipRegistrySync: true,
+                    mirrorLorebook: true,
+                });
+            } else {
+                uiState.statusMessage = `Race ${targetName} not found in registry.`;
+            }
+            renderModal();
+            return;
+        }
+
+        if (action === 'awaken-bloodline') {
+            if (!activeSubject?.raceName) {
+                uiState.statusMessage = 'Set an active race before awakening bloodline.';
+                renderModal();
+                return;
+            }
+            awakenCharacterBloodline(activeSubject, 'Awakened via Class Codex', {
+                level: subjectLevel,
+                registry,
+            });
+            uiState.statusMessage = `${activeSubject.raceName} bloodline awakened!`;
+            commitMutation(state, settings, chatId, 'awaken_bloodline', {
+                mirrorLorebook: true,
+                companion: selectedComp,
+            });
+            renderModal();
+            return;
+        }
+
+        if (action === 'inspect-race') {
+            const targetName = cleanStr(actionEl.dataset.raceName || '', 80);
+            const targetId = slugifySkill(actionEl.dataset.raceId || targetName, '');
+            if (!targetId) return;
+            uiState.inspectedRaceId = targetId;
+            uiState.inspectedRaceName = targetName || targetId;
+            uiState.editingRaceId = '';
+
+            const existing = findSkillRace(registry, targetId) || findSkillRace(registry, targetName);
+            if (existing?.compiled) {
+                uiState.statusMessage = '';
+                renderModal();
+                return;
+            }
+
+            uiState.busy = true;
+            uiState.busyMessage = `Compiling Race Card for ${targetName || targetId}…`;
+            renderModal();
+            try {
+                const res = await compileRaceCardWithAgent(
+                    targetName || targetId,
+                    {
+                        kind: 'evolution',
+                        recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
+                    },
+                    settings,
+                    { force: false },
+                );
+                if (res.ok && res.raceCard) {
+                    const loreNote = res.lorebookBooksUsed?.length
+                        ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
+                        : '';
+                    uiState.statusMessage = res.fallback
+                        ? `Compiled ${res.raceCard.name} (local fallback).`
+                        : `Compiled Race Card for ${res.raceCard.name}${loreNote}.`;
+                    try { saveSettingsFn(); } catch (_) { /* non-fatal */ }
+                    if (mirrorLorebookFn) {
+                        try {
+                            void Promise.resolve(mirrorLorebookFn(settings, { chatId })).catch(() => {});
+                        } catch (_) { /* non-fatal */ }
+                    }
+                }
+            } catch (_) {
+                uiState.statusMessage = `Could not compile ${targetName || targetId}.`;
+            } finally {
+                uiState.busy = false;
+                uiState.busyMessage = '';
+                renderModal();
+            }
+            return;
+        }
+
+        if (action === 'pin-lineage-goal' || action === 'pin-custom-lineage-ambition') {
+            let targetName = '';
+            let kind = 'custom';
+            if (action === 'pin-custom-lineage-ambition') {
+                const input = overlay.querySelector('[data-cs-input="custom-lineage-ambition"]');
+                targetName = cleanStr(input?.value || '', 80);
+                if (!targetName) {
+                    uiState.statusMessage = 'Enter a lineage goal, evolution, or transformation form first.';
+                    renderModal();
+                    return;
+                }
+            } else {
+                targetName = cleanStr(actionEl.dataset.targetName || '', 80);
+                kind = cleanStr(actionEl.dataset.kind || 'custom', 24) || 'custom';
+            }
+            if (!targetName) return;
+
+            const res = setLineageAmbition(activeSubject, targetName, {
+                kind,
+                registry,
+                level: subjectLevel,
+            });
+            if (res.ok) {
+                uiState.statusMessage = `Pinned Lineage Goal: ${res.ambition?.targetName || targetName}.`;
+                commitMutation(state, settings, chatId, 'pin_lineage_ambition', {
+                    mirrorLorebook: true,
+                    companion: selectedComp,
+                });
+            }
+            renderModal();
+            return;
+        }
+
+        if (action === 'clear-lineage-ambition') {
+            clearLineageAmbition(activeSubject);
+            uiState.statusMessage = 'Pinned lineage ambition cleared.';
+            commitMutation(state, settings, chatId, 'clear_lineage_ambition', { companion: selectedComp });
+            renderModal();
+            return;
+        }
+
+        if (action === 'toggle-lineage-step') {
+            const stepId = actionEl.dataset.stepId || '';
+            const steps = Array.isArray(activeSubject.raceAmbition?.steps) ? activeSubject.raceAmbition.steps : [];
+            const step = steps.find(s => s.id === stepId);
+            if (!step) return;
+
+            const wantedDone = !step.done;
+            if (wantedDone) {
+                advanceLineageAmbitionStep(activeSubject, '', stepId, { level: subjectLevel, registry });
+            } else {
+                step.done = false;
+                step.completedNote = '';
+                activeSubject.raceAmbition.updatedAt = Date.now();
+                evaluateLineageAmbitionStatus(activeSubject, { level: subjectLevel, registry });
+            }
+
+            if (step.type === 'mechanical' && step.done !== wantedDone) {
+                uiState.statusMessage = 'Mechanical lineage steps update automatically from level, race, or bloodline awakening.';
+            } else {
+                uiState.statusMessage = step.done
+                    ? `Completed lineage milestone: ${step.label}`
+                    : `Reopened lineage milestone: ${step.label}`;
+            }
+
+            commitMutation(state, settings, chatId, 'toggle_lineage_ambition_step', { companion: selectedComp });
+            renderModal();
+            return;
+        }
+
+        if (action === 'close-lineage-hook') {
+            const hookId = cleanStr(actionEl.dataset.hookId || '', 80);
+            const stepId = cleanStr(actionEl.dataset.stepId || '', 80);
+            if (!hookId && !stepId) return;
+            closeLineageHook(activeSubject, hookId, {
+                stepId,
+                reason: 'Closed manually in Class Codex',
+            });
+            uiState.statusMessage = 'Closed planted lineage hook.';
+            commitMutation(state, settings, chatId, 'close_lineage_hook', { companion: selectedComp });
+            renderModal();
+            return;
+        }
+
+        if (action === 'remove-lineage-hook') {
+            const hookId = cleanStr(actionEl.dataset.hookId || '', 80);
+            const stepId = cleanStr(actionEl.dataset.stepId || '', 80);
+            if (!hookId && !stepId) return;
+            removeLineageHook(activeSubject, hookId, stepId);
+            uiState.statusMessage = 'Removed planted lineage hook.';
+            commitMutation(state, settings, chatId, 'remove_lineage_hook', { companion: selectedComp });
+            renderModal();
+            return;
+        }
+
+        if (action === 'discover-race-options') {
+            uiState.busy = true;
+            uiState.busyMessage = 'Scanning story & lorebooks for racial evolutions and forms…';
+            renderModal();
+            try {
+                const res = await discoverRaceOptionsWithAgent(
+                    activeSubject,
+                    {
+                        recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
+                    },
+                    settings,
+                    {
+                        evolutionsEnabled: settings.classSystemRaceEvolutionsEnabled === true,
+                        transformationsEnabled: settings.classSystemTransformationsEnabled === true,
+                    },
+                );
+                let addedCount = 0;
+                if (settings.classSystemRaceEvolutionsEnabled === true) {
+                    for (const evo of (Array.isArray(res?.evolutions) ? res.evolutions : [])) {
+                        const existing = Array.isArray(activeSubject?.raceRoster?.evolutions)
+                            && activeSubject.raceRoster.evolutions.some(e => e && areClassNamesEquivalent(e.name || e.raceId, evo.name));
+                        const upserted = upsertEvolutionOption(activeSubject, {
+                            name: evo.name,
+                            condition: evo.condition || evo.brief || '',
+                            fromRaceId: activeSubject.raceId || '',
+                            status: 'available',
+                        });
+                        if (upserted && !existing) addedCount += 1;
+                    }
+                }
+                if (settings.classSystemTransformationsEnabled === true) {
+                    for (const form of (Array.isArray(res?.transformations) ? res.transformations : [])) {
+                        const existing = Array.isArray(activeSubject?.raceRoster?.transformations)
+                            && activeSubject.raceRoster.transformations.some(t => t && areClassNamesEquivalent(t.name || t.formId, form.name));
+                        const upserted = upsertTransformationOption(activeSubject, {
+                            name: form.name,
+                            condition: form.condition || form.brief || '',
+                            replaceSkills: typeof form.replaceSkills === 'boolean' ? form.replaceSkills : undefined,
+                            status: 'available',
+                        });
+                        if (upserted && !existing) addedCount += 1;
+                    }
+                }
+                const loreNote = Array.isArray(res?.lorebookBooksUsed) && res.lorebookBooksUsed.length
+                    ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
+                    : '';
+                if (addedCount > 0) {
+                    const fallbackNote = res?.fallback ? ' using local fallback' : '';
+                    uiState.statusMessage = `Discovered ${addedCount} new lineage/form option${addedCount === 1 ? '' : 's'}${fallbackNote}${loreNote}.`;
+                    commitMutation(state, settings, chatId, 'discover_race_options', { companion: selectedComp });
+                } else {
+                    uiState.statusMessage = `No new evolutions or transformation forms found right now${loreNote}.`;
+                }
+            } catch (_) {
+                uiState.statusMessage = 'Could not scan for evolutions or transformation forms right now.';
+            } finally {
+                uiState.busy = false;
+                uiState.busyMessage = '';
+                renderModal();
+            }
+            return;
+        }
+
+        if (action === 'evolve-race' || action === 'reclaim-race' || action === 'confirm-race-transition') {
+            const isConfirm = action === 'confirm-race-transition';
+            let raceTransitionKind = action === 'reclaim-race' ? 'reclaim_race' : 'evolution';
+            let targetId = '';
+            let targetName = '';
+            let status = '';
+            let condition = '';
+            let reason = '';
+
+            if (isConfirm) {
+                const pending = uiState.pendingConfirm;
+                uiState.pendingConfirm = null;
+                if (!pending || !pending.raceTransitionKind) {
+                    renderModal();
+                    return;
+                }
+                raceTransitionKind = pending.raceTransitionKind;
+                targetId = cleanStr(pending.raceId || '', 80);
+                targetName = cleanStr(pending.raceName || '', 80);
+                status = cleanStr(pending.status || '', 24);
+                condition = cleanStr(pending.condition || '', 240);
+                reason = cleanStr(pending.reason || '', 240);
+            } else {
+                uiState.pendingConfirm = null;
+                targetName = cleanStr(actionEl.dataset.raceName || '', 80);
+                targetId = slugifySkill(actionEl.dataset.raceId || targetName, '');
+                status = cleanStr(actionEl.dataset.status || '', 24);
+                condition = cleanStr(actionEl.dataset.condition || '', 240);
+                reason = cleanStr(actionEl.dataset.reason || '', 240);
+            }
+            if (!targetName || !targetId) {
+                renderModal();
+                return;
+            }
+
+            const evalCtx = { settings, registry, inCombat };
+            const elig = evaluateRaceTransitionEligibility(activeSubject, {
+                kind: raceTransitionKind,
+                raceId: targetId,
+                raceName: targetName,
+                status,
+                condition,
+                reason,
+            }, evalCtx) || { allowed: true, locked: false, bypassActive: false, softWarning: '', reasons: [] };
+
+            if (elig.locked) {
+                uiState.statusMessage = (Array.isArray(elig.reasons) && elig.reasons[0]) || 'Lineage transition requirements not met.';
+                renderModal();
+                return;
+            }
+
+            if (!isConfirm && elig.softWarning) {
+                uiState.pendingConfirm = {
+                    raceTransitionKind,
+                    raceId: targetId,
+                    raceName: targetName,
+                    status,
+                    condition,
+                    reason,
+                    warning: elig.softWarning,
+                };
+                uiState.statusMessage = '';
+                renderModal();
+                return;
+            }
+
+            uiState.busy = true;
+            uiState.busyMessage = raceTransitionKind === 'reclaim_race'
+                ? `Reclaiming ${targetName}…`
+                : `Evolving into ${targetName}…`;
+            renderModal();
+            try {
+                if (!findSkillRace(registry, targetId)?.compiled && !findSkillRace(registry, targetName)?.compiled) {
+                    await compileRaceCardWithAgent(
+                        targetName,
+                        {
+                            kind: raceTransitionKind === 'reclaim_race' ? 'base' : 'evolution',
+                            recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
+                        },
+                        settings,
+                        { force: false },
+                    ).catch(() => {});
+                }
+                const res = raceTransitionKind === 'reclaim_race'
+                    ? reclaimCharacterRace(activeSubject, targetName, registry, {
+                        sandboxBypass: settings.classSystemSandboxBypass === true,
+                        evolutionsEnabled: settings.classSystemRaceEvolutionsEnabled === true,
+                        level: subjectLevel,
+                        reason: 'Reclaimed via Class Codex',
+                    })
+                    : evolveCharacterRace(activeSubject, targetName, registry, {
+                        evolutionsEnabled: settings.classSystemRaceEvolutionsEnabled === true,
+                        level: subjectLevel,
+                        reason: 'Evolved via Class Codex',
+                    });
+                if (res.ok) {
+                    uiState.inspectedRaceId = '';
+                    uiState.editingRaceId = '';
+                    uiState.statusMessage = raceTransitionKind === 'reclaim_race'
+                        ? `Reclaimed ${res.raceName || targetName}.`
+                        : `Evolved into ${res.newRaceName || targetName}!`;
+                    commitMutation(state, settings, chatId, raceTransitionKind === 'reclaim_race' ? 'reclaim_race' : 'evolve_race', {
+                        mirrorLorebook: true,
+                        companion: selectedComp,
+                        syncSpecies: true,
+                    });
+                } else {
+                    uiState.statusMessage = res.reason || `Could not transition to ${targetName}.`;
+                }
+            } finally {
+                uiState.busy = false;
+                uiState.busyMessage = '';
+                renderModal();
+            }
+            return;
+        }
+
+        if (action === 'unlock-form') {
+            const formName = cleanStr(actionEl.dataset.formName || '', 80);
+            const formId = slugifySkill(actionEl.dataset.formId || formName, '');
+            if (!formName || !formId) return;
+            upsertTransformationOption(activeSubject, {
+                name: formName,
+                formId,
+                status: 'unlocked',
+                forceStatus: true,
+                reason: 'Unlocked via Class Codex',
+            });
+            evaluateLineageAmbitionStatus(activeSubject, { level: subjectLevel, registry });
+            uiState.statusMessage = `Unlocked transformation form: ${formName}.`;
+            commitMutation(state, settings, chatId, 'unlock_form', { companion: selectedComp });
+            renderModal();
+            return;
+        }
+
+        if (action === 'compile-form' || action === 'encyc-compile-form') {
+            const rawName = action === 'encyc-compile-form'
+                ? (overlay.querySelector('[data-cs-input="encyc-add-form"]')?.value || '')
+                : (actionEl.dataset.formName || '');
+            const targetName = sanitizeClassDisplayName(cleanStr(rawName, 80), 80) || cleanStr(rawName, 80);
+            if (!targetName) {
+                uiState.statusMessage = 'Enter a transformation form name to compile first.';
+                renderModal();
+                return;
+            }
+            uiState.busy = true;
+            uiState.busyMessage = `Compiling Transformation Form for ${targetName}…`;
+            renderModal();
+            try {
+                const res = await compileTransformationFormWithAgent(
+                    targetName,
+                    {
+                        recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
+                    },
+                    settings,
+                    { force: true },
+                );
+                if (res.ok && res.form) {
+                    upsertSkillForm(settings, res.form, { force: true });
+                    uiState.inspectedFormId = res.form.id || slugifySkill(res.form.name, 'form');
+                    const loreNote = res.lorebookBooksUsed?.length
+                        ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
+                        : '';
+                    uiState.statusMessage = res.fallback
+                        ? `Compiled ${res.form.name} using local fallback.`
+                        : `Compiled Transformation Form for ${res.form.name}${loreNote}.`;
+                    commitMutation(state, settings, chatId, 'compile_transformation_form', {
+                        skipRegistrySync: action === 'encyc-compile-form',
+                        mirrorLorebook: true,
+                        companion: selectedComp,
+                    });
+                } else {
+                    uiState.statusMessage = `Could not compile form ${targetName}.`;
+                }
+            } catch (_) {
+                uiState.statusMessage = `Form compilation failed for ${targetName}.`;
+            } finally {
+                uiState.busy = false;
+                uiState.busyMessage = '';
+                renderModal();
+            }
+            return;
+        }
+
+        if (action === 'activate-form' || action === 'encyc-activate-form') {
+            const isEncyc = action === 'encyc-activate-form';
+            const formName = cleanStr(actionEl.dataset.formName || '', 80);
+            const formId = slugifySkill(actionEl.dataset.formId || formName, '');
+            if (!formName || !formId) return;
+
+            const evalCtx = { settings, registry, inCombat };
+            const elig = evaluateRaceTransitionEligibility(activeSubject, {
+                kind: 'transformation',
+                formId,
+                formName,
+                ...(isEncyc ? { status: 'unlocked' } : {}),
+            }, evalCtx) || { allowed: true, locked: false, reasons: [] };
+
+            if (elig.locked) {
+                uiState.statusMessage = (Array.isArray(elig.reasons) && elig.reasons[0]) || `${formName} cannot be activated right now.`;
+                renderModal();
+                return;
+            }
+
+            uiState.busy = true;
+            uiState.busyMessage = `Activating ${formName}…`;
+            renderModal();
+            try {
+                const existingForm = findSkillForm(registry, formId) || findSkillForm(registry, formName);
+                if (!existingForm?.compiled || !Array.isArray(existingForm.skills) || !existingForm.skills.length) {
+                    const compiledRes = await compileTransformationFormWithAgent(
+                        formName,
+                        {
+                            recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
+                        },
+                        settings,
+                        { force: false },
+                    ).catch(() => null);
+                    if (compiledRes?.ok && compiledRes.form) {
+                        upsertSkillForm(settings, compiledRes.form, { force: false });
+                    }
+                }
+                const res = setActiveTransformationForm(activeSubject, formName, registry, {
+                    autoUnlock: isEncyc,
+                    sandboxBypass: settings.classSystemSandboxBypass === true,
+                    level: subjectLevel,
+                    reason: isEncyc ? 'Activated from Race Encyclopedia' : 'Activated via Class Codex',
+                });
+                if (res.ok) {
+                    uiState.statusMessage = `Shifted into ${res.formName || formName}!`;
+                    commitMutation(state, settings, chatId, 'activate_transformation_form', {
+                        mirrorLorebook: true,
+                        companion: selectedComp,
+                    });
+                } else {
+                    uiState.statusMessage = res.reason || `Could not activate ${formName}.`;
+                }
+            } finally {
+                uiState.busy = false;
+                uiState.busyMessage = '';
+                renderModal();
+            }
+            return;
+        }
+
+        if (action === 'end-form') {
+            const res = clearActiveTransformationForm(activeSubject, { reason: 'Ended via Class Codex' });
+            uiState.statusMessage = res.cleared
+                ? `Ended ${res.previousFormName || 'active form'}.`
+                : 'No active transformation form to end.';
+            commitMutation(state, settings, chatId, 'end_transformation_form', {
+                mirrorLorebook: true,
+                companion: selectedComp,
+            });
+            renderModal();
         }
     };
 
@@ -2853,6 +4538,18 @@ export function syncClassSystemSettingsUi(deps = {}) {
     const trackCompanionsEl = document.getElementById('rpg_class_system_track_companions');
     if (trackCompanionsEl) trackCompanionsEl.checked = settings.classSystemTrackCompanions === true;
 
+    const racesEnabledEl = document.getElementById('rpg_class_system_races_enabled');
+    if (racesEnabledEl) racesEnabledEl.checked = settings.classSystemRacesEnabled === true;
+
+    const raceSuboptionsEl = document.getElementById('rpg_class_system_race_suboptions');
+    if (raceSuboptionsEl) raceSuboptionsEl.style.display = settings.classSystemRacesEnabled === true ? '' : 'none';
+
+    const raceEvolutionsEl = document.getElementById('rpg_class_system_race_evolutions_enabled');
+    if (raceEvolutionsEl) raceEvolutionsEl.checked = settings.classSystemRaceEvolutionsEnabled === true;
+
+    const transformationsEl = document.getElementById('rpg_class_system_transformations_enabled');
+    if (transformationsEl) transformationsEl.checked = settings.classSystemTransformationsEnabled === true;
+
     const allowLewdEl = document.getElementById('rpg_class_system_allow_lewd_classes');
     if (allowLewdEl) allowLewdEl.checked = settings.classSystemAllowLewdClasses === true;
 
@@ -2963,6 +4660,48 @@ export function bindClassSystemSettings(deps = {}) {
             if (!settings) return;
             settings.classSystemTrackCompanions = !!trackCompanionsEl.checked;
             notify('toggle_track_companions');
+            if (typeof _activeModalSession?.renderModal === 'function') {
+                try { _activeModalSession.renderModal(); } catch (_) { /* non-fatal */ }
+            }
+        });
+    }
+
+    const racesEnabledEl = document.getElementById('rpg_class_system_races_enabled');
+    if (racesEnabledEl && !racesEnabledEl._csBound) {
+        racesEnabledEl._csBound = true;
+        racesEnabledEl.addEventListener('change', () => {
+            const settings = getSettingsFn();
+            if (!settings) return;
+            settings.classSystemRacesEnabled = !!racesEnabledEl.checked;
+            notify('toggle_races_enabled');
+            if (typeof _activeModalSession?.renderModal === 'function') {
+                try { _activeModalSession.renderModal(); } catch (_) { /* non-fatal */ }
+            }
+        });
+    }
+
+    const raceEvolutionsEl = document.getElementById('rpg_class_system_race_evolutions_enabled');
+    if (raceEvolutionsEl && !raceEvolutionsEl._csBound) {
+        raceEvolutionsEl._csBound = true;
+        raceEvolutionsEl.addEventListener('change', () => {
+            const settings = getSettingsFn();
+            if (!settings) return;
+            settings.classSystemRaceEvolutionsEnabled = !!raceEvolutionsEl.checked;
+            notify('toggle_race_evolutions_enabled');
+            if (typeof _activeModalSession?.renderModal === 'function') {
+                try { _activeModalSession.renderModal(); } catch (_) { /* non-fatal */ }
+            }
+        });
+    }
+
+    const transformationsEl = document.getElementById('rpg_class_system_transformations_enabled');
+    if (transformationsEl && !transformationsEl._csBound) {
+        transformationsEl._csBound = true;
+        transformationsEl.addEventListener('change', () => {
+            const settings = getSettingsFn();
+            if (!settings) return;
+            settings.classSystemTransformationsEnabled = !!transformationsEl.checked;
+            notify('toggle_transformations_enabled');
             if (typeof _activeModalSession?.renderModal === 'function') {
                 try { _activeModalSession.renderModal(); } catch (_) { /* non-fatal */ }
             }

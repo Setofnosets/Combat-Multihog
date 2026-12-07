@@ -13,10 +13,12 @@ import {
     ensureSkillRegistry,
     normalizeSkillClass,
     normalizeSkillKey,
+    normalizeSkillRace,
     normalizeSkillRegistryEntry,
     rememberSkillForm,
     slugifySkill,
     upsertSkillClass,
+    upsertSkillRace,
 } from './skill-registry.js';
 import { describePassiveTrigger } from '../tactical-combat/tactical-combat-passives.js';
 
@@ -215,6 +217,47 @@ function classContent(cls) {
     return lines.join('\n');
 }
 
+function raceContent(race) {
+    const lines = ['[CORE]', 'Type: race'];
+    if (race.kind) lines.push(`Kind: ${race.kind}`);
+    if (race.parents?.length) lines.push(`Parents: ${race.parents.join(', ')}`);
+    if (race.lewdCompatible === true) lines.push('Lewd-Compatible: yes');
+    if (race.brief) lines.push(`Brief: ${race.brief}`);
+    if (race.traits?.summary) lines.push(`Traits: ${race.traits.summary}`);
+    if (race.traits?.affinities?.length) lines.push(`Affinities: ${race.traits.affinities.join(', ')}`);
+    if (race.traits?.weaknesses?.length) lines.push(`Weaknesses: ${race.traits.weaknesses.join(', ')}`);
+    if (race.innateSkills?.length) {
+        lines.push('Innate Skills:');
+        for (const skill of race.innateSkills) {
+            if (!skill?.name) continue;
+            const brief = skill.brief ? ` (${skill.brief})` : '';
+            lines.push(`- ${skill.name}${brief}`);
+        }
+    }
+    if (race.bonus?.target) {
+        const val = Number(race.bonus.value) || 1;
+        const target = race.bonus.type === 'save'
+            ? `${String(race.bonus.target).toUpperCase()} save`
+            : race.bonus.target;
+        lines.push(`Bonus: +${val} ${target}`);
+    }
+    if (race.awakened?.skill?.name) {
+        const minLevel = race.awakened.minLevel ? `Lv ${race.awakened.minLevel}: ` : '';
+        const brief = race.awakened.skill.brief ? ` (${race.awakened.skill.brief})` : '';
+        const trigger = race.awakened.awakeningTrigger ? ` | Trigger: ${race.awakened.awakeningTrigger}` : '';
+        lines.push(`Bloodline Awakening: ${minLevel}${race.awakened.skill.name}${brief}${trigger}`);
+    }
+    if (race.evolutionSeeds?.length) {
+        const seeds = race.evolutionSeeds
+            .map(seed => `${seed.name}${seed.condition ? ` (${seed.condition})` : ''}`)
+            .join('; ');
+        lines.push(`Evolution Paths: ${seeds}`);
+    }
+    if (race.owners?.length) lines.push(`Owners: ${race.owners.map(owner => owner.name).join(', ')}`);
+    lines.push('[/CORE]');
+    return lines.join('\n');
+}
+
 function findEntryByComment(book, comment) {
     const target = String(comment || '').trim().toLowerCase();
     if (!target) return null;
@@ -240,7 +283,7 @@ function findEntryByLabel(book, entry) {
     const target = String(entry.name || '').trim().toLowerCase();
     if (!target) return null;
     for (const [uid, existing] of Object.entries(book.entries || {})) {
-        if (existing?.extensions?.multihogClass) continue;
+        if (existing?.extensions?.multihogClass || existing?.extensions?.multihogRace) continue;
         const label = String(existing?.comment || '').trim().toLowerCase();
         const keys = Array.isArray(existing?.key) ? existing.key.map(key => String(key).trim().toLowerCase()) : [];
         if (label === target || keys.includes(target)) return { uid, existing };
@@ -400,6 +443,62 @@ export async function mirrorSkillRegistryToLorebook(settings, options = {}) {
         };
         changed += 1;
     }
+    for (const rawRace of Object.values(registry.races || {})) {
+        const race = normalizeSkillRace(rawRace);
+        if (!race?.name) continue;
+        const comment = `Race: ${race.name}`;
+        const found = findEntryByComment(book, comment);
+        const content = raceContent(race);
+        const payload = JSON.parse(JSON.stringify(race));
+        if (found) {
+            const existing = found.existing;
+            if (existing.content !== content
+                || JSON.stringify(existing.extensions?.multihogRace || null) !== JSON.stringify(payload)
+                || existing.disable !== disable) {
+                existing.content = content;
+                existing.key = [race.name, comment];
+                existing.comment = comment;
+                existing.disable = disable;
+                existing.extensions = {
+                    ...(existing.extensions || {}),
+                    multihogManaged: true,
+                    multihogRegistryVersion: 1,
+                    multihogRace: payload,
+                };
+                changed += 1;
+            }
+            continue;
+        }
+        const uids = Object.keys(book.entries || {}).map(Number).filter(Number.isFinite);
+        const nextUid = uids.length ? Math.max(...uids) + 1 : 0;
+        book.entries[nextUid] = {
+            uid: nextUid,
+            key: [race.name, comment],
+            keysecondary: [],
+            comment,
+            content,
+            constant: false,
+            selective: false,
+            selectiveLogic: 0,
+            addMemo: true,
+            order: settings.routerDefaultOrder ?? 100,
+            position: settings.routerDefaultPosition ?? 0,
+            disable,
+            probability: 100,
+            useProbability: false,
+            depth: settings.routerDefaultDepth ?? 4,
+            role: (settings.routerDefaultPosition === 4) ? (settings.routerDefaultRole ?? 0) : null,
+            group: '',
+            groupOverride: false,
+            groupWeight: 100,
+            extensions: {
+                multihogManaged: true,
+                multihogRegistryVersion: 1,
+                multihogRace: payload,
+            },
+        };
+        changed += 1;
+    }
     // Remove managed mirror entries whose skills no longer exist in the registry.
     // Without this, "Clear campaign registry" would be undone by hydration.
     if (options.prune !== false) {
@@ -413,11 +512,19 @@ export async function mirrorSkillRegistryToLorebook(settings, options = {}) {
                 .map(cls => normalizeSkillKey(cls.name))
                 .filter(Boolean),
         );
+        const currentRaces = new Set(
+            Object.values(registry.races || {})
+                .map(race => normalizeSkillKey(race.name))
+                .filter(Boolean),
+        );
         for (const [uid, existing] of Object.entries(book.entries || {})) {
             if (existing?.extensions?.multihogManaged !== true) continue;
             if (existing.extensions.multihogClass) {
                 const className = normalizeSkillKey(existing.extensions.multihogClass.name || '');
                 if (className && currentClasses.has(className)) continue;
+            } else if (existing.extensions.multihogRace) {
+                const raceName = normalizeSkillKey(existing.extensions.multihogRace.name || '');
+                if (raceName && currentRaces.has(raceName)) continue;
             } else if (existing.extensions.multihogSkill) {
                 const label = normalizeSkillKey(existing.comment || existing.key?.[0] || '');
                 if (label && currentNames.has(label)) continue;
@@ -492,6 +599,21 @@ export async function hydrateSkillRegistryFromLorebook(settings, options = {}) {
             changed += 1;
         } else if (!existing.compiled && normalized.compiled) {
             const merged = upsertSkillClass(registry, normalized, { force: false });
+            if (merged.changed) changed += 1;
+        }
+    }
+    for (const entry of Object.values(book.entries || {})) {
+        const payload = entry?.extensions?.multihogRace;
+        if (!payload || typeof payload !== 'object') continue;
+        const normalized = normalizeSkillRace(payload);
+        if (!normalized) continue;
+        const key = slugifySkill(normalized.id || normalized.name, 'race');
+        const existing = registry.races[key];
+        if (!existing) {
+            registry.races[key] = normalized;
+            changed += 1;
+        } else if (!existing.compiled && normalized.compiled) {
+            const merged = upsertSkillRace(registry, normalized, { force: false });
             if (merged.changed) changed += 1;
         }
     }
