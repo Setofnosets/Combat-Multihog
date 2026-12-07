@@ -1441,6 +1441,9 @@ function getSettingsInternal(extensionSettings) {
     if (typeof s.classSystemEnabled !== 'boolean') s.classSystemEnabled = false;
     if (typeof s.classSystemRequireCapstone !== 'boolean') s.classSystemRequireCapstone = false;
     if (typeof s.classSystemTrackCompanions !== 'boolean') s.classSystemTrackCompanions = false;
+    if (typeof s.classSystemRacesEnabled !== 'boolean') s.classSystemRacesEnabled = false;
+    if (typeof s.classSystemRaceEvolutionsEnabled !== 'boolean') s.classSystemRaceEvolutionsEnabled = false;
+    if (typeof s.classSystemTransformationsEnabled !== 'boolean') s.classSystemTransformationsEnabled = false;
     if (typeof s.classSystemAllowLewdClasses !== 'boolean') s.classSystemAllowLewdClasses = false;
     if (typeof s.classSystemSandboxBypass !== 'boolean') s.classSystemSandboxBypass = false;
     if (typeof s.classSystemFloatingWidget !== 'boolean') s.classSystemFloatingWidget = false;
@@ -1890,6 +1893,9 @@ export const CHAT_STATE_GLOBAL_UI_KEYS = [
     'classSystemEnabled',
     'classSystemRequireCapstone',
     'classSystemTrackCompanions',
+    'classSystemRacesEnabled',
+    'classSystemRaceEvolutionsEnabled',
+    'classSystemTransformationsEnabled',
     'classSystemAllowLewdClasses',
     'classSystemSandboxBypass',
     'classSystemFloatingWidget',

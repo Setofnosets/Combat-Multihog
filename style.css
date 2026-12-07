@@ -15233,6 +15233,104 @@ body.rt-tc-modal-open {
     opacity: 0.8;
 }
 
+.rt-cs-main-tabs {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.1);
+    padding-bottom: 8px;
+}
+
+.rt-cs-main-tab {
+    padding: 6px 12px;
+    border-radius: 6px;
+    border: 1px solid rgba(255, 255, 255, 0.14);
+    background: rgba(0, 0, 0, 0.24);
+    color: inherit;
+    cursor: pointer;
+    font-size: 0.86em;
+    font-weight: 600;
+    transition: background 0.15s ease, border-color 0.15s ease;
+}
+
+.rt-cs-main-tab:hover {
+    background: rgba(167, 139, 250, 0.14);
+    border-color: rgba(167, 139, 250, 0.42);
+}
+
+.rt-cs-main-tab.is-active {
+    background: rgba(124, 58, 237, 0.3);
+    border-color: rgba(167, 139, 250, 0.72);
+    box-shadow: inset 0 0 0 1px rgba(167, 139, 250, 0.3);
+}
+
+.rt-cs-race-traits {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    flex-wrap: wrap;
+}
+
+.rt-cs-trait-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.78em;
+    font-weight: 600;
+    background: rgba(56, 189, 248, 0.16);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+    color: #bae6fd;
+}
+
+.rt-cs-weakness-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.78em;
+    font-weight: 600;
+    background: rgba(231, 76, 60, 0.16);
+    border: 1px solid rgba(231, 76, 60, 0.42);
+    color: #fca5a5;
+}
+
+.rt-cs-encyc-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+    gap: 10px;
+}
+
+.rt-cs-encyc-card {
+    padding: 10px;
+    border-radius: 8px;
+    border: 1px solid rgba(255, 255, 255, 0.1);
+    background: rgba(0, 0, 0, 0.22);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+}
+
+.rt-cs-form-active-banner {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 9px 11px;
+    border-radius: 6px;
+    border: 1px solid rgba(56, 189, 248, 0.48);
+    background: rgba(56, 189, 248, 0.12);
+}
+
+.rt-cs-inline-add-row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
 /* ── Floating Class Mini-Widget & Header Toggle ───────────────────────────── */
 
 .rt-class-widget-btn {

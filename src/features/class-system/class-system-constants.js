@@ -24,6 +24,15 @@ export const CLASS_KINDS = Object.freeze([
     'forced',
 ]);
 
+export const RACE_KINDS = Object.freeze([
+    'base',
+    'evolution',
+    'forced',
+    'hybrid',
+]);
+
+export const CLASS_RACE_DEFAULT_AWAKEN_LEVEL = 5;
+
 export const CLASS_MASTERY_TIERS = Object.freeze([
     Object.freeze({ id: 'novice', label: 'Novice', min: 0, max: 24 }),
     Object.freeze({ id: 'apprentice', label: 'Apprentice', min: 25, max: 49 }),

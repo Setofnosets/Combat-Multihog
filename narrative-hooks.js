@@ -71,6 +71,7 @@ import {
     replaceClassSystemBlock,
     syncClassSkillsIntoMemo,
     syncCompanionClassHeaderInPartyMemo,
+    syncSpeciesInMemo,
 } from './src/features/class-system/class-system-memo.js';
 export { applyPartyCombatMasteryTicks, applyPartyLevelUpMasteryTicks };
 import {
@@ -78,11 +79,22 @@ import {
     compileClassCardWithAgent,
     compilePartyCompanionClasses,
 } from './src/features/class-system/class-system-compiler.js';
+import {
+    compileRaceCardWithAgent,
+    compileTransformationFormWithAgent,
+    extractPartySpeciesFromMemo,
+    extractSpeciesFromMemo,
+    setCharacterRace,
+} from './src/features/class-system/class-system-races.js';
 import { loadClassLorebookSummaryForGm } from './src/features/class-system/class-system-lorebooks.js';
 import {
     ensureSkillRegistry,
     findSkillClass,
+    findSkillForm,
+    findSkillRace,
     upsertSkillClass,
+    upsertSkillForm,
+    upsertSkillRace,
 } from './src/features/skill-registry/skill-registry.js';
 import { mirrorSkillRegistryToLorebook } from './src/features/skill-registry/skill-lorebook.js';
 import {
@@ -3001,6 +3013,7 @@ function getCompanionList(state) {
 }
 
 const COMPANION_CLASS_MUTATION_TYPES = new Set(['class_change', 'forced_class_change', 'hybrid_formed']);
+const SPECIES_MUTATION_TYPES = new Set(['race_evolution', 'forced_race_change', 'race_reclaimed', 'race_set']);
 
 function collectUpdatedCompanionsFromResult(result) {
     const entries = Array.isArray(result?.applied) ? result.applied : [];
@@ -3016,6 +3029,101 @@ function collectUpdatedCompanionsFromResult(result) {
         }
     }
     return updated;
+}
+
+function collectUpdatedSpeciesFromResult(result, pcName = '') {
+    const entries = Array.isArray(result?.applied) ? result.applied : [];
+    const updated = [];
+    for (const entry of entries) {
+        const ann = entry?.annotation;
+        if (!ann || !SPECIES_MUTATION_TYPES.has(ann.type)) continue;
+        if (entry?.result?.ok === false) continue;
+        const targetCharacter = String(entry?.targetCharacter || '').trim();
+        const isPc = !targetCharacter;
+        const name = targetCharacter || String(pcName || '').trim();
+        const raceName = String(
+            entry?.result?.newRaceName
+            || entry?.result?.raceName
+            || (ann.type === 'race_reclaimed' && entry?.result?.unlocked === true
+                ? entry?.result?.subject?.raceName
+                : '')
+            || ann.newRace
+            || ann.raceName
+            || '',
+        ).trim();
+        if (raceName) {
+            updated.push({ name, raceName, isPc });
+        }
+    }
+    return updated;
+}
+
+function mergePartySpeciesIntoCompanions(partyCompanions = [], partySpecies = []) {
+    const merged = [];
+    const byNameKey = new Map();
+    for (const unit of (Array.isArray(partyCompanions) ? partyCompanions : [])) {
+        if (!unit?.name) continue;
+        const copy = { ...unit };
+        const key = copy.name.trim().toLowerCase();
+        if (!byNameKey.has(key)) {
+            byNameKey.set(key, copy);
+            merged.push(copy);
+        }
+    }
+    for (const sp of (Array.isArray(partySpecies) ? partySpecies : [])) {
+        if (!sp?.name || !sp?.raceName) continue;
+        const key = sp.name.trim().toLowerCase();
+        const existing = byNameKey.get(key);
+        if (existing) {
+            if (!existing.raceName) existing.raceName = sp.raceName;
+        } else {
+            const entry = { name: sp.name, raceName: sp.raceName };
+            byNameKey.set(key, entry);
+            merged.push(entry);
+        }
+    }
+    return merged;
+}
+
+function buildPartyUnitsForSync(memo, racesEnabled = false) {
+    const partyCompanions = extractPartyCompanionsFromMemo(memo);
+    if (!racesEnabled) return partyCompanions;
+    return mergePartySpeciesIntoCompanions(partyCompanions, extractPartySpeciesFromMemo(memo));
+}
+
+function seedCompiledRaceEvolutionsOnSubject(subject, raceCard) {
+    if (!subject || !raceCard || !Array.isArray(raceCard.evolutionSeeds) || !raceCard.evolutionSeeds.length) {
+        return false;
+    }
+    const matchesRace = (raceCard.id && subject.raceId === raceCard.id)
+        || (subject.raceName && raceCard.name && subject.raceName.trim().toLowerCase() === raceCard.name.trim().toLowerCase());
+    if (!matchesRace) return false;
+    if (!subject.raceRoster || typeof subject.raceRoster !== 'object' || Array.isArray(subject.raceRoster)) {
+        subject.raceRoster = { evolutions: [], transformations: [] };
+    }
+    if (!Array.isArray(subject.raceRoster.evolutions)) subject.raceRoster.evolutions = [];
+    let seeded = false;
+    for (const seed of raceCard.evolutionSeeds) {
+        if (!seed?.name) continue;
+        if (subject.raceName && seed.name.trim().toLowerCase() === subject.raceName.trim().toLowerCase()) continue;
+        const exists = subject.raceRoster.evolutions.some(
+            ev => ev?.name && ev.name.trim().toLowerCase() === seed.name.trim().toLowerCase(),
+        );
+        if (exists) continue;
+        const seedId = seed.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'race';
+        subject.raceRoster.evolutions.push({
+            id: seedId,
+            raceId: seedId,
+            name: seed.name,
+            condition: seed.condition || `Awaken your ${raceCard.name} heritage and complete an evolutionary trial.`,
+            parents: [raceCard.name],
+            status: 'available',
+            fromRaceId: subject.raceId || raceCard.id,
+            addedAt: Date.now(),
+        });
+        seeded = true;
+    }
+    return seeded;
 }
 
 function isNoOpClassAnnotationEntry(entry) {
@@ -3048,10 +3156,23 @@ export function ensureChatClassSystemState(settings, chatId) {
         state = createEmptyClassSystemState(chatId, className);
         created = true;
     }
-    if (state && settings.classSystemTrackCompanions === true) {
-        syncPartyCompanionsIntoState(state, extractPartyCompanionsFromMemo(settings.currentMemo));
+    let mutated = created;
+    const racesEnabled = settings.classSystemRacesEnabled === true;
+    if (state && racesEnabled && !state.raceId) {
+        const pcSpecies = extractSpeciesFromMemo(settings.currentMemo);
+        if (pcSpecies) {
+            const raceRes = setCharacterRace(state, pcSpecies, settings.skillRegistry, {
+                evolutionsEnabled: settings.classSystemRaceEvolutionsEnabled === true,
+            });
+            if (raceRes?.ok) mutated = true;
+        }
     }
-    if (created && state) {
+    if (state && settings.classSystemTrackCompanions === true) {
+        const partyCompanions = buildPartyUnitsForSync(settings.currentMemo, racesEnabled);
+        const syncRes = syncPartyCompanionsIntoState(state, partyCompanions);
+        if (syncRes?.enrolled || syncRes?.updated || syncRes?.benched) mutated = true;
+    }
+    if (mutated && state) {
         setClassSystemState(settings, chatId, state);
     }
     return state;
@@ -3091,13 +3212,16 @@ export function bootstrapClassSystemForActiveChat(settings, chatId, options = {}
  * @param {object} settings
  * @param {string} chatId
  * @param {object} state
- * @param {{ save?: boolean, updateUi?: boolean, updatedCompanions?: Array<{ name: string, className: string }> }} [options]
+ * @param {{ save?: boolean, updateUi?: boolean, updatedCompanions?: Array<{ name: string, className: string }>, updatedSpecies?: Array<{ name: string, raceName: string, isPc?: boolean }> }} [options]
  */
 export function syncClassSystemIntoMemoAndPersist(settings, chatId, state, options = {}) {
     if (!settings || !chatId || !state) return;
     const registry = ensureSkillRegistry(settings);
-    const { pcName } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+    const { pcName, level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
     const trackCompanions = settings.classSystemTrackCompanions === true;
+    const racesEnabled = settings.classSystemRacesEnabled === true;
+    const evolutionsEnabled = settings.classSystemRaceEvolutionsEnabled === true;
+    const transformationsEnabled = settings.classSystemTransformationsEnabled === true;
 
     if (Array.isArray(options.updatedCompanions) && options.updatedCompanions.length && settings.currentMemo) {
         let updatedMemo = String(settings.currentMemo || '');
@@ -3109,24 +3233,38 @@ export function syncClassSystemIntoMemoAndPersist(settings, chatId, state, optio
         settings.currentMemo = updatedMemo;
     }
 
+    if (Array.isArray(options.updatedSpecies) && options.updatedSpecies.length && settings.currentMemo) {
+        let updatedMemo = String(settings.currentMemo || '');
+        for (const upd of options.updatedSpecies) {
+            if (upd?.raceName) {
+                updatedMemo = syncSpeciesInMemo(updatedMemo, upd.name || '', upd.raceName, { isPc: upd.isPc === true });
+            }
+        }
+        settings.currentMemo = updatedMemo;
+    }
+
     if (trackCompanions && state.companions) {
-        syncPartyCompanionsIntoState(state, extractPartyCompanionsFromMemo(settings.currentMemo));
+        syncPartyCompanionsIntoState(state, buildPartyUnitsForSync(settings.currentMemo, racesEnabled));
     }
 
     setClassSystemState(settings, chatId, state);
-    syncClassLoadoutToRegistry(settings, state, pcName || 'Player');
+    syncClassLoadoutToRegistry(settings, state, pcName || 'Player', { level, racesEnabled });
 
     if (trackCompanions && state.companions) {
         for (const comp of getCompanionList(state)) {
-            if (comp && typeof comp === 'object' && comp.paused !== true && comp.role === 'party' && comp.activeClassName && comp.name) {
-                syncClassLoadoutToRegistry(settings, comp, comp.name);
+            if (comp && typeof comp === 'object' && comp.paused !== true && comp.role === 'party' && comp.name
+                && (comp.activeClassName || (racesEnabled && (comp.raceName || comp.raceId)))) {
+                syncClassLoadoutToRegistry(settings, comp, comp.name, { level, racesEnabled });
             }
         }
     }
 
-    const loadout = computeActiveClassLoadout(state, registry);
+    const loadout = computeActiveClassLoadout(state, registry, { level, racesEnabled });
     const block = buildClassSystemMemoBlock(state, registry, {
         includeCompanions: trackCompanions,
+        includeRaces: racesEnabled,
+        includeEvolutions: evolutionsEnabled,
+        includeTransformations: transformationsEnabled,
     });
     if (block) {
         let nextMemo = replaceClassSystemBlock(settings.currentMemo || '', block);
@@ -3151,15 +3289,24 @@ function extractPartyCompanionsFromMemo(memo) {
     for (const rawLine of String(partyMatch[1] || '').split(/\r?\n/)) {
         const line = rawLine.replace(/<[^>]+>/g, '').replace(/\(\([^)]*\)\)/g, '').trim();
         if (!line) continue;
-        // Match lines like "Lyra (Cleric, Lv 3): 24/24 HP" or "- Lyra (Battle Cleric): ..."
+        // Match lines like "Lyra (Cleric, Lv 3): 24/24 HP" or "- Lyra (High Elf, Battle Cleric): ..."
         const m = line.match(/^(?:[-*+•]\s*)?([A-Za-z][^(\n:]{1,50}?)\s*\(\s*([^)\n]{2,80}?)\s*\)\s*:/);
         if (!m) continue;
         const name = m[1].trim();
-        const rawClass = m[2]
-            .replace(/^(?:level|lvl|lv\.?)\s*\d+\s+/i, '')
-            .replace(/\s*(?:,|·|-)?\s*(?:level|lvl|lv\.?)\s*\d+$/i, '')
-            .split(',')[0]
+        let cleanedClass = m[2]
+            .replace(/^(?:level|lvl|lv\.?)\s*[:.]?\s*\d+\s*[-:,·/]?\s*/i, '')
+            .replace(/\s*\((?:level|lvl|lv\.?)\s*[:.]?\s*\d+[^)]*\)\s*$/i, '')
+            .replace(/\s*(?:,|·|-|\/)?\s*(?:level|lvl|lv\.?)\s*[:.]?\s*\d+\s*$/i, '')
             .trim();
+        if (cleanedClass.includes(',')) {
+            const parts = cleanedClass.split(',').map(p => p.trim()).filter(p => p && !/^(?:level|lvl|lv\.?)\s*[:.]?\s*\d+$/i.test(p));
+            if (parts.length) cleanedClass = parts[parts.length - 1];
+        }
+        if (/\s*\/\s*/.test(cleanedClass)) {
+            const parts = cleanedClass.split(/\s*\/\s*/).map(p => p.trim()).filter(Boolean);
+            if (parts.length >= 2) cleanedClass = parts[parts.length - 1];
+        }
+        const rawClass = cleanedClass.trim();
         if (!name || !rawClass || /^(unknown|none|n\/a|hp|ac)$/i.test(rawClass)) continue;
         const key = `${name.toLowerCase()}:${rawClass.toLowerCase()}`;
         if (seen.has(key)) continue;
@@ -3170,9 +3317,9 @@ function extractPartyCompanionsFromMemo(memo) {
 }
 
 /**
- * Trigger non-blocking compile-once Class Card & Ambition Checklist synthesis
- * whenever an active class, pinned ambition, or `[PARTY]` / tracked companion
- * class or ambition lacks compiled data.
+ * Trigger non-blocking compile-once Class Card, Race Card, Transformation Form,
+ * & Ambition Checklist synthesis whenever an active class, race, unlocked form,
+ * pinned ambition, or `[PARTY]` / tracked companion entry lacks compiled data.
  * @param {object} settings
  * @param {string} chatId
  * @param {object} state
@@ -3181,6 +3328,7 @@ function extractPartyCompanionsFromMemo(memo) {
 export function scheduleMissingClassCompilations(settings, chatId, state, recentNarrative = '') {
     if (!settings || settings.classSystemEnabled !== true || !chatId || !state) return;
     const registry = ensureSkillRegistry(settings);
+    const { pcName: memoPcName } = extractPcClassAndLevelFromMemo(settings.currentMemo);
     const activeExisting = state.activeClassName
         ? findSkillClass(registry, state.activeClassId || state.activeClassName)
         : null;
@@ -3189,6 +3337,8 @@ export function scheduleMissingClassCompilations(settings, chatId, state, recent
         && (!Array.isArray(state.ambition.steps) || state.ambition.steps.length === 0);
 
     const trackCompanions = settings.classSystemTrackCompanions === true;
+    const racesEnabled = settings.classSystemRacesEnabled === true;
+    const transformationsEnabled = settings.classSystemTransformationsEnabled === true;
     const partyCompanions = extractPartyCompanionsFromMemo(settings.currentMemo);
     const uncompiledCompanions = [];
     const seenCompUnit = new Set();
@@ -3217,7 +3367,93 @@ export function scheduleMissingClassCompilations(settings, chatId, state, recent
         }
     }
 
-    if (!needsClassCard && !needsAmbitionSteps && !uncompiledCompanions.length && !needsCompanionAmbitions) return;
+    const uncompiledRaces = [];
+    const raceEntryByKey = new Map();
+    const pushUncompiledRace = (raceName, kind = 'base', ownerName = '') => {
+        const cleanRace = String(raceName || '').trim();
+        if (!cleanRace) return;
+        if (findSkillRace(registry, cleanRace)?.compiled === true) return;
+        const key = cleanRace.toLowerCase();
+        let item = raceEntryByKey.get(key);
+        if (!item) {
+            item = { name: cleanRace, kind: kind || 'base', owners: [] };
+            raceEntryByKey.set(key, item);
+            uncompiledRaces.push(item);
+        }
+        if (ownerName && !item.owners.some(o => o.name === ownerName)) {
+            item.owners.push({ type: 'character', name: ownerName });
+        }
+    };
+
+    const uncompiledForms = [];
+    const formEntryByKey = new Map();
+    const pushUncompiledForm = (formName, ownerName = '') => {
+        const cleanForm = String(formName || '').trim();
+        if (!cleanForm) return;
+        if (findSkillForm(registry, cleanForm)?.compiled === true) return;
+        const key = cleanForm.toLowerCase();
+        let item = formEntryByKey.get(key);
+        if (!item) {
+            item = { name: cleanForm, owners: [] };
+            formEntryByKey.set(key, item);
+            uncompiledForms.push(item);
+        }
+        if (ownerName && !item.owners.some(o => o.name === ownerName)) {
+            item.owners.push({ type: 'character', name: ownerName });
+        }
+    };
+
+    if (racesEnabled) {
+        if (state.raceName) {
+            const pcRaceKind = state.raceHistory?.[state.raceId]?.kind || 'base';
+            pushUncompiledRace(state.raceName, pcRaceKind, memoPcName || '');
+        }
+        if (trackCompanions) {
+            for (const comp of getCompanionList(state)) {
+                if (!comp || typeof comp !== 'object' || comp.paused === true || !comp.name) continue;
+                if (comp.raceName) {
+                    const compRaceKind = comp.raceHistory?.[comp.raceId]?.kind || 'base';
+                    pushUncompiledRace(comp.raceName, compRaceKind, comp.name);
+                }
+            }
+        }
+        if (transformationsEnabled) {
+            if (state.activeFormName) {
+                pushUncompiledForm(state.activeFormName, memoPcName || '');
+            }
+            for (const formItem of (Array.isArray(state.raceRoster?.transformations) ? state.raceRoster.transformations : [])) {
+                if (!formItem?.name) continue;
+                if (formItem.status === 'unlocked' || formItem.status === 'ready' || formItem.gmReady === true) {
+                    pushUncompiledForm(formItem.name, memoPcName || '');
+                }
+            }
+            if (trackCompanions) {
+                for (const comp of getCompanionList(state)) {
+                    if (!comp || typeof comp !== 'object' || comp.paused === true || !comp.name) continue;
+                    if (comp.activeFormName) {
+                        pushUncompiledForm(comp.activeFormName, comp.name);
+                    }
+                    for (const formItem of (Array.isArray(comp.raceRoster?.transformations) ? comp.raceRoster.transformations : [])) {
+                        if (!formItem?.name) continue;
+                        if (formItem.status === 'unlocked' || formItem.status === 'ready' || formItem.gmReady === true) {
+                            pushUncompiledForm(formItem.name, comp.name);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (
+        !needsClassCard
+        && !needsAmbitionSteps
+        && !uncompiledCompanions.length
+        && !needsCompanionAmbitions
+        && !uncompiledRaces.length
+        && !uncompiledForms.length
+    ) {
+        return;
+    }
 
     void (async () => {
         try {
@@ -3334,6 +3570,64 @@ export function scheduleMissingClassCompilations(settings, chatId, state, recent
                 }
             }
 
+            if (liveSettings.classSystemRacesEnabled === true && uncompiledRaces.length && getActiveChatId() === chatId) {
+                for (const raceUnit of uncompiledRaces) {
+                    if (getActiveChatId() !== chatId) break;
+                    if (!raceUnit?.name || findSkillRace(liveRegistry, raceUnit.name)?.compiled === true) continue;
+                    const raceRes = await compileRaceCardWithAgent(
+                        raceUnit.name,
+                        {
+                            kind: raceUnit.kind || 'base',
+                            recentNarrative: String(recentNarrative || '').slice(-1500),
+                            owners: Array.isArray(raceUnit.owners) ? raceUnit.owners : [],
+                        },
+                        liveSettings,
+                        { force: false },
+                    );
+                    const raceCard = raceRes?.ok ? raceRes.raceCard : null;
+                    if (raceCard) {
+                        upsertSkillRace(liveSettings, raceCard, { force: false });
+                        if (liveSettings.classSystemRaceEvolutionsEnabled === true) {
+                            seedCompiledRaceEvolutionsOnSubject(liveState, raceCard);
+                            if (liveSettings.classSystemTrackCompanions === true) {
+                                for (const comp of getCompanionList(liveState)) {
+                                    if (comp && typeof comp === 'object' && comp.paused !== true) {
+                                        seedCompiledRaceEvolutionsOnSubject(comp, raceCard);
+                                    }
+                                }
+                            }
+                        }
+                        changed = true;
+                        registryChanged = true;
+                    }
+                }
+            }
+
+            if (liveSettings.classSystemRacesEnabled === true
+                && liveSettings.classSystemTransformationsEnabled === true
+                && uncompiledForms.length
+                && getActiveChatId() === chatId) {
+                for (const formUnit of uncompiledForms) {
+                    if (getActiveChatId() !== chatId) break;
+                    if (!formUnit?.name || findSkillForm(liveRegistry, formUnit.name)?.compiled === true) continue;
+                    const formRes = await compileTransformationFormWithAgent(
+                        formUnit.name,
+                        {
+                            recentNarrative: String(recentNarrative || '').slice(-1500),
+                            owners: Array.isArray(formUnit.owners) ? formUnit.owners : [],
+                        },
+                        liveSettings,
+                        { force: false },
+                    );
+                    const form = formRes?.ok ? formRes.form : null;
+                    if (form) {
+                        upsertSkillForm(liveSettings, form, { force: false });
+                        changed = true;
+                        registryChanged = true;
+                    }
+                }
+            }
+
             if ((changed || registryChanged) && getActiveChatId() === chatId) {
                 if (changed) {
                     syncClassSystemIntoMemoAndPersist(liveSettings, chatId, liveState);
@@ -3375,8 +3669,15 @@ function notifyClassSystemAppliedEvents(result, state) {
             if (sent >= 3) break;
             const ann = entry?.annotation;
             if (!ann) continue;
-            // Hidden GM-only ambition hook tags must never fire user-facing toasts.
-            if (ann.type === 'ambition_hook' || ann.type === 'ambition_hook_closed') continue;
+            // Hidden GM-only ambition & lineage hook tags must never fire user-facing toasts.
+            if (
+                ann.type === 'ambition_hook'
+                || ann.type === 'ambition_hook_closed'
+                || ann.type === 'lineage_hook'
+                || ann.type === 'lineage_hook_closed'
+            ) {
+                continue;
+            }
             if (isNoOpClassAnnotationEntry(entry)) continue;
 
             const targetChar = String(entry?.targetCharacter || '').trim();
@@ -3385,6 +3686,9 @@ function notifyClassSystemAppliedEvents(result, state) {
             if (entry?.result?.ok === false) {
                 if (ann.type === 'class_change' && entry.result?.blocked === true) {
                     callToast('warning', `${charPrefix}${entry.result.reason || `${ann.newClass} is sealed — reclaim it first.`}`);
+                    sent += 1;
+                } else if (ann.type === 'race_evolution' && entry.result?.blocked === true) {
+                    callToast('warning', `${charPrefix}${entry.result.reason || `${ann.newRace || ann.raceName} is sealed — reclaim it first.`}`);
                     sent += 1;
                 }
                 continue;
@@ -3440,6 +3744,58 @@ function notifyClassSystemAppliedEvents(result, state) {
                         callToast('success', `${charPrefix}Ambition Ready: ${targetLabel}`);
                     } else {
                         callToast('info', `${charPrefix}Ambition Progress: ${targetLabel}`);
+                    }
+                    sent += 1;
+                    break;
+                }
+                case 'bloodline_awakened':
+                    callToast('success', `${charPrefix}Bloodline Awakened: ${ann.raceName}`);
+                    sent += 1;
+                    break;
+                case 'race_evolution':
+                    callToast('success', `${charPrefix}Race Evolved: ${ann.oldRace} → ${ann.newRace}`);
+                    sent += 1;
+                    break;
+                case 'forced_race_change':
+                    callToast('warning', `${charPrefix}Forced Race Change: ${ann.oldRace} → ${ann.newRace}`);
+                    sent += 1;
+                    break;
+                case 'race_reclaimed':
+                    callToast('success', `${charPrefix}Race Reclaimed: ${ann.raceName}`);
+                    sent += 1;
+                    break;
+                case 'evolution_ready':
+                    callToast('success', `${charPrefix}Evolution Ready: ${ann.raceName}`);
+                    sent += 1;
+                    break;
+                case 'evolution_revealed':
+                    callToast('info', `${charPrefix}Evolution Discovered: ${ann.raceName}`);
+                    sent += 1;
+                    break;
+                case 'transformation_unlocked':
+                    callToast('success', `${charPrefix}Transformation Unlocked: ${ann.formName}`);
+                    sent += 1;
+                    break;
+                case 'transformation_discovered':
+                    callToast('info', `${charPrefix}Transformation Discovered: ${ann.formName}`);
+                    sent += 1;
+                    break;
+                case 'transformation_active':
+                    callToast('success', `${charPrefix}Transformation Active: ${ann.formName || entry.result?.formName || ''}`);
+                    sent += 1;
+                    break;
+                case 'transformation_ended': {
+                    if (entry.result?.cleared === false) break;
+                    callToast('info', `${charPrefix}Transformation Ended: ${ann.formName || entry.result?.previousFormName || ''}`);
+                    sent += 1;
+                    break;
+                }
+                case 'lineage_ambition_progress': {
+                    const targetLabel = ann.targetName || entry.result?.ambition?.targetName || 'Lineage Ambition';
+                    if (entry.result?.status === 'ready') {
+                        callToast('success', `${charPrefix}Lineage Ambition Ready: ${targetLabel}`);
+                    } else {
+                        callToast('info', `${charPrefix}Lineage Ambition Progress: ${targetLabel}`);
                     }
                     sent += 1;
                     break;
@@ -3544,6 +3900,10 @@ export function processClassSystemForAssistantMessage(chat, settings, chatId) {
     let state = ensureChatClassSystemState(settings, chatId);
     if (!state) return { applied: 0, changed: false };
 
+    const racesEnabled = settings.classSystemRacesEnabled === true;
+    const evolutionsEnabled = settings.classSystemRaceEvolutionsEnabled === true;
+    const transformationsEnabled = settings.classSystemTransformationsEnabled === true;
+
     // Defensive swipe guard: if this message was previously processed on a
     // different swipe and pre-generation rollback did not run (e.g. direct call
     // or skipped interceptor), roll back to the pre-message baseline first so
@@ -3558,7 +3918,7 @@ export function processClassSystemForAssistantMessage(chat, settings, chatId) {
         if (rb.anyChanged && rb.restored) {
             state = rb.restored;
             if (settings.classSystemTrackCompanions === true) {
-                syncPartyCompanionsIntoState(state, extractPartyCompanionsFromMemo(settings.currentMemo));
+                syncPartyCompanionsIntoState(state, buildPartyUnitsForSync(settings.currentMemo, racesEnabled));
             }
             rolledBackBeforeApply = true;
         }
@@ -3584,15 +3944,22 @@ export function processClassSystemForAssistantMessage(chat, settings, chatId) {
         level,
         trackCompanions,
         pcName,
+        racesEnabled,
+        evolutionsEnabled,
+        transformationsEnabled,
     });
 
     const appliedEntries = Array.isArray(result?.applied) ? result.applied : [];
     const realEntries = appliedEntries.filter(entry => !isNoOpClassAnnotationEntry(entry));
     const hasHookOrRealChange = realEntries.length > 0;
     const hasToastableChange = realEntries.some(
-        entry => entry?.annotation?.type !== 'ambition_hook' && entry?.annotation?.type !== 'ambition_hook_closed',
+        entry => entry?.annotation?.type !== 'ambition_hook'
+            && entry?.annotation?.type !== 'ambition_hook_closed'
+            && entry?.annotation?.type !== 'lineage_hook'
+            && entry?.annotation?.type !== 'lineage_hook_closed',
     );
     const updatedCompanions = collectUpdatedCompanionsFromResult(result);
+    const updatedSpecies = collectUpdatedSpeciesFromResult(result, pcName);
 
     // Always stamp per-swipe rollback/result snapshots on msg.extra (even when
     // no real changes occurred) so swiping between a 0-change swipe and a mastery-gain
@@ -3603,12 +3970,10 @@ export function processClassSystemForAssistantMessage(chat, settings, chatId) {
     saveChatDebouncedSafe();
 
     if (hasHookOrRealChange) {
-        syncClassSystemIntoMemoAndPersist(
-            settings,
-            chatId,
-            state,
-            updatedCompanions.length ? { updatedCompanions } : {},
-        );
+        const syncOpts = {};
+        if (updatedCompanions.length) syncOpts.updatedCompanions = updatedCompanions;
+        if (updatedSpecies.length) syncOpts.updatedSpecies = updatedSpecies;
+        syncClassSystemIntoMemoAndPersist(settings, chatId, state, syncOpts);
         scheduleMissingClassCompilations(settings, chatId, state, text);
         if (hasToastableChange) {
             notifyClassSystemAppliedEvents(result, state);
@@ -3657,6 +4022,9 @@ export function handleClassSystemSwipeRollback(chat, settings, chatId, options =
     const existing = getClassSystemState(settings, chatId);
     if (!existing) return false;
     const trackCompanions = settings.classSystemTrackCompanions === true;
+    const racesEnabled = settings.classSystemRacesEnabled === true;
+    const evolutionsEnabled = settings.classSystemRaceEvolutionsEnabled === true;
+    const transformationsEnabled = settings.classSystemTransformationsEnabled === true;
 
     if (mode === 'pregen') {
         const rb = restoreClassSystemSwipeSnapshot(msg, settings, chatId, {
@@ -3684,7 +4052,7 @@ export function handleClassSystemSwipeRollback(chat, settings, chatId, options =
         });
         const state = rb.restored || getClassSystemState(settings, chatId) || existing;
         if (trackCompanions) {
-            syncPartyCompanionsIntoState(state, extractPartyCompanionsFromMemo(settings.currentMemo));
+            syncPartyCompanionsIntoState(state, buildPartyUnitsForSync(settings.currentMemo, racesEnabled));
         }
         const beforeSnap = captureClassSystemSnapshot(state);
         const registry = ensureSkillRegistry(settings);
@@ -3696,16 +4064,18 @@ export function handleClassSystemSwipeRollback(chat, settings, chatId, options =
             level,
             trackCompanions,
             pcName,
+            racesEnabled,
+            evolutionsEnabled,
+            transformationsEnabled,
         });
         const updatedCompanions = collectUpdatedCompanionsFromResult(editResult);
+        const updatedSpecies = collectUpdatedSpeciesFromResult(editResult, pcName);
         saveClassSystemSnapshot(state, lastAiIdx);
         stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, state);
-        syncClassSystemIntoMemoAndPersist(
-            settings,
-            chatId,
-            state,
-            updatedCompanions.length ? { updatedCompanions } : {},
-        );
+        const syncOpts = {};
+        if (updatedCompanions.length) syncOpts.updatedCompanions = updatedCompanions;
+        if (updatedSpecies.length) syncOpts.updatedSpecies = updatedSpecies;
+        syncClassSystemIntoMemoAndPersist(settings, chatId, state, syncOpts);
         saveChatDebouncedSafe();
         dispatchClassSystemChangedSafe();
         return true;
@@ -3718,9 +4088,10 @@ export function handleClassSystemSwipeRollback(chat, settings, chatId, options =
     if (rb.anyChanged && rb.restored) {
         const state = rb.restored;
         let updatedCompanions = [];
+        let updatedSpecies = [];
         if (rb.mode === 'base' || rb.mode === 'snapshot_fallback') {
             if (trackCompanions) {
-                syncPartyCompanionsIntoState(state, extractPartyCompanionsFromMemo(settings.currentMemo));
+                syncPartyCompanionsIntoState(state, buildPartyUnitsForSync(settings.currentMemo, racesEnabled));
             }
             // Target swipe has no saved result yet — evaluate its annotations from baseline.
             const beforeSnap = captureClassSystemSnapshot(state);
@@ -3732,18 +4103,20 @@ export function handleClassSystemSwipeRollback(chat, settings, chatId, options =
                 level,
                 trackCompanions,
                 pcName,
+                racesEnabled,
+                evolutionsEnabled,
+                transformationsEnabled,
             });
             updatedCompanions = collectUpdatedCompanionsFromResult(swipeResult);
+            updatedSpecies = collectUpdatedSpeciesFromResult(swipeResult, pcName);
             saveClassSystemSnapshot(state, lastAiIdx);
             stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, state);
             saveChatDebouncedSafe();
         }
-        syncClassSystemIntoMemoAndPersist(
-            settings,
-            chatId,
-            state,
-            updatedCompanions.length ? { updatedCompanions } : {},
-        );
+        const syncOpts = {};
+        if (updatedCompanions.length) syncOpts.updatedCompanions = updatedCompanions;
+        if (updatedSpecies.length) syncOpts.updatedSpecies = updatedSpecies;
+        syncClassSystemIntoMemoAndPersist(settings, chatId, state, syncOpts);
         dispatchClassSystemChangedSafe();
         return true;
     }
@@ -3753,7 +4126,7 @@ export function handleClassSystemSwipeRollback(chat, settings, chatId, options =
         const rolled = rollbackClassSystemToMessage(existing, lastAiIdx - 1);
         if (rolled.ok) {
             if (trackCompanions) {
-                syncPartyCompanionsIntoState(existing, extractPartyCompanionsFromMemo(settings.currentMemo));
+                syncPartyCompanionsIntoState(existing, buildPartyUnitsForSync(settings.currentMemo, racesEnabled));
             }
             const beforeSnap = captureClassSystemSnapshot(existing);
             const registry = ensureSkillRegistry(settings);
@@ -3764,16 +4137,18 @@ export function handleClassSystemSwipeRollback(chat, settings, chatId, options =
                 level,
                 trackCompanions,
                 pcName,
+                racesEnabled,
+                evolutionsEnabled,
+                transformationsEnabled,
             });
             const updatedCompanions = collectUpdatedCompanionsFromResult(legacyResult);
+            const updatedSpecies = collectUpdatedSpeciesFromResult(legacyResult, pcName);
             saveClassSystemSnapshot(existing, lastAiIdx);
             stampClassSystemSwipeSnapshot(msg, swipeId, beforeSnap, existing);
-            syncClassSystemIntoMemoAndPersist(
-                settings,
-                chatId,
-                existing,
-                updatedCompanions.length ? { updatedCompanions } : {},
-            );
+            const syncOpts = {};
+            if (updatedCompanions.length) syncOpts.updatedCompanions = updatedCompanions;
+            if (updatedSpecies.length) syncOpts.updatedSpecies = updatedSpecies;
+            syncClassSystemIntoMemoAndPersist(settings, chatId, existing, syncOpts);
             saveChatDebouncedSafe();
             dispatchClassSystemChangedSafe();
             return true;

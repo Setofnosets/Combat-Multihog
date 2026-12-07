@@ -33,6 +33,33 @@ import {
     slugifySkill,
     upsertSkillRegistryEntry,
 } from '../skill-registry/skill-registry.js';
+import {
+    applyRaceSystemAnnotation,
+    computeCharacterRaceAndFormLoadout,
+    evaluateLineageAmbitionStatus,
+} from './class-system-races.js';
+
+const RACE_ANNOTATION_TYPES = new Set([
+    'race_set',
+    'bloodline_awakened',
+    'race_evolution',
+    'forced_race_change',
+    'race_reclaimed',
+    'evolution_revealed',
+    'evolution_ready',
+    'evolution_lost',
+    'evolution_updated',
+    'transformation_discovered',
+    'transformation_unlocked',
+    'transformation_lost',
+    'transformation_active',
+    'transformation_ended',
+    'lineage_ambition_set',
+    'lineage_ambition_cleared',
+    'lineage_ambition_progress',
+    'lineage_hook',
+    'lineage_hook_closed',
+]);
 
 const ENEMY_TIER_MASTERY = Object.freeze({
     minion: CLASS_MASTERY_TICK_AMOUNTS.combatMinion,
@@ -529,12 +556,14 @@ export function applyCombatMasteryTick(state, outcomeSummary = {}, options = {})
  */
 export function applyLevelUpMasteryTick(state, newLevel, options = {}) {
     const levelNum = Math.max(1, Math.round(Number(newLevel) || 1));
-    return applyMasteryDelta(
+    const result = applyMasteryDelta(
         state,
         CLASS_MASTERY_TICK_AMOUNTS.levelUp,
         `Reached Level ${levelNum}`,
         { ...options, level: levelNum },
     );
+    evaluateLineageAmbitionStatus(state, { level: levelNum, registry: options.registry });
+    return result;
 }
 
 function buildDefaultAmbitionSteps(state, targetName, targetClassId, kind, rosterEntry, registry) {
@@ -1605,6 +1634,32 @@ export function ensureCompanionEntry(state, name, options = {}) {
                 existing.updatedAt = now;
             }
         }
+        if (!existing.raceId && options.raceName) {
+            const rawRace = cleanStr(options.raceName, 80);
+            const cleanRace = sanitizeClassDisplayName(rawRace, 80) || rawRace;
+            const raceId = cleanRace ? slugifySkill(cleanRace, '') : '';
+            if (raceId) {
+                existing.raceId = raceId;
+                existing.raceName = cleanRace;
+                if (!existing.raceHistory || typeof existing.raceHistory !== 'object' || Array.isArray(existing.raceHistory)) {
+                    existing.raceHistory = {};
+                }
+                if (!existing.raceHistory[raceId]) {
+                    existing.raceHistory[raceId] = {
+                        raceId,
+                        name: cleanRace,
+                        kind: 'base',
+                        awakened: false,
+                        reclaimLocked: false,
+                        reclaimSealedBy: '',
+                        reclaimReason: '',
+                        reclaimUnlocked: false,
+                        lastActiveAt: now,
+                    };
+                }
+                existing.updatedAt = now;
+            }
+        }
         if (options.role === 'party' && existing.role !== 'party') {
             existing.role = 'party';
             existing.updatedAt = now;
@@ -1627,7 +1682,12 @@ export function ensureCompanionEntry(state, name, options = {}) {
         delete state.companions[evictable[0].id];
     }
 
-    const comp = createEmptyCompanionClassState(cleanName, options.className || '', options.role || 'npc');
+    const comp = createEmptyCompanionClassState(
+        cleanName,
+        options.className || '',
+        options.role || 'npc',
+        options.raceName || '',
+    );
     if (!comp?.id) return null;
     comp.lastSeenAt = now;
     comp.updatedAt = now;
@@ -1641,11 +1701,11 @@ export function ensureCompanionEntry(state, name, options = {}) {
 
 /**
  * Synchronize the current `[PARTY]` companion roster into `state.companions`:
- * - Enrolls/updates each unit with `role = 'party'` (never overwriting existing `activeClassId`)
+ * - Enrolls/updates each unit with `role = 'party'` (never overwriting existing `activeClassId` or `raceId`)
  * - Marks departed `'party'` companions as `'benched'` while preserving all mastery, history, forcedArc, and ambition
  *
  * @param {object} state
- * @param {Array<{ name: string, classLabel?: string, className?: string }>} [partyUnits]
+ * @param {Array<{ name: string, classLabel?: string, className?: string, raceName?: string, species?: string }>} [partyUnits]
  * @param {{ now?: number }} [options]
  * @returns {{ enrolled: number, updated: number, benched: number, activeIds: string[] }}
  */
@@ -1667,8 +1727,9 @@ export function syncPartyCompanionsIntoState(state, partyUnits = [], options = {
         const name = cleanStr(unit?.name, 80);
         if (!name) continue;
         const className = cleanStr(unit?.classLabel || unit?.className, 80);
+        const raceName = cleanStr(unit?.raceName || unit?.species, 80);
         const existed = !!findCompanionEntry(state, name);
-        const entry = ensureCompanionEntry(state, name, { className, role: 'party', now });
+        const entry = ensureCompanionEntry(state, name, { className, raceName, role: 'party', now });
         if (!entry) continue;
         if (!activeIdSet.has(entry.id)) {
             if (existed) updated += 1;
@@ -1786,6 +1847,16 @@ function matchesPcName(pcName, targetCharacter) {
 }
 
 function applySingleClassAnnotation(targetState, ann, registry, opts = {}) {
+    if (RACE_ANNOTATION_TYPES.has(ann.type)) {
+        return applyRaceSystemAnnotation(targetState, ann, registry, {
+            racesEnabled: opts.racesEnabled === true,
+            evolutionsEnabled: opts.evolutionsEnabled === true,
+            transformationsEnabled: opts.transformationsEnabled === true,
+            level: opts.level,
+            now: opts.now,
+        });
+    }
+
     const now = Number(opts.now) || Date.now();
     const requireCapstone = opts.requireCapstone === true;
     const level = opts.level;
@@ -2082,7 +2153,7 @@ function applySingleClassAnnotation(targetState, ann, registry, opts = {}) {
  * @param {object} state
  * @param {string} text
  * @param {object|null} [registry]
- * @param {{ messageKey?: string, force?: boolean, requireCapstone?: boolean, level?: number, suppressPriorTraitsOnForced?: boolean, trackCompanions?: boolean, pcName?: string, now?: number }} [options]
+ * @param {{ messageKey?: string, force?: boolean, requireCapstone?: boolean, level?: number, suppressPriorTraitsOnForced?: boolean, trackCompanions?: boolean, pcName?: string, racesEnabled?: boolean, evolutionsEnabled?: boolean, transformationsEnabled?: boolean, now?: number }} [options]
  * @returns {{ applied: object[], skippedDuplicate: boolean, state: object }}
  */
 export function applyClassSystemAnnotations(state, text, registry = null, options = {}) {
@@ -2100,6 +2171,10 @@ export function applyClassSystemAnnotations(state, text, registry = null, option
     const now = Number(options.now) || Date.now();
     const trackCompanions = options.trackCompanions === true;
     const pcName = cleanStr(options.pcName || '', 80);
+    const racesEnabled = options.racesEnabled === true;
+    const evolutionsEnabled = options.evolutionsEnabled === true;
+    const transformationsEnabled = options.transformationsEnabled === true;
+    const mutatedCompanions = new Set();
 
     for (const ann of annotations) {
         let targetState = state;
@@ -2111,9 +2186,14 @@ export function applyClassSystemAnnotations(state, text, registry = null, option
                 targetState = state;
                 isCompanion = false;
             } else if (trackCompanions) {
+                if (RACE_ANNOTATION_TYPES.has(ann.type) && !racesEnabled) {
+                    continue;
+                }
                 const initialClassName = ann.oldClass || (ann.type === 'mastery_progress' ? ann.className : '');
+                const initialRaceName = racesEnabled ? (ann.oldRace || '') : '';
                 comp = ensureCompanionEntry(state, ann.targetCharacter, {
                     className: initialClassName,
+                    raceName: initialRaceName,
                     role: 'npc',
                     now,
                 });
@@ -2133,12 +2213,17 @@ export function applyClassSystemAnnotations(state, text, registry = null, option
             requireCapstone: isCompanion ? false : (options.requireCapstone === true),
             level: options.level,
             suppressPriorTraitsOnForced: options.suppressPriorTraitsOnForced,
+            racesEnabled,
+            evolutionsEnabled,
+            transformationsEnabled,
             now,
         });
         if (!result) continue;
 
         if (isCompanion && comp) {
             evaluateAmbitionStatus(comp, { level: options.level, registry });
+            evaluateLineageAmbitionStatus(comp, { level: options.level, registry });
+            mutatedCompanions.add(comp);
             comp.updatedAt = now;
             applied.push({
                 annotation: ann,
@@ -2152,6 +2237,10 @@ export function applyClassSystemAnnotations(state, text, registry = null, option
     }
 
     evaluateAmbitionStatus(state, { level: options.level, registry });
+    evaluateLineageAmbitionStatus(state, { level: options.level, registry });
+    for (const comp of mutatedCompanions) {
+        evaluateLineageAmbitionStatus(comp, { level: options.level, registry });
+    }
 
     if (messageKey) {
         state.appliedMessageKeys.push(messageKey);
@@ -2183,15 +2272,17 @@ function addTierBonus(rawSaves, rawSkills, skillDisplayNames, bonus) {
  * Compute the complete active loadout for `{{user}}`:
  * - Active class unlocked skills (up to current mastery tier; held at Expert if `capstonePending`)
  * - Permanent Mastered Capstone skills from all non-suppressed mastered classes
- * - Shelved unmastered skills from past classes (and suppressed capstones) for clean memo/registry pruning
+ * - Active Race innate skills, awakened bloodline skill, and Transformation Form skills (Full-Shift vs Additive Aspect)
+ * - Shelved unmastered skills from past classes (and suppressed capstones / prior races / inactive forms) for clean memo/registry pruning
  * - Bounded cumulative bonuses (`saves` each clamped `<= +2`, `skills` each clamped `<= +3`)
  * - Active class `progression` profile (`combatTier`, `hitDie`, `favoredSaves`, `preferredRow`, `primaryStats`)
  *
  * @param {object} state
  * @param {object|null} registry
+ * @param {{ level?: number, racesEnabled?: boolean }} [options]
  * @returns {object}
  */
-export function computeActiveClassLoadout(state, registry) {
+export function computeActiveClassLoadout(state, registry, options = {}) {
     const empty = {
         activeClass: null,
         activeSkills: [],
@@ -2209,6 +2300,12 @@ export function computeActiveClassLoadout(state, registry) {
         progression: null,
         masteredClasses: [],
         suppressedClasses: [],
+        raceSkills: [],
+        awakenedSkill: null,
+        formSkills: [],
+        activeRace: null,
+        activeForm: null,
+        formReplacesSkills: false,
     };
     if (!state || typeof state !== 'object') return empty;
 
@@ -2357,6 +2454,94 @@ export function computeActiveClassLoadout(state, registry) {
         }
     }
 
+    // 2b. Optional Race, Awakened Bloodline, and Transformation Form integration.
+    let raceLoadout = null;
+    if (options?.racesEnabled !== false && (state.raceId || state.raceName || state.activeFormId || state.activeFormName)) {
+        raceLoadout = computeCharacterRaceAndFormLoadout(state, registry, { level: options?.level });
+
+        // Combine racial bonuses into rawSaves and rawSkillsMap BEFORE bounded clamping.
+        if (raceLoadout?.bonuses?.saves) {
+            for (const saveKey of ['fort', 'ref', 'will']) {
+                const val = Number(raceLoadout.bonuses.saves[saveKey]) || 0;
+                if (val > 0) rawSaves[saveKey] += val;
+            }
+        }
+        if (raceLoadout?.bonuses?.skills && typeof raceLoadout.bonuses.skills === 'object') {
+            for (const [skillName, rawVal] of Object.entries(raceLoadout.bonuses.skills)) {
+                const val = Number(rawVal) || 0;
+                if (val <= 0) continue;
+                const norm = normalizeSkillKey(skillName);
+                if (!norm) continue;
+                if (!skillDisplayNames.has(norm)) skillDisplayNames.set(norm, cleanStr(skillName, 60));
+                rawSkillsMap.set(norm, (rawSkillsMap.get(norm) || 0) + val);
+            }
+        }
+
+        if (raceLoadout.formReplacesSkills === true && raceLoadout.activeForm) {
+            // Full-Shift Form: temporarily move normal class skills, capstones, and racial skills
+            // into shelvedList (except any skill explicitly granted by the active form),
+            // and replace allSkills with raceLoadout.formSkills.
+            for (const sk of allSkills) {
+                if (!sk?.name) continue;
+                const key = normalizeSkillKey(sk.name);
+                if (key && !shelvedSet.has(key)) {
+                    shelvedSet.add(key);
+                    shelvedList.push(sk.name);
+                }
+            }
+            for (const sk of (raceLoadout.innateSkills || [])) {
+                if (!sk?.name) continue;
+                const key = normalizeSkillKey(sk.name);
+                if (key && !shelvedSet.has(key)) {
+                    shelvedSet.add(key);
+                    shelvedList.push(sk.name);
+                }
+            }
+            if (raceLoadout.awakenedActive && raceLoadout.awakenedSkill?.name) {
+                const key = normalizeSkillKey(raceLoadout.awakenedSkill.name);
+                if (key && !shelvedSet.has(key)) {
+                    shelvedSet.add(key);
+                    shelvedList.push(raceLoadout.awakenedSkill.name);
+                }
+            }
+            for (const shelvedName of (raceLoadout.shelvedRaceAndFormSkills || [])) {
+                const key = normalizeSkillKey(shelvedName);
+                if (key && !shelvedSet.has(key)) {
+                    shelvedSet.add(key);
+                    shelvedList.push(shelvedName);
+                }
+            }
+
+            activeNameSet.clear();
+            allSkills.length = 0;
+            for (const sk of (raceLoadout.formSkills || [])) {
+                if (!sk?.name) continue;
+                const key = normalizeSkillKey(sk.name);
+                if (key && !activeNameSet.has(key)) {
+                    activeNameSet.add(key);
+                    allSkills.push(sk);
+                }
+            }
+        } else {
+            // Normal or Additive Aspect Form: append race & form skills and shelve inactive ones.
+            for (const sk of (raceLoadout.allRaceAndFormSkills || [])) {
+                if (!sk?.name) continue;
+                const key = normalizeSkillKey(sk.name);
+                if (key && !activeNameSet.has(key)) {
+                    activeNameSet.add(key);
+                    allSkills.push(sk);
+                }
+            }
+            for (const shelvedName of (raceLoadout.shelvedRaceAndFormSkills || [])) {
+                const key = normalizeSkillKey(shelvedName);
+                if (key && !activeNameSet.has(key) && !shelvedSet.has(key)) {
+                    shelvedSet.add(key);
+                    shelvedList.push(shelvedName);
+                }
+            }
+        }
+    }
+
     // Remove any skill from shelvedList that ended up granted by another active/mastered source.
     const finalShelved = shelvedList.filter(name => !activeNameSet.has(normalizeSkillKey(name)));
 
@@ -2373,6 +2558,13 @@ export function computeActiveClassLoadout(state, registry) {
         rawSkillsObj[displayName] = sum;
         boundedSkills[displayName] = Math.min(CLASS_MAX_CUMULATIVE_SKILL_BONUS, sum);
     }
+
+    const raceSkills = raceLoadout
+        ? [
+            ...(raceLoadout.innateSkills || []),
+            ...(raceLoadout.awakenedActive && raceLoadout.awakenedSkill ? [raceLoadout.awakenedSkill] : []),
+        ]
+        : [];
 
     return {
         activeClass: activeCard ? cloneJson(activeCard) : (activeId ? { id: activeId, name: activeName } : null),
@@ -2391,23 +2583,34 @@ export function computeActiveClassLoadout(state, registry) {
         progression: activeCard?.progression ? cloneJson(activeCard.progression) : null,
         masteredClasses,
         suppressedClasses,
+        raceSkills,
+        awakenedSkill: raceLoadout?.awakenedActive ? raceLoadout.awakenedSkill : null,
+        formSkills: raceLoadout ? (raceLoadout.formSkills || []) : [],
+        activeRace: raceLoadout ? raceLoadout.raceCard : null,
+        activeForm: raceLoadout ? raceLoadout.activeForm : null,
+        formReplacesSkills: raceLoadout ? raceLoadout.formReplacesSkills === true : false,
     };
 }
 
 /**
  * Sync the active class's unlocked skills and permanent Mastered Capstones
- * into `registry.skills` with both character and class owners, while detaching
- * character ownership from shelved unmastered skills so Tactical & Traditional
+ * (plus active Race, Awakened Bloodline, and Transformation Form skills when
+ * enabled) into `registry.skills` with character/class/race/form owners, while
+ * detaching character ownership from shelved skills so Tactical & Traditional
  * combat pick up the exact current loadout automatically.
  *
  * @param {Record<string, any>} settings
  * @param {object} state
  * @param {string} [ownerName]
+ * @param {{ level?: number, racesEnabled?: boolean }} [options]
  * @returns {{ synced: number, shelved: number, loadout: object }}
  */
-export function syncClassLoadoutToRegistry(settings, state, ownerName = 'Player') {
+export function syncClassLoadoutToRegistry(settings, state, ownerName = 'Player', options = {}) {
     const registry = ensureSkillRegistry(settings);
-    const loadout = computeActiveClassLoadout(state, registry);
+    const loadout = computeActiveClassLoadout(state, registry, {
+        level: options.level,
+        racesEnabled: options.racesEnabled ?? (settings?.classSystemRacesEnabled === true),
+    });
     const cleanOwner = cleanStr(ownerName, 80) || 'Player';
     const ownerKey = normalizeSkillKey(cleanOwner);
 
@@ -2416,6 +2619,8 @@ export function syncClassLoadoutToRegistry(settings, state, ownerName = 'Player'
         const owners = [
             { type: 'character', name: cleanOwner },
             ...(skill.sourceClassName ? [{ type: 'class', name: skill.sourceClassName }] : []),
+            ...(skill.sourceRaceName ? [{ type: 'race', name: skill.sourceRaceName }] : []),
+            ...(skill.sourceFormName ? [{ type: 'form', name: skill.sourceFormName }] : []),
         ];
         const raw = {
             ...cloneJson(skill),
