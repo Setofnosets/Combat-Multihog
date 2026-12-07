@@ -3810,8 +3810,11 @@ function getClassSystemUiDeps() {
             if (
                 reason === 'toggle_track_companions'
                 || reason === 'toggle_races'
+                || reason === 'toggle_races_enabled'
                 || reason === 'toggle_race_evolutions'
+                || reason === 'toggle_race_evolutions_enabled'
                 || reason === 'toggle_transformations'
+                || reason === 'toggle_transformations_enabled'
             ) {
                 if (s.classSystemEnabled === true) {
                     const csState = ensureChatClassSystemState(s, chatId);

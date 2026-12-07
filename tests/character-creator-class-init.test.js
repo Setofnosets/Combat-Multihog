@@ -41,7 +41,7 @@ vi.mock('../src/features/skill-registry/skill-lorebook.js', () => ({
 
 import { initializeClassSystemForNewCharacter } from '../character-creator.js';
 import { getClassSystemState } from '../src/features/class-system/class-system-store.js';
-import { findSkillClass } from '../src/features/skill-registry/skill-registry.js';
+import { findSkillClass, findSkillRace } from '../src/features/skill-registry/skill-registry.js';
 
 describe('Character Creator Dynamic Class System auto-initialization', () => {
     it('compiles starting class card, seeds promotion paths, updates [CLASS_SYSTEM] and [ABILITIES], and respects chat ownership', async () => {
@@ -134,5 +134,68 @@ describe('Character Creator Dynamic Class System auto-initialization', () => {
         expect(findSkillClass(mockState.settings, 'Dwarven Warrior')?.compiled).toBe(true);
         expect(mockState.settings.currentMemo).toContain('[CLASS_SYSTEM]');
         expect(mockState.settings.currentMemo).toContain('Active Class: ((BADGE)) Dwarven Warrior (Novice)');
+    });
+
+    it('seeds player race and Draft registry entry when classSystemRacesEnabled is true (from memo or fallbackRaceName)', async () => {
+        mockState.settings = {
+            classSystemEnabled: true,
+            classSystemRacesEnabled: true,
+            classSystemRaceEvolutionsEnabled: false,
+            classSystemTransformationsEnabled: false,
+            classSystemAllowLewdClasses: false,
+            chatLinkEnabled: false,
+            currentMemo: [
+                '[CHARACTER]',
+                'Aria (Paladin): 24/24 HP',
+                'Species: High Elf',
+                '[/CHARACTER]',
+                '[ABILITIES]',
+                '[/ABILITIES]',
+            ].join('\n'),
+            skillRegistry: { version: 2, skills: {}, forms: {}, classes: {}, races: {} },
+            classSystemByChat: {},
+        };
+
+        const res = await initializeClassSystemForNewCharacter({
+            settings: mockState.settings,
+            chatId: 'chat-creator-race-memo',
+            canCommit: () => true,
+        });
+
+        expect(res.ok).toBe(true);
+        expect(res.raceName).toBe('High Elf');
+        const csState = getClassSystemState(mockState.settings, 'chat-creator-race-memo');
+        expect(csState.raceId).toBe('high-elf');
+        expect(csState.raceName).toBe('High Elf');
+
+        const raceEntry = findSkillRace(mockState.settings, 'High Elf');
+        expect(raceEntry).toBeTruthy();
+        expect(raceEntry.compiled).toBe(false);
+        expect(raceEntry.owners).toEqual(expect.arrayContaining([{ type: 'character', name: 'Aria' }]));
+        expect(mockState.settings.currentMemo).toContain('Race: ((BADGE)) High Elf');
+
+        // Fallback race name from creator Species field when [CHARACTER] omitted Species
+        mockState.settings.currentMemo = [
+            '[CHARACTER]',
+            'Bram (Fighter): 20/20 HP',
+            '[/CHARACTER]',
+            '[ABILITIES]',
+            '[/ABILITIES]',
+        ].join('\n');
+        const fallbackRes = await initializeClassSystemForNewCharacter({
+            settings: mockState.settings,
+            chatId: 'chat-creator-race-fallback',
+            canCommit: () => true,
+            fallbackRaceName: 'Tiefling',
+            charName: 'Bram',
+        });
+
+        expect(fallbackRes.ok).toBe(true);
+        expect(fallbackRes.raceName).toBe('Tiefling');
+        const tieflingEntry = findSkillRace(mockState.settings, 'Tiefling');
+        expect(tieflingEntry).toBeTruthy();
+        expect(tieflingEntry.compiled).toBe(false);
+        expect(tieflingEntry.owners).toEqual(expect.arrayContaining([{ type: 'character', name: 'Bram' }]));
+        expect(mockState.settings.currentMemo).toContain('Race: ((BADGE)) Tiefling');
     });
 });

@@ -39,7 +39,13 @@ import {
 } from './src/features/class-system/class-system-memo.js';
 import { syncClassSystemSettingsUi } from './src/features/class-system/class-system-ui.js';
 import {
+    extractPcSpeciesFromContext,
+    registerRaceDraftInRegistry,
+    setCharacterRace,
+} from './src/features/class-system/class-system-races.js';
+import {
     ensureSkillRegistry,
+    findSkillRace,
     normalizeSkillKey,
     slugifySkill,
     upsertSkillClass,
@@ -65,6 +71,8 @@ function assertDirectPromptOwned(result, label = 'Character generation') {
 /**
  * Seed Dynamic Class System state and auto-compile the starting Class Card
  * immediately after character creation (both Quick Start and full creator).
+ * When Races are enabled, also seeds `state.raceName`/`raceId` and registers
+ * a Draft entry in `registry.races`.
  * Respects chat-switch ownership via `canCommit` and falls back deterministically
  * if the LLM compiler is offline.
  *
@@ -73,11 +81,12 @@ function assertDirectPromptOwned(result, label = 'Character generation') {
  *   chatId?: string,
  *   canCommit?: () => boolean,
  *   fallbackClassName?: string,
+ *   fallbackRaceName?: string,
  *   charName?: string,
  *   genre?: string,
  *   setting?: string,
  * }} [opts]
- * @returns {Promise<{ ok: boolean, skipped?: boolean, className?: string, classCard?: object|null, state?: object|null }>}
+ * @returns {Promise<{ ok: boolean, skipped?: boolean, className?: string, raceName?: string, classCard?: object|null, state?: object|null }>}
  */
 export async function initializeClassSystemForNewCharacter(opts = {}) {
     const settings = opts.settings || getSettings();
@@ -90,7 +99,11 @@ export async function initializeClassSystemForNewCharacter(opts = {}) {
     const memo = String(settings.currentMemo || '');
     const parsedIdentity = extractPcIdentityFromMemo(memo);
     const className = parsedIdentity.className || String(opts.fallbackClassName || '').trim();
-    if (!className) {
+    const racesEnabled = settings.classSystemRacesEnabled === true;
+    const raceName = racesEnabled
+        ? (extractPcSpeciesFromContext(memo, settings, chatId) || String(opts.fallbackRaceName || '').trim())
+        : '';
+    if (!className && !raceName) {
         return { ok: false, skipped: true };
     }
 
@@ -99,40 +112,42 @@ export async function initializeClassSystemForNewCharacter(opts = {}) {
     const registry = ensureSkillRegistry(settings);
 
     let classCard = null;
-    try {
-        const compiled = await compileClassCardWithAgent(
-            className,
-            {
-                setting: String(opts.setting || opts.genre || '').trim(),
-                recentNarrative: memo.slice(0, 1200),
-                owners,
-                existingClasses: Object.values(registry.classes || {}).map(c => c?.name).filter(Boolean),
-            },
-            settings,
-            { force: false },
-        );
-        if (compiled?.ok && compiled.classCard) {
-            classCard = compiled.classCard;
+    if (className) {
+        try {
+            const compiled = await compileClassCardWithAgent(
+                className,
+                {
+                    setting: String(opts.setting || opts.genre || '').trim(),
+                    recentNarrative: memo.slice(0, 1200),
+                    owners,
+                    existingClasses: Object.values(registry.classes || {}).map(c => c?.name).filter(Boolean),
+                },
+                settings,
+                { force: false },
+            );
+            if (compiled?.ok && compiled.classCard) {
+                classCard = compiled.classCard;
+            }
+        } catch (_) {
+            classCard = null;
         }
-    } catch (_) {
-        classCard = null;
+
+        if (!canCommit()) {
+            return { ok: false, skipped: true };
+        }
+
+        if (!classCard) {
+            classCard = buildFallbackClassCard(className, {
+                allowLewdClasses: settings.classSystemAllowLewdClasses === true,
+                owners,
+            });
+        }
+        if (classCard) {
+            upsertSkillClass(settings, classCard, { force: false });
+        }
     }
 
-    if (!canCommit()) {
-        return { ok: false, skipped: true };
-    }
-
-    if (!classCard) {
-        classCard = buildFallbackClassCard(className, {
-            allowLewdClasses: settings.classSystemAllowLewdClasses === true,
-            owners,
-        });
-    }
-    if (classCard) {
-        upsertSkillClass(settings, classCard, { force: false });
-    }
-
-    const state = createEmptyClassSystemState(chatId, classCard?.name || className);
+    const state = createEmptyClassSystemState(chatId, classCard?.name || className, raceName);
     if (Array.isArray(classCard?.promotionSeeds) && classCard.promotionSeeds.length) {
         if (!state.roster || typeof state.roster !== 'object') {
             state.roster = { promotions: [], hybrids: [], discoverables: [] };
@@ -160,11 +175,32 @@ export async function initializeClassSystemForNewCharacter(opts = {}) {
         }
     }
 
-    const syncRes = syncClassLoadoutToRegistry(settings, state, ownerName);
+    if (racesEnabled && state.raceName) {
+        registerRaceDraftInRegistry(settings, state.raceId, state.raceName, {
+            ownerName,
+            source: 'memo',
+        });
+        if (settings.classSystemRaceEvolutionsEnabled === true && findSkillRace(settings, state.raceId)?.compiled === true) {
+            setCharacterRace(state, state.raceName, ensureSkillRegistry(settings), {
+                resetAwakened: false,
+                evolutionsEnabled: true,
+            });
+        }
+    }
+
+    const syncRes = syncClassLoadoutToRegistry(settings, state, ownerName, {
+        level: parsedIdentity.level,
+        racesEnabled,
+    });
     const persisted = setClassSystemState(settings, chatId, state) || state;
 
     const latestRegistry = ensureSkillRegistry(settings);
-    const classBlock = buildClassSystemMemoBlock(persisted, latestRegistry);
+    const classBlock = buildClassSystemMemoBlock(persisted, latestRegistry, {
+        includeCompanions: settings.classSystemTrackCompanions === true,
+        includeRaces: racesEnabled,
+        includeEvolutions: settings.classSystemRaceEvolutionsEnabled === true,
+        includeTransformations: settings.classSystemTransformationsEnabled === true,
+    });
     if (classBlock) {
         let nextMemo = replaceClassSystemBlock(String(settings.currentMemo || ''), classBlock);
         if (!settings.modules || settings.modules.abilities !== false) {
@@ -185,6 +221,7 @@ export async function initializeClassSystemForNewCharacter(opts = {}) {
     return {
         ok: true,
         className: persisted.activeClassName,
+        raceName: persisted.raceName || '',
         classCard,
         state: persisted,
     };
@@ -477,6 +514,7 @@ export async function generateQuickStartCharacter(opts) {
                 chatId: passChatId,
                 canCommit: ownsChat,
                 fallbackClassName: className,
+                fallbackRaceName: String(opts.speciesVal || '').trim(),
                 charName: extractedName,
                 genre,
             });
@@ -1034,6 +1072,7 @@ async function handleCharRollGenerate(el, panel) {
                     chatId: passChatId,
                     canCommit: ownsChat,
                     fallbackClassName: formClass,
+                    fallbackRaceName: speciesVal,
                     charName: extractCharNameFromMemo(postSettings.currentMemo) || nameVal,
                     genre,
                     setting: cardSnippet || genre,

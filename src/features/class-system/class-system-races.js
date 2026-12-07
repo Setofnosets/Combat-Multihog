@@ -146,9 +146,9 @@ function parseSpeciesFromMultiPartHeader(insideParen) {
         .trim();
     if (!raw) return '';
 
-    const commaParts = raw.split(',').map(p => p.trim()).filter(Boolean);
+    const majorParts = raw.split(/\s*(?:,|·|\s+[-–—]\s+)\s*/).map(p => p.trim()).filter(Boolean);
     const segments = [];
-    for (const part of commaParts) {
+    for (const part of majorParts) {
         const slashParts = part.split(/\s*\/\s*/).map(p => p.trim()).filter(Boolean);
         for (const sub of slashParts) {
             if (!sub || LEVEL_SEGMENT_RX.test(sub)) continue;
@@ -163,13 +163,15 @@ function parseSpeciesFromMultiPartHeader(insideParen) {
 }
 
 // ---------------------------------------------------------------------------
-// 1. Species Extraction from Memo
+// 1. Species Extraction from Memo & Player Card
 // ---------------------------------------------------------------------------
 
 /**
- * Extract the player character's species/race from a State Memo's `[CHARACTER]` block.
- * Supports explicit `Species: <X>` / `Race: <X>` lines and multi-part parenthesized
- * headers like `Aria (High Elf, Paladin): 24/24 HP` or `Aria (High Elf / Paladin): 24/24 HP`.
+ * Extract the player character's species/race from a State Memo's `[CHARACTER]` block,
+ * falling back to `[CLASS_SYSTEM]`'s `Race:` line when `[CHARACTER]` omits it.
+ * Supports explicit start-of-line or inline `Species:` / `Race:` / `Ancestry:` fields
+ * (including bold markdown labels) and multi-part parenthesized headers like
+ * `Aria (High Elf, Paladin): 24/24 HP`, `Aria (High Elf / Paladin):`, or `Aria (Half-Elf - Paladin):`.
  * Ignores level tokens and avoids returning class-only single-segment headers.
  *
  * @param {string} memo
@@ -178,35 +180,147 @@ function parseSpeciesFromMultiPartHeader(insideParen) {
 export function extractSpeciesFromMemo(memo) {
     const src = String(memo || '');
     const charMatch = src.match(/\[CHARACTER\]([\s\S]*?)\[\/CHARACTER\]/i);
-    if (!charMatch) return '';
+    if (charMatch) {
+        const body = charMatch[1]
+            .replace(/<[^>]+>/g, '')
+            .replace(/\(\([^)]*\)\)/g, '')
+            .trim();
+        if (body) {
+            const explicitLineMatch = body.match(/(?:^|\n)\s*(?:[-*+•]\s*)?(?:\*\*|__)?(?:Species|Race|Ancestry)(?:\*\*|__)?\s*[:|=]\s*([^\n|;]+)/i);
+            if (explicitLineMatch && explicitLineMatch[1]) {
+                const explicit = cleanRaceDisplayName(explicitLineMatch[1], 80);
+                if (explicit) return explicit;
+            }
 
-    const body = charMatch[1]
-        .replace(/<[^>]+>/g, '')
-        .replace(/\(\([^)]*\)\)/g, '')
-        .trim();
-    if (!body) return '';
+            const inlineMatch = body.match(/(?:\||;)\s*(?:\*\*|__)?(?:Species|Race|Ancestry)(?:\*\*|__)?\s*[:|=]\s*([^\n|;]+)/i);
+            if (inlineMatch && inlineMatch[1]) {
+                const inline = cleanRaceDisplayName(inlineMatch[1], 80);
+                if (inline) return inline;
+            }
 
-    const explicitMatch = body.match(/(?:^|\n)\s*(?:[-*+•]\s*)?(?:Species|Race)\s*[:|]\s*([^\n|]+)/i);
-    if (explicitMatch && explicitMatch[1]) {
-        const explicit = cleanRaceDisplayName(explicitMatch[1], 80);
-        if (explicit) return explicit;
-    }
-
-    const lines = body.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-    const firstLine = lines[0] || '';
-    const bounds = findFirstSingleParenGroup(firstLine);
-    if (bounds) {
-        const beforeParen = stripHeaderLineDecorations(firstLine.slice(0, bounds.openIdx));
-        const afterParen = firstLine.slice(bounds.closeIdx + 1);
-        if (beforeParen
-            && !NON_CHARACTER_HEADER_RX.test(beforeParen)
-            && /^\s*(?::|$|—|\||[-–]\s)/i.test(afterParen)) {
-            const insideParen = firstLine.slice(bounds.openIdx + 1, bounds.closeIdx);
-            const species = parseSpeciesFromMultiPartHeader(insideParen);
-            if (species) return species;
+            const lines = body.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+            const firstLine = lines[0] || '';
+            const bounds = findFirstSingleParenGroup(firstLine);
+            if (bounds) {
+                const beforeParen = stripHeaderLineDecorations(firstLine.slice(0, bounds.openIdx));
+                const afterParen = firstLine.slice(bounds.closeIdx + 1);
+                if (beforeParen
+                    && !NON_CHARACTER_HEADER_RX.test(beforeParen)
+                    && /^\s*(?::|$|—|\||[-–]\s)/i.test(afterParen)) {
+                    const insideParen = firstLine.slice(bounds.openIdx + 1, bounds.closeIdx);
+                    const species = parseSpeciesFromMultiPartHeader(insideParen);
+                    if (species) return species;
+                }
+            }
         }
     }
 
+    const csMatch = src.match(/\[CLASS_SYSTEM\]([\s\S]*?)\[\/CLASS_SYSTEM\]/i);
+    if (csMatch) {
+        const csBody = csMatch[1]
+            .replace(/<[^>]+>/g, '')
+            .replace(/\(\([^)]*\)\)/g, '')
+            .trim();
+        const raceLine = csBody.match(/(?:^|\n)\s*Race\s*:\s*([^\n|]+)/i);
+        if (raceLine && raceLine[1]) {
+            const rawRace = raceLine[1].replace(/\s*\((?:Awakened|Latent)\)\s*$/i, '').trim();
+            const parsed = cleanRaceDisplayName(rawRace, 80);
+            if (parsed) return parsed;
+        }
+    }
+
+    return '';
+}
+
+const PURE_GENDER_OR_FILLER_RACE_RX = /^(?:male|female|man|woman|boy|girl|nonbinary|non-binary|enby|person|young|old|tall|short|noble|adult|humanoid|mortal|unknown|none|n\/a|unspecified)$/i;
+const BIO_SENTENCE_WORD_RX = /\b(?:is|are|was|were|has|have|had|with|from|born|who|that|she|he|they|her|his|their)\b/i;
+
+/**
+ * Extract the player character's species/race from a Lorebook Player Card bio's
+ * `Species:` / `Race:` / `Ancestry:` section. Returns `''` when the bio lacks a
+ * clear species label or prose species opener (never returns an entire sentence).
+ *
+ * @param {string} bio
+ * @returns {string}
+ */
+export function extractSpeciesFromPlayerCardBio(bio) {
+    const src = String(bio || '').replace(/<[^>]+>/g, ' ').trim();
+    if (!src) return '';
+
+    const lines = src.split(/\r?\n/);
+    let sectionText = '';
+    for (let i = 0; i < lines.length; i += 1) {
+        const match = lines[i].match(/^\s*(?:#{1,4}\s*)?(?:\*\*|__)?(?:Species|Race|Ancestry)(?:\*\*|__)?\s*:\s*(.*)$/i);
+        if (!match) continue;
+        const inline = String(match[1] || '').trim();
+        if (inline) {
+            sectionText = inline;
+            break;
+        }
+        for (let j = i + 1; j < lines.length; j += 1) {
+            const nextLine = lines[j].trim();
+            if (!nextLine) continue;
+            if (/^(?:#{1,4}\s*)?(?:\*\*|__)?[A-Za-z][A-Za-z &/'-]{1,30}(?:\*\*|__)?\s*:/.test(nextLine)) {
+                break;
+            }
+            sectionText = nextLine;
+            break;
+        }
+        break;
+    }
+
+    if (!sectionText) return '';
+
+    const cleanedLine = sectionText
+        .replace(/^\s*[-*+•]\s*/, '')
+        .replace(/[*_`~]/g, '')
+        .replace(/\s+/g, ' ')
+        .trim();
+    const firstSentence = (cleanedLine.split(/[.!?](?:\s|$)/)[0] || '').trim();
+    if (!firstSentence) return '';
+
+    const wordCount = firstSentence.split(/\s+/).filter(Boolean).length;
+    if (wordCount <= 4 && !BIO_SENTENCE_WORD_RX.test(firstSentence)) {
+        const firstChunk = (firstSentence.split(/[,|/;]/)[0] || '')
+            .replace(/\b(?:man|woman|male|female|boy|girl|nonbinary|non-binary|enby|person|youth)\b\s*$/i, '')
+            .trim();
+        if (firstChunk && !PURE_GENDER_OR_FILLER_RACE_RX.test(firstChunk)) {
+            const cleaned = cleanRaceDisplayName(firstChunk, 80);
+            if (cleaned && !PURE_GENDER_OR_FILLER_RACE_RX.test(cleaned)) return cleaned;
+        }
+    }
+
+    const proseMatch = firstSentence.match(
+        /(?:^|\b(?:is|was)\s+)(?:an?|the)\s+(?:(?:young|old|elderly|tall|short|slender|lithe|muscular|petite|striking|pale|dark-skinned|fair-skinned|lean|sturdy|proud|weathered|handsome|beautiful|average|ordinary|mature|youthful|adolescent|adult|middle-aged|graceful|rugged|slight|broad-shouldered|diminutive)\s+){0,3}([A-Za-z][A-Za-z'-]{1,24}(?:\s+[A-Za-z][A-Za-z'-]{1,24}){0,2}?)\s+(?:man|woman|male|female|boy|girl|youth|person|maiden|lady|gentleman|noble|noblewoman|nobleman|adventurer|warrior|mage|knight|rogue|paladin|cleric|ranger|bard|druid|monk|warlock|sorcerer|wizard|scholar|hunter|scout|mercenary|soldier|wanderer|traveler|child|teen|adult|individual|being|creature|hybrid|demihuman|beastkin|folk)\b/i,
+    );
+    if (proseMatch && proseMatch[1]) {
+        const candidate = proseMatch[1].trim();
+        if (candidate && !PURE_GENDER_OR_FILLER_RACE_RX.test(candidate)) {
+            const cleaned = cleanRaceDisplayName(candidate, 80);
+            if (cleaned && !PURE_GENDER_OR_FILLER_RACE_RX.test(cleaned)) return cleaned;
+        }
+    }
+
+    return '';
+}
+
+/**
+ * Extract the player character's species/race from the current memo first,
+ * falling back to the active chat's Lorebook Player Card `Species:` section.
+ *
+ * @param {string} memo
+ * @param {Record<string, any>|null} [settings]
+ * @param {string} [chatId]
+ * @returns {string}
+ */
+export function extractPcSpeciesFromContext(memo, settings = null, chatId = '') {
+    const fromMemo = extractSpeciesFromMemo(memo);
+    if (fromMemo) return fromMemo;
+    const cid = String(chatId || '').trim();
+    const bio = cid && settings?.chatStates?.[cid]?.playerCharacter?.bio;
+    if (bio) {
+        return extractSpeciesFromPlayerCardBio(bio);
+    }
     return '';
 }
 
@@ -569,6 +683,65 @@ export function setCharacterRace(subject, raceName, registry = null, options = {
     });
 
     return { ok: true, raceId, raceName: resolvedName, subject };
+}
+
+/**
+ * Ensure an uncompiled Draft (`compiled: false`) entry exists in `registry.races`
+ * (or merge owners onto an existing Draft or compiled Race Card without ever
+ * downgrading compiled data).
+ *
+ * @param {Record<string, any>|object} settingsOrRegistry
+ * @param {string} raceId
+ * @param {string} raceName
+ * @param {{ ownerName?: string, owners?: Array<{ type?: string, name?: string }>, kind?: string, source?: string, now?: number }} [options]
+ * @returns {object|null}
+ */
+export function registerRaceDraftInRegistry(settingsOrRegistry, raceId, raceName, options = {}) {
+    if (!settingsOrRegistry || typeof settingsOrRegistry !== 'object') return null;
+    const cleanName = cleanRaceDisplayName(raceName || raceId, 80)
+        || sanitizeClassDisplayName(cleanStr(raceName || raceId, 80), 80)
+        || cleanStr(raceName || raceId, 80);
+    if (!cleanName) return null;
+    const id = slugifySkill(raceId || cleanName, '');
+    if (!id) return null;
+
+    const kindRaw = cleanStr(options.kind, 20).toLowerCase();
+    const kind = VALID_RACE_KINDS.has(kindRaw) ? kindRaw : 'base';
+
+    const owners = [];
+    const seenOwners = new Set();
+    const pushOwner = (type, name) => {
+        const cleanOwner = cleanStr(name, 80);
+        if (!cleanOwner) return;
+        const cleanType = cleanStr(type || 'character', 20).toLowerCase() || 'character';
+        const ownerKey = `${cleanType}:${normalizeSkillKey(cleanOwner) || cleanOwner.toLowerCase()}`;
+        if (seenOwners.has(ownerKey)) return;
+        seenOwners.add(ownerKey);
+        owners.push({ type: cleanType, name: cleanOwner });
+    };
+
+    if (options.ownerName) {
+        pushOwner('character', options.ownerName);
+    }
+    if (Array.isArray(options.owners)) {
+        for (const owner of options.owners) {
+            if (owner && typeof owner === 'object' && owner.name) {
+                pushOwner(owner.type || 'character', owner.name);
+            }
+        }
+    }
+
+    const res = upsertSkillRace(settingsOrRegistry, {
+        id,
+        name: cleanName,
+        kind,
+        compiled: false,
+        source: cleanStr(options.source, 20) || 'memo',
+        owners,
+        updatedAt: Number(options.now) || Date.now(),
+    }, { force: false });
+
+    return res?.entry || null;
 }
 
 /**
