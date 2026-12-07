@@ -43,9 +43,13 @@ Use these exact italicized inline annotations on their own line or at the end of
   - \`*(Ambition progress: <ClassName>. Milestone: <...>)*\`
 - Forced class change (curse, captivity, magical transformation, binding contract):
   - \`*(Forced class change: <OldClass> → <NewClass>. Cause: <...>)*\`
+- Class reclaimed / unsealed (unlocks a past class sealed by a forced class change so {{user}} can switch back and recover previous mastery):
+  - \`*(Class reclaimed: <ClassName>. Reason: <...>)*\`
 
 ### Living Roster Discipline
 - Reveal new promotions, potential hybrids, and discoverable paths organically whenever {{user}} earns meaningful narrative exposure.
+- **No Duplicate Roster Entries:** Before emitting \`Class option revealed\`, check \`Known Roster\` in \`[CLASS_SYSTEM_CONTEXT]\`. If a class is already listed (even if plot developments change its description or unlock condition), emit \`*(Class option updated: <ClassName>. New condition: <...>)*\` using the exact existing class name instead of re-revealing it. Never reveal {{user}}'s active class.
+- **Sealed Classes After Forced Class Change:** A \`Forced class change\` seals the overwritten original class (preserving its previous mastery). Do NOT emit a bare \`*(Class change: ... → <SealedClass>)*\` to snap back casually; only unseal it via \`*(Class reclaimed: <SealedClass>. Reason: <...>)*\` (or \`*(Class option ready: <SealedClass>)*\`) once {{user}} earns a cure, breaks the bind, or completes retraining in play, after which they may switch back and recover their saved mastery.
 - **Concrete Organic Discovery Triggers (Discoverables & Potential Hybrids):** Actively watch for and surface fitting paths via \`*(Class option revealed: <ClassName> — Discoverable. Condition: <...>)*\` or \`*(Potential hybrid discovered: <HybridName> — combines <CurrentClass> and <OtherClass>. Condition: <...>)*\` when {{user}} encounters:
   - Mentors, trainers, masters, or rivals showcasing a distinct martial, arcane, or social discipline;
   - Guilds, knightly/arcane orders, temples, academies, sects, or factions offering initiation or patronage;
@@ -303,6 +307,19 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
                     `Forced Arc Hybrid Opportunity: {{user}} previously reached ${priorMastery}/100 in ${priorClassName}. If {{user}} keeps that identity alive during ${state.forcedArc.className}, you may organically reveal a fitting hybrid via *(Potential hybrid discovered: <FittingHybridName> — combines ${priorClassName} and ${state.forcedArc.className}. Condition: <...>)* — only when narratively earned.`,
                 );
             }
+        }
+
+        const sealedPast = Object.values(state.history || {})
+            .filter(entry => entry && entry.classId && entry.classId !== state.activeClassId && entry.reclaimLocked === true);
+        if (sealedPast.length) {
+            const sealedSummary = sealedPast.map(entry => {
+                const statusTag = entry.reclaimUnlocked ? 'Reclaim Ready' : 'Sealed';
+                const causeNote = entry.reclaimReason ? ` — ${entry.reclaimReason}` : '';
+                return `${entry.name} (${entry.mastery}/100, ${statusTag}${causeNote})`;
+            }).join('; ');
+            statusLines.push(
+                `Sealed Past Classes (blocked from casual Class change until unsealed via *(Class reclaimed: <Name>. Reason: <...>)* or *(Class option ready: <Name>)*; saved mastery recovers on reclaim): ${sealedSummary}.`,
+            );
         }
 
         const roster = state.roster && typeof state.roster === 'object' ? state.roster : {};
