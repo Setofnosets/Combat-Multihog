@@ -224,7 +224,7 @@ Rules:
   Boss: HP 75–135 (solo 110–190) | AC 16–19 | Attack +9–12 (2 attacks standard) | Spell DC 17–20 | Saves +5–8 (thematic high, one weak)
   Legendary: HP 160–350+ (solo 220–500+) | AC 19–22 | Attack +13–17 (2–3 attacks) | Spell DC 21–24 | Saves +8–12 (two high, one moderate)
 - Firearms (new combatant damage — including enemies you invent when the GM didn't supply stats): ~2–3× typical D&D/PF firearm dice for lethality. Reasonable pistol baseline: 2d8+1 (not 1d8+2); rifle/shotgun higher. Attack bonuses stay normal — only damage scales. Never convert mid-fight.
-- DEFEATED COMBATANTS: While a fight is active, mark defeated enemies as Status: Defeated and do not omit them from the memo. When every enemy is defeated, routed, surrendered, or otherwise out of the fight — or when the party is defeated, surrenders, or retreats — close the encounter with END_COMBAT in that same pass; never leave an empty or stale active combat block.
+- DEFEATED COMBATANTS: While a fight is active, mark defeated enemies as Status: Defeated (or non-lethally Subdued, At Mercy, or Captured — all of which also count as resolved in [COMBAT]) and do not omit them from the memo. When every enemy is defeated, subdued, at mercy, captured, routed, surrendered, or otherwise out of the fight — or when the party is defeated, surrenders, or retreats — close the encounter with END_COMBAT in that same pass; never leave an empty or stale active combat block.
 
 COMBAT RESOLUTION: You MUST output \`[COMBAT]END_COMBAT[/COMBAT]\` in the same pass that a fight ends (victory, party defeat at 0 HP, rout, surrender, defection, truce, or withdrawal) or a DORMANT encounter ends without combat. If surviving enemies stay physically present in the aftermath of a party defeat or surrender, either close [COMBAT] with END_COMBAT or list only those surviving enemies as COMBAT STATE: DORMANT — never HOSTILE or ACTIVE. Do not put members of [PARTY] into [COMBAT]
 
@@ -470,7 +470,8 @@ Returning named NPC with an existing lorebook combat profile → reuse verbatim,
 - Nat 20 = crit: roll damage dice twice (not the flat modifier).
 - Nat 1 = auto-miss regardless of total.
 - Advantage/Disadvantage: roll 2d20, take higher/lower before modifiers.
-- 0 HP = unconscious, not dead. Death save each turn start (d20, no mods): 10+ success, <10 fail. 3 successes = stabilized (still unconscious). 3 fails = dead. Nat 20 = wake at 1 HP. Nat 1 = 2 fails. Damage taken at 0 HP = 1 auto-fail (2 if crit).
+- 0 HP = defeated / unable to fight, not dead. Mid-combat while allies still fight: downed and unconscious, rolling a death save each turn start (d20, no mods): 10+ success, <10 fail; 3 successes = stabilized; 3 fails = dead; Nat 20 = wake at 1 HP; Nat 1 = 2 fails; damage at 0 HP = 1 auto-fail (2 if crit).
+- Post-defeat at 0 HP (or overwhelmed/captured): 0 HP does NOT force unconsciousness — a defeated character may be Unconscious, Subdued (conscious & spent, unable to fight), At Mercy (held under the victor's control), or Captured/Restrained. Waking up at 0 HP without healing transitions Unconscious → Subdued or At Mercy (staying at 0 HP). Defeated, Subdued, At Mercy, or Captured characters cannot simply stand back up and resume fighting without healing, release, rescue, or an earned escape.
 - Single hit ≥ max HP while at 0 HP = instant death, no saves.
 </critical_hits_and_dying>
 
@@ -884,7 +885,8 @@ Returning named NPC with an existing lorebook combat profile → reuse verbatim,
 - Nat 20 = crit: roll damage dice twice (not the flat modifier).
 - Nat 1 = auto-miss regardless of total.
 - Advantage/Disadvantage: roll 2d20, take higher/lower before modifiers.
-- 0 HP = unconscious, not dead. Death save each turn start (d20, no mods): 10+ success, <10 fail. 3 successes = stabilized (still unconscious). 3 fails = dead. Nat 20 = wake at 1 HP. Nat 1 = 2 fails. Damage taken at 0 HP = 1 auto-fail (2 if crit).
+- 0 HP = defeated / unable to fight, not dead. Mid-combat while allies still fight: downed and unconscious, rolling a death save each turn start (d20, no mods): 10+ success, <10 fail; 3 successes = stabilized; 3 fails = dead; Nat 20 = wake at 1 HP; Nat 1 = 2 fails; damage at 0 HP = 1 auto-fail (2 if crit).
+- Post-defeat at 0 HP (or overwhelmed/captured): 0 HP does NOT force unconsciousness — a defeated character may be Unconscious, Subdued (conscious & spent, unable to fight), At Mercy (held under the victor's control), or Captured/Restrained. Waking up at 0 HP without healing transitions Unconscious → Subdued or At Mercy (staying at 0 HP). Defeated, Subdued, At Mercy, or Captured characters cannot simply stand back up and resume fighting without healing, release, rescue, or an earned escape.
 - Single hit ≥ max HP while at 0 HP = instant death, no saves.
 </critical_hits_and_dying>
 

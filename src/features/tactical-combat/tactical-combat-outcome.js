@@ -240,9 +240,9 @@ export function buildNarrationBlock(settings, chatId = getActiveChatId()) {
     const participationNote = outcome.status === 'defected'
         ? ' The player character switched sides / defected to join the opposing faction; narrate the betrayal and immediate shift in allegiance rather than replaying combat.'
         : outcome.status === 'surrender'
-            ? ' The party voluntarily surrendered and laid down their arms; narrate the surrender, terms, or capture rather than replaying combat.'
+            ? ' The party voluntarily surrendered and laid down their arms; narrate the surrender, terms, or capture rather than replaying combat, and remember that surrendered characters remain at the victor\'s mercy until released or resolved.'
             : outcome.status === 'defeat'
-                ? ' The party was defeated; combat is OVER even though surviving enemies remain standing. Narrate the defeat aftermath (unconsciousness, capture, mercy, rescue, or fallout) rather than restarting combat.'
+                ? ' The party was defeated; combat is OVER even though surviving enemies remain standing. 0 HP means defeated and unable to fight — NOT strictly unconscious. Narrate the defeat aftermath (unconsciousness, conscious subdual, being held at the victor\'s mercy, capture, mercy, rescue, or fallout) rather than restarting combat; defeated characters cannot simply stand back up and fight again.'
                 : outcome.status === 'retreat'
                     ? ' The party retreated from the encounter; combat is OVER even though surviving enemies remain behind. Narrate the escape and aftermath rather than restarting combat.'
                     : '';
@@ -287,9 +287,19 @@ export function buildPostAftermathTrackerContext(payload) {
         'Do NOT write COMBAT STATE: ACTIVE or COMBAT STATE: HOSTILE.',
         'Either omit [COMBAT] / output [COMBAT]END_COMBAT[/COMBAT], or — ONLY if surviving enemies are still physically present in an ongoing scene — list only those surviving enemies under COMBAT STATE: DORMANT (with no COMBAT ROUND).',
     );
+    const isDefeatOrSurrender = outcome.status === 'defeat' || outcome.status === 'surrender';
+    if (isDefeatOrSurrender) {
+        lines.push(
+            'For defeated/surrendered party members in [CHARACTER]/[PARTY], refine Status: to match the aftermath prose: use Unconscious (Dying) / Unconscious (Stabilized) ONLY if actually knocked out, or Subdued, At Mercy (naming the victor if clear), or Captured / Restrained if conscious and defeated, pinned, or bound.',
+            'Keep 0/X HP unless the prose explicitly healed them; never leave Unconscious on a character who woke up in the prose, and never silently clear defeat, mercy, or restraint statuses without explicit healing, release, rescue, or escape.',
+        );
+    }
+    const extraInstruction = isDefeatOrSurrender
+        ? 'This message is post-combat aftermath from a concluded board encounter. Do NOT set COMBAT STATE: ACTIVE or HOSTILE. Close [COMBAT] (or omit it), or at most list surviving still-present enemies as COMBAT STATE: DORMANT. Update defeated/surrendered party members\' Status: in [CHARACTER]/[PARTY] to match the aftermath prose (Unconscious (Dying)/(Stabilized) only if actually knocked out, or Subdued, At Mercy, Captured/Restrained if conscious); keep 0/X HP unless explicitly healed, never leave Unconscious on a character who woke up, and never silently clear defeat/mercy/restraint statuses without explicit healing, release, rescue, or escape.'
+        : 'This message is post-combat aftermath from a concluded board encounter. Do NOT set COMBAT STATE: ACTIVE or HOSTILE. Close [COMBAT] (or omit it), or at most list surviving still-present enemies as COMBAT STATE: DORMANT.';
     return {
         extraContext: lines.join('\n'),
-        extraInstruction: 'This message is post-combat aftermath from a concluded board encounter. Do NOT set COMBAT STATE: ACTIVE or HOSTILE. Close [COMBAT] (or omit it), or at most list surviving still-present enemies as COMBAT STATE: DORMANT.',
+        extraInstruction,
         clampCombatToDormant: true,
         excludedCombatEnemies: resolved,
     };

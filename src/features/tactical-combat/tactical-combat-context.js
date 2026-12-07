@@ -6,7 +6,7 @@
  * stats fall back to sensible tabletop defaults instead of failing the encounter.
  */
 
-import { parseCombatants, isResolvedCombatantStatusLine, isFledCombatantStatusLine, getCombatMemoState } from '../../state/combat-persistence.js';
+import { parseCombatants, isResolvedCombatantStatusLine, isFledCombatantStatusLine, isUnableToFightStatusLine, getCombatMemoState } from '../../state/combat-persistence.js';
 import { parseDungeonMapDocument } from '../../../dungeon-reality.js';
 import { createEncounterState } from './tactical-combat-engine.js';
 import {
@@ -769,7 +769,8 @@ export function parseStatSheet(name, classLabel, lines, side, options = {}) {
     const fled = sourceLines.some(line => isFledCombatantStatusLine(line));
     const willpowerBroken = /\bWillpower\s+broken\b/i.test(statusText);
     const defeated = sourceLines.some(line => isResolvedCombatantStatusLine(line))
-        || (/\b(dead|defeated|unconscious|dying)\b/i.test(statusText) && currentHp <= 0);
+        || (/\b(dead|defeated|unconscious|dying)\b/i.test(statusText) && currentHp <= 0)
+        || (side === 'player' && sourceLines.some(line => isUnableToFightStatusLine(stripBullet(line))));
     if (defeated && side !== 'player') return null;
 
     const stats = parseAttributes(sourceLines);

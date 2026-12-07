@@ -75,7 +75,8 @@ Returning named NPC with an existing lorebook combat profile → reuse verbatim,
 - Nat 20 = crit: roll damage dice twice (not the flat modifier).
 - Nat 1 = auto-miss regardless of total.
 - Advantage/Disadvantage: roll 2d20, take higher/lower before modifiers.
-- 0 HP = unconscious, not dead. Death save each turn start (d20, no mods): 10+ success, <10 fail. 3 successes = stabilized (still unconscious). 3 fails = dead. Nat 20 = wake at 1 HP. Nat 1 = 2 fails. Damage taken at 0 HP = 1 auto-fail (2 if crit).
+- 0 HP = defeated / unable to fight, not dead. Mid-combat while allies still fight: downed and unconscious, rolling a death save each turn start (d20, no mods): 10+ success, <10 fail; 3 successes = stabilized; 3 fails = dead; Nat 20 = wake at 1 HP; Nat 1 = 2 fails; damage at 0 HP = 1 auto-fail (2 if crit).
+- Post-defeat at 0 HP (or overwhelmed/captured): 0 HP does NOT force unconsciousness — a defeated character may be Unconscious, Subdued (conscious & spent, unable to fight), At Mercy (held under the victor's control), or Captured/Restrained. Waking up at 0 HP without healing transitions Unconscious → Subdued or At Mercy (staying at 0 HP). Defeated, Subdued, At Mercy, or Captured characters cannot simply stand back up and resume fighting without healing, release, rescue, or an earned escape.
 - Single hit ≥ max HP while at 0 HP = instant death, no saves.
 </critical_hits_and_dying>
 

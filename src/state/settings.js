@@ -1298,6 +1298,42 @@ function getSettingsInternal(extensionSettings) {
         }
         s.combatOutcomePromptDefeatFixApplied = true;
     }
+    // One-shot migration: append 0 HP / Subdued / At Mercy defeat clarification
+    // to untouched saved combat outcome prompts that already received the PR #35 tail,
+    // and inject DEFEAT & AT-MERCY STATUS RULES into saved systemPromptTemplate.
+    if (!s.combatDefeatSubduedMercyMigrationApplied) {
+        const pr35Tail = 'never re-open [COMBAT] for defeated, fled, surrendered, or withdrawn enemies.';
+        const defeatClarification = ' On defeat, 0 HP means unable to fight — not strictly unconscious; you may depict unconsciousness, conscious subdual (Subdued), being held at the victor\'s mercy (At Mercy), or capture, and defeated characters cannot simply stand back up and resume fighting without healing, release, or rescue.';
+        const defeatStatusRules = `DEFEAT & AT-MERCY STATUS RULES:
+- 0 HP means defeated / unable to fight, NOT strictly unconscious. Use the prose-accurate status: \`Unconscious (Dying)\` / \`Unconscious (Stabilized)\` only while actually knocked out; \`Subdued\` when conscious at 0 HP and too beaten/spent to fight; \`At Mercy\` (optionally naming the victor, e.g. \`(-) At Mercy (Held by Bandit Captain, unable to fight)\`) when pinned, disarmed, or held under a victor's control; \`Captured\` / \`Restrained\` when bound or imprisoned.
+- WAKING AT 0 HP: If an Unconscious character wakes up in prose without being healed, keep 0 HP and transition Status from Unconscious to \`Subdued\` or \`At Mercy\` — NEVER leave \`Unconscious\` on a conscious character.
+- RECOVERY VS FREEDOM: Healing to >0 HP clears \`Unconscious\` and \`Subdued\`, but \`At Mercy\`, \`Captured\`, \`Restrained\`, \`Surrendered\`, and \`Willpower broken\` persist even at >0 HP until prose explicitly shows release, rescue, or escape. Never silently bump 0 HP to >0 HP or clear defeat/mercy/restraint statuses without explicit narrative justification.`;
+        const migrateDefeatClarification = (target) => {
+            if (!target || typeof target !== 'object') return;
+            for (const key of ['tacticalCombatOutcomePrompt', 'traditionalCombatOutcomePrompt']) {
+                const value = target[key];
+                if (typeof value !== 'string') continue;
+                if (value.includes(pr35Tail) && !value.includes('0 HP means unable to fight')) {
+                    target[key] = value.trimEnd() + defeatClarification;
+                }
+            }
+            if (
+                typeof target.systemPromptTemplate === 'string'
+                && target.systemPromptTemplate.includes('</buff_debuff_logic>')
+                && !target.systemPromptTemplate.includes('DEFEAT & AT-MERCY STATUS RULES:')
+            ) {
+                target.systemPromptTemplate = target.systemPromptTemplate.replace(
+                    '</buff_debuff_logic>',
+                    `${defeatStatusRules}\n</buff_debuff_logic>`,
+                );
+            }
+        };
+        migrateDefeatClarification(s);
+        for (const snapshot of Object.values(s.chatStates || {})) {
+            migrateDefeatClarification(snapshot);
+        }
+        s.combatDefeatSubduedMercyMigrationApplied = true;
+    }
     s.mapEvolutionTickRandomize = s.mapEvolutionTickRandomize !== false;
     if (!Array.isArray(s.mapEvolutionSelectedRoots)) s.mapEvolutionSelectedRoots = [];
     s.mapEvolutionIntervalHours = (() => {
@@ -1759,6 +1795,7 @@ export const CHAT_STATE_GLOBAL_UI_KEYS = [
     'combatRequirePcInvolvement',
     'combatBalancePacingMigratedV1',
     'combatOutcomePromptDefeatFixApplied',
+    'combatDefeatSubduedMercyMigrationApplied',
     'tacticalCombatEnabled',
     'tacticalCombatGridPreset',
     'tacticalCombatGridRows',
