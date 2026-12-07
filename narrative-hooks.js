@@ -83,7 +83,9 @@ import {
     compileRaceCardWithAgent,
     compileTransformationFormWithAgent,
     extractPartySpeciesFromMemo,
+    extractPcSpeciesFromContext,
     extractSpeciesFromMemo,
+    registerRaceDraftInRegistry,
     setCharacterRace,
 } from './src/features/class-system/class-system-races.js';
 import { loadClassLorebookSummaryForGm } from './src/features/class-system/class-system-lorebooks.js';
@@ -3148,29 +3150,55 @@ function isNoOpClassAnnotationEntry(entry) {
  */
 export function ensureChatClassSystemState(settings, chatId) {
     if (!settings || settings.classSystemEnabled !== true || !chatId) return null;
+    const { className, pcName } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+    const racesEnabled = settings.classSystemRacesEnabled === true;
+    const pcSpecies = racesEnabled
+        ? extractPcSpeciesFromContext(settings.currentMemo, settings, chatId)
+        : '';
+
     let state = getClassSystemState(settings, chatId);
     let created = false;
     if (!state) {
-        const { className } = extractPcClassAndLevelFromMemo(settings.currentMemo);
-        if (!className) return null;
-        state = createEmptyClassSystemState(chatId, className);
+        if (!className && !pcSpecies) return null;
+        state = createEmptyClassSystemState(chatId, className, pcSpecies);
         created = true;
     }
     let mutated = created;
-    const racesEnabled = settings.classSystemRacesEnabled === true;
-    if (state && racesEnabled && !state.raceId) {
-        const pcSpecies = extractSpeciesFromMemo(settings.currentMemo);
-        if (pcSpecies) {
-            const raceRes = setCharacterRace(state, pcSpecies, settings.skillRegistry, {
-                evolutionsEnabled: settings.classSystemRaceEvolutionsEnabled === true,
-            });
-            if (raceRes?.ok) mutated = true;
+    const registry = ensureSkillRegistry(settings);
+    if (state && racesEnabled && !state.raceId && pcSpecies) {
+        const raceRes = setCharacterRace(state, pcSpecies, registry, {
+            evolutionsEnabled: settings.classSystemRaceEvolutionsEnabled === true,
+        });
+        if (raceRes?.ok) mutated = true;
+    } else if (created && racesEnabled && state?.raceId && settings.classSystemRaceEvolutionsEnabled === true) {
+        const compiledCard = findSkillRace(registry, state.raceId);
+        if (compiledCard?.compiled === true && seedCompiledRaceEvolutionsOnSubject(state, compiledCard)) {
+            mutated = true;
         }
     }
     if (state && settings.classSystemTrackCompanions === true) {
         const partyCompanions = buildPartyUnitsForSync(settings.currentMemo, racesEnabled);
         const syncRes = syncPartyCompanionsIntoState(state, partyCompanions);
         if (syncRes?.enrolled || syncRes?.updated || syncRes?.benched) mutated = true;
+    }
+    if (state && racesEnabled) {
+        if (state.raceName) {
+            registerRaceDraftInRegistry(settings, state.raceId, state.raceName, {
+                ownerName: pcName || 'Player',
+                kind: state.raceHistory?.[state.raceId]?.kind || 'base',
+                source: 'memo',
+            });
+        }
+        if (settings.classSystemTrackCompanions === true) {
+            for (const comp of getCompanionList(state)) {
+                if (!comp || typeof comp !== 'object' || !comp.name || !comp.raceName) continue;
+                registerRaceDraftInRegistry(settings, comp.raceId, comp.raceName, {
+                    ownerName: comp.name,
+                    kind: comp.raceHistory?.[comp.raceId]?.kind || 'base',
+                    source: 'memo',
+                });
+            }
+        }
     }
     if (mutated && state) {
         setClassSystemState(settings, chatId, state);
@@ -3185,7 +3213,7 @@ export function ensureChatClassSystemState(settings, chatId) {
  *
  * @param {object} settings
  * @param {string} chatId
- * @param {{ save?: boolean, updateUi?: boolean, recentNarrative?: string }} [options]
+ * @param {{ save?: boolean, updateUi?: boolean, recentNarrative?: string, forceSync?: boolean }} [options]
  * @returns {{ ok: boolean, state: object|null }}
  */
 export function bootstrapClassSystemForActiveChat(settings, chatId, options = {}) {
@@ -3195,7 +3223,10 @@ export function bootstrapClassSystemForActiveChat(settings, chatId, options = {}
     const state = ensureChatClassSystemState(settings, chatId);
     if (!state) return { ok: false, state: null };
     const memo = String(settings.currentMemo || '');
-    const needsMemoSync = !/\[CLASS_SYSTEM\]/i.test(memo) || options.forceSync === true;
+    const needsRaceLineSync = settings.classSystemRacesEnabled === true
+        && Boolean(state.raceName)
+        && !/\[CLASS_SYSTEM\][\s\S]*?(?:^|\n)\s*Race\s*:/i.test(memo);
+    const needsMemoSync = !/\[CLASS_SYSTEM\]/i.test(memo) || needsRaceLineSync || options.forceSync === true;
     if (needsMemoSync) {
         syncClassSystemIntoMemoAndPersist(settings, chatId, state, {
             save: options.save !== false,

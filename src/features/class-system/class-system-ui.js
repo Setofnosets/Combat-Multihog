@@ -64,7 +64,9 @@ import {
     evaluateLineageAmbitionStatus,
     evaluateRaceTransitionEligibility,
     evolveCharacterRace,
+    extractPcSpeciesFromContext,
     reclaimCharacterRace,
+    registerRaceDraftInRegistry,
     removeLineageHook,
     setActiveTransformationForm,
     setCharacterRace,
@@ -1180,6 +1182,20 @@ function renderInlineRaceEditor(editingRaceId, subject, registry) {
     </div>`;
 }
 
+function hasCompiledOrPopulatedRaceCard(card) {
+    if (!card || typeof card !== 'object') return false;
+    if (card.compiled === true) return true;
+    return Boolean(
+        cleanStr(card.brief, 400)
+        || (Array.isArray(card.innateSkills) && card.innateSkills.length > 0)
+        || cleanStr(card.awakened?.skill?.name, 80)
+        || card.bonus
+        || cleanStr(card.traits?.summary, 240)
+        || (Array.isArray(card.traits?.affinities) && card.traits.affinities.length > 0)
+        || (Array.isArray(card.traits?.weaknesses) && card.traits.weaknesses.length > 0),
+    );
+}
+
 function renderActiveRaceSection(subject, registry, options = {}, evalCtx = {}) {
     const activeRaceName = cleanStr(subject?.raceName, 80);
     const activeRaceId = subject?.raceId || (activeRaceName ? slugifySkill(activeRaceName, 'race') : '');
@@ -1215,6 +1231,10 @@ function renderActiveRaceSection(subject, registry, options = {}, evalCtx = {}) 
     const kind = card?.kind || hist?.kind || 'base';
     const isEditingActive = slugifySkill(options.editingRaceId || '', '') === activeRaceId;
     const isAwakened = subject?.bloodlineAwakened === true;
+    const hasCardDetails = hasCompiledOrPopulatedRaceCard(card);
+    const draftBadge = !card?.compiled
+        ? '<span class="rt-cs-status-badge rt-cs-status-idle">Draft</span>'
+        : '';
     const awakenedBadge = isAwakened
         ? '<span class="rt-cs-status-badge rt-cs-status-ready">Bloodline Awakened</span>'
         : '<span class="rt-cs-status-badge rt-cs-status-idle">Bloodline Latent</span>';
@@ -1226,7 +1246,7 @@ function renderActiveRaceSection(subject, registry, options = {}, evalCtx = {}) 
         ? renderInlineRaceEditor(activeRaceId, subject, registry)
         : '';
 
-    const cardBodyHtml = card
+    const cardBodyHtml = hasCardDetails
         ? renderRaceCardBody(card, subject, evalCtx)
         : `<div class="rt-cs-empty">Race Card not compiled yet. Click <strong>Compile / Refresh Race Card</strong> to generate racial traits, innate skills, bloodline awakening, and evolution seeds.</div>`;
 
@@ -1235,6 +1255,7 @@ function renderActiveRaceSection(subject, registry, options = {}, evalCtx = {}) 
             <div class="rt-cs-title-group">
                 <h3 class="rt-cs-active-name">${escapeHtml(activeRaceName)}</h3>
                 <span class="rt-cs-mini-badge">${escapeHtml(titleCase(kind))}</span>
+                ${draftBadge}
                 ${awakenedBadge}
             </div>
             <div class="rt-cs-head-actions">
@@ -1280,7 +1301,7 @@ function renderInspectedRaceSection(subject, registry, options = {}, evalCtx = {
             </div>
         </div>
         ${isEditingThis ? renderInlineRaceEditor(inspectedId, subject, registry) : ''}
-        ${card
+        ${hasCompiledOrPopulatedRaceCard(card)
             ? renderRaceCardBody(card, null, evalCtx)
             : `<div class="rt-cs-empty">No compiled Race Card stored for ${escapeHtml(displayName)} yet.</div>`}
     </section>`;
@@ -2326,6 +2347,35 @@ function seedPromotionsFromCard(state, classCard) {
     }
 }
 
+function seedEvolutionsFromRaceCard(subject, raceCard) {
+    if (!subject || !raceCard || !Array.isArray(raceCard.evolutionSeeds) || !raceCard.evolutionSeeds.length) return;
+    if (!subject.raceRoster || typeof subject.raceRoster !== 'object') {
+        subject.raceRoster = { evolutions: [], transformations: [] };
+    }
+    if (!Array.isArray(subject.raceRoster.evolutions)) subject.raceRoster.evolutions = [];
+    for (const seed of raceCard.evolutionSeeds) {
+        const name = cleanStr(seed?.name, 80);
+        if (!name) continue;
+        const seedId = slugifySkill(name, '');
+        if (!seedId || seedId === subject.raceId || (subject.raceName && areClassNamesEquivalent(subject.raceName, name))) continue;
+        const exists = subject.raceRoster.evolutions.some(
+            item => item && (item.raceId === seedId || normalizeSkillKey(item.name) === normalizeSkillKey(name)),
+        );
+        if (exists) continue;
+        subject.raceRoster.evolutions.push({
+            id: seedId,
+            raceId: seedId,
+            name,
+            condition: cleanStr(seed?.condition || `Awaken your ${raceCard.name} heritage and complete an evolutionary trial.`, 240),
+            fromRaceId: subject.raceId || raceCard.id || '',
+            status: 'available',
+            gmReady: false,
+            reason: '',
+            addedAt: Date.now(),
+        });
+    }
+}
+
 function dispatchClassSystemChanged() {
     try {
         if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
@@ -2431,7 +2481,10 @@ export function openClassCodexModal(deps = {}) {
         let state = getClassSystemState(settings, chatId);
         if (!state) {
             const inferredClass = extractClassFromMemo(memo);
-            state = createEmptyClassSystemState(chatId, inferredClass);
+            const inferredRace = settings.classSystemRacesEnabled === true
+                ? extractPcSpeciesFromContext(memo, settings, chatId)
+                : '';
+            state = createEmptyClassSystemState(chatId, inferredClass, inferredRace);
         }
         const level = extractLevelFromMemo(memo);
         const pcName = extractPcIdentityFromMemo(memo).pcName || '';
@@ -2686,7 +2739,7 @@ export function openClassCodexModal(deps = {}) {
         }
 
         const ctx = readWorkingContext();
-        const { settings, registry, chatId, memo, state, activeSubject, selectedComp, isCompanion, level, inCombat } = ctx;
+        const { settings, registry, chatId, memo, state, activeSubject, selectedComp, isCompanion, level, ownerName, pcName, inCombat } = ctx;
         const subjectLevel = isCompanion ? undefined : level;
 
         if (action === 'toggle-pause-companion') {
@@ -3295,34 +3348,17 @@ export function openClassCodexModal(deps = {}) {
                 renderModal();
                 return;
             }
-            const ownerLabel = isCompanion ? selectedComp.name : (pcName || 'Player');
-            if (!findSkillRace(registry, res.raceId)?.compiled && !findSkillRace(registry, res.raceName)?.compiled) {
-                uiState.busy = true;
-                uiState.busyMessage = `Compiling Race Card for ${res.raceName}…`;
-                renderModal();
-                try {
-                    await compileRaceCardWithAgent(
-                        res.raceName,
-                        {
-                            recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
-                            owners: [{ type: 'character', name: ownerLabel }],
-                        },
-                        settings,
-                        { force: false },
-                    ).catch(() => {});
-                    if (settings.classSystemRaceEvolutionsEnabled === true) {
-                        setCharacterRace(activeSubject, res.raceName, registry, {
-                            resetAwakened: false,
-                            evolutionsEnabled: true,
-                        });
-                    }
-                } finally {
-                    uiState.busy = false;
-                    uiState.busyMessage = '';
-                }
-            }
+            const ownerLabel = isCompanion ? selectedComp.name : (pcName || ownerName || 'Player');
+            registerRaceDraftInRegistry(settings, res.raceId, res.raceName, {
+                ownerName: ownerLabel,
+                kind: activeSubject.raceHistory?.[res.raceId]?.kind || 'base',
+                source: isEncyc ? 'memo' : 'manual',
+            });
+            const existingCard = findSkillRace(registry, res.raceId) || findSkillRace(registry, res.raceName);
             uiState.editingRaceId = '';
-            uiState.statusMessage = `Set race to ${res.raceName}.`;
+            uiState.statusMessage = existingCard?.compiled === true
+                ? `Set race to ${res.raceName}.`
+                : `Set race to ${res.raceName}. Added to Race Encyclopedia (Draft) — click Compile / Refresh Race Card to generate racial skills.`;
             commitMutation(state, settings, chatId, 'set_race', {
                 mirrorLorebook: true,
                 companion: selectedComp,
@@ -3343,6 +3379,16 @@ export function openClassCodexModal(deps = {}) {
                 return;
             }
             const existing = findSkillRace(registry, actionEl.dataset.raceId || targetName) || findSkillRace(registry, targetName);
+            const isCompilingActiveRace = Boolean(
+                activeSubject?.raceName
+                && (slugifySkill(actionEl.dataset.raceId || targetName, '') === activeSubject.raceId
+                    || areClassNamesEquivalent(activeSubject.raceName, targetName)),
+            );
+            const activeOwnerName = isCompanion ? selectedComp.name : (pcName || ownerName || 'Player');
+            const owners = [
+                ...(Array.isArray(existing?.owners) ? existing.owners : []),
+                ...(isCompilingActiveRace && activeOwnerName ? [{ type: 'character', name: activeOwnerName }] : []),
+            ];
             uiState.busy = true;
             uiState.busyMessage = `Compiling Race Card for ${targetName}…`;
             renderModal();
@@ -3351,6 +3397,7 @@ export function openClassCodexModal(deps = {}) {
                     targetName,
                     {
                         kind: existing?.kind || 'base',
+                        owners,
                         recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
                     },
                     settings,
@@ -3358,6 +3405,11 @@ export function openClassCodexModal(deps = {}) {
                 );
                 if (res.ok && res.raceCard) {
                     upsertSkillRace(settings, res.raceCard, { force: true });
+                    if (settings.classSystemRaceEvolutionsEnabled === true
+                        && activeSubject?.raceName
+                        && (activeSubject.raceId === res.raceCard.id || areClassNamesEquivalent(activeSubject.raceName, res.raceCard.name))) {
+                        seedEvolutionsFromRaceCard(activeSubject, res.raceCard);
+                    }
                     const loreNote = res.lorebookBooksUsed?.length
                         ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
                         : '';
@@ -3365,7 +3417,7 @@ export function openClassCodexModal(deps = {}) {
                         ? `Compiled ${res.raceCard.name} using local fallback.`
                         : `Compiled Race Card for ${res.raceCard.name}${loreNote}.`;
                     commitMutation(state, settings, chatId, 'compile_race_card', {
-                        skipRegistrySync: action === 'encyc-compile-race',
+                        skipRegistrySync: action === 'encyc-compile-race' && !isCompilingActiveRace,
                         mirrorLorebook: true,
                         companion: selectedComp,
                     });
@@ -3961,6 +4013,65 @@ export function openClassCodexModal(deps = {}) {
         document.removeEventListener('keydown', _activeKeydownHandler);
     }
 
+    const hydrateCodexRacesOnOpen = () => {
+        const settings = getSettingsFn() || {};
+        if (settings.classSystemRacesEnabled !== true) return;
+        const registry = ensureSkillRegistry(settings);
+        const chatId = String(getChatIdFn() || '').trim() || 'default';
+        const memo = String(getCurrentMemoFn() ?? settings.currentMemo ?? '');
+        const pcName = extractPcIdentityFromMemo(memo).pcName || 'Player';
+        let state = getClassSystemState(settings, chatId);
+        const inferredClass = extractClassFromMemo(memo);
+        const inferredRace = extractPcSpeciesFromContext(memo, settings, chatId);
+        let stateMutated = false;
+
+        if (!state) {
+            if (inferredClass || inferredRace) {
+                state = createEmptyClassSystemState(chatId, inferredClass, inferredRace);
+                if (inferredRace && settings.classSystemRaceEvolutionsEnabled === true) {
+                    const existingCard = findSkillRace(registry, state.raceId) || findSkillRace(registry, state.raceName);
+                    if (existingCard) seedEvolutionsFromRaceCard(state, existingCard);
+                }
+                stateMutated = true;
+            }
+        } else if (!state.raceName && inferredRace) {
+            const raceRes = setCharacterRace(state, inferredRace, registry, {
+                evolutionsEnabled: settings.classSystemRaceEvolutionsEnabled === true,
+            });
+            if (raceRes?.ok) stateMutated = true;
+        }
+
+        let registryMutated = false;
+        const ensureDraft = (rId, rName, ownerName, kind = 'base') => {
+            if (!rName) return;
+            const existingEntry = findSkillRace(registry, rId || rName);
+            const beforeOwnersLen = existingEntry?.owners?.length || 0;
+            const entry = registerRaceDraftInRegistry(settings, rId, rName, {
+                ownerName,
+                kind: kind || 'base',
+                source: 'memo',
+            });
+            if (entry && (!existingEntry || (entry.owners?.length || 0) !== beforeOwnersLen)) {
+                registryMutated = true;
+            }
+        };
+
+        if (state?.raceName) {
+            ensureDraft(state.raceId, state.raceName, pcName, state.raceHistory?.[state.raceId]?.kind || 'base');
+        }
+        for (const comp of Object.values(state?.companions || {})) {
+            if (comp?.name && comp?.raceName) {
+                ensureDraft(comp.raceId, comp.raceName, comp.name, comp.raceHistory?.[comp.raceId]?.kind || 'base');
+            }
+        }
+
+        if (state && stateMutated) {
+            commitMutation(state, settings, chatId, 'hydrate_race_on_open', { skipRegistrySync: true });
+        } else if (registryMutated) {
+            try { saveSettingsFn(); } catch (_) { /* non-fatal */ }
+        }
+    };
+
     const onClick = (event) => {
         if (event.target === overlay) {
             closeClassCodexModal();
@@ -3970,7 +4081,13 @@ export function openClassCodexModal(deps = {}) {
         if (!actionEl || !overlay.contains(actionEl)) return;
         event.preventDefault();
         event.stopPropagation();
-        void handleAction(actionEl);
+        void handleAction(actionEl).catch((err) => {
+            console.error('[RPG Tracker] Class Codex action failed:', err);
+            uiState.busy = false;
+            uiState.busyMessage = '';
+            uiState.statusMessage = `Action failed: ${err?.message || 'Unexpected error'}`;
+            renderModal();
+        });
     };
 
     const onChange = (event) => {
@@ -4018,6 +4135,7 @@ export function openClassCodexModal(deps = {}) {
     _activeKeydownHandler = onKeydown;
     _activeModalSession = { overlay, onClick, onChange, renderModal };
 
+    hydrateCodexRacesOnOpen();
     renderModal();
     return overlay;
 }

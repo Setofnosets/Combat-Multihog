@@ -12,6 +12,7 @@ import {
 import { parseClassSystemAnnotations } from '../src/features/class-system/class-system-annotations.js';
 import {
     createEmptyClassSystemState,
+    getClassSystemState,
 } from '../src/features/class-system/class-system-store.js';
 import {
     applyClassSystemAnnotations,
@@ -30,9 +31,12 @@ import {
     compileTransformationFormWithAgent,
     evolveCharacterRace,
     extractPartySpeciesFromMemo,
+    extractPcSpeciesFromContext,
     extractSpeciesFromMemo,
+    extractSpeciesFromPlayerCardBio,
     reclaimCharacterRace,
     recordLineageHook,
+    registerRaceDraftInRegistry,
     setActiveTransformationForm,
     setCharacterRace,
     setLineageAmbition,
@@ -40,7 +44,13 @@ import {
     upsertEvolutionOption,
     upsertTransformationOption,
 } from '../src/features/class-system/class-system-races.js';
-import { buildClassCodexMarkup } from '../src/features/class-system/class-system-ui.js';
+import {
+    buildClassCodexMarkup,
+    closeClassCodexModal,
+    openClassCodexModal,
+} from '../src/features/class-system/class-system-ui.js';
+import { buildModulesInstructionText } from '../memo-processor.js';
+import { DEFAULT_STOCK_PROMPTS } from '../constants.js';
 import {
     createEmptySkillRegistry,
     findSkillForm,
@@ -1018,5 +1028,460 @@ describe('7. Codex 3-Tab UI Markup', () => {
         expect(html).toContain('Additive Aspect');
         expect(html).toContain('Werewolf Form');
         expect(html).toContain('Full-Shift');
+    });
+});
+
+// ---------------------------------------------------------------------------
+// 8. Extended Species Extractors, Draft Registration & Opt-In Memo Rules
+// ---------------------------------------------------------------------------
+
+describe('8. Extended Species Extractors, Draft Registration & Opt-In Memo Rules', () => {
+    it('extractSpeciesFromMemo handles bold labels, inline fields, hyphenated multi-part headers, [CLASS_SYSTEM] fallback, and rejects single-segment class headers', () => {
+        expect(extractSpeciesFromMemo('[CHARACTER]\n**Species:** High Elf\nAria (Paladin): 24/24 HP\n[/CHARACTER]')).toBe('High Elf');
+        expect(extractSpeciesFromMemo('[CHARACTER]\nAria (Paladin) | Race: Tiefling | Level 2\n[/CHARACTER]')).toBe('Tiefling');
+        expect(extractSpeciesFromMemo('[CHARACTER]\nKorgath (Half-Elf - Paladin): 24/24 HP\n[/CHARACTER]')).toBe('Half-Elf');
+        expect(extractSpeciesFromMemo('[CHARACTER]\nLyra (Silver Elf · Cleric): 20/20 HP\n[/CHARACTER]')).toBe('Silver Elf');
+        expect(extractSpeciesFromMemo('[CHARACTER]\nAria (Paladin): 24/24 HP\n[/CHARACTER]\n[CLASS_SYSTEM]\nRace: ((BADGE)) Dragonkin (Awakened)\n[/CLASS_SYSTEM]')).toBe('Dragonkin');
+        expect(extractSpeciesFromMemo('[CHARACTER]\nAria (Paladin): 24/24 HP\n[/CHARACTER]')).toBe('');
+    });
+
+    it('extractSpeciesFromPlayerCardBio and extractPcSpeciesFromContext safely extract species without leaking vague prose sentences', () => {
+        expect(extractSpeciesFromPlayerCardBio('Species:\nHigh Elf, Female\n\nBody:\nTall and slender.')).toBe('High Elf');
+        expect(extractSpeciesFromPlayerCardBio('Species: High Elf woman\nBody: Slender.')).toBe('High Elf');
+        expect(extractSpeciesFromPlayerCardBio('Species:\nAria is a lithe High Elf woman with silver hair and emerald eyes.\n\nBody:\nSlender.')).toBe('High Elf');
+        expect(extractSpeciesFromPlayerCardBio('Species:\nFemale\n\nBody:\nTall.')).toBe('');
+        expect(extractSpeciesFromPlayerCardBio('Species:\nShe grew up in a quiet port city far from home and learned many trades.')).toBe('');
+
+        const settings = {
+            chatStates: {
+                'chat-bio': {
+                    playerCharacter: {
+                        bio: 'Species:\nAria is a lithe Moon Elf maiden raised in the astral spires.\n\nBody:\nGraceful.',
+                    },
+                },
+            },
+        };
+        const memoWithoutSpecies = '[CHARACTER]\nAria (Paladin): 24/24 HP\n[/CHARACTER]';
+        expect(extractPcSpeciesFromContext(memoWithoutSpecies, settings, 'chat-bio')).toBe('Moon Elf');
+        expect(extractPcSpeciesFromContext('[CHARACTER]\nAria (Paladin): 24/24 HP\nSpecies: Tiefling\n[/CHARACTER]', settings, 'chat-bio')).toBe('Tiefling');
+    });
+
+    it('registerRaceDraftInRegistry and syncClassLoadoutToRegistry add Draft entries without downgrading compiled Race Cards', () => {
+        const settings = makeSettings();
+        const registry = settings.skillRegistry;
+
+        const draft = registerRaceDraftInRegistry(settings, 'high-elf', 'High Elf', {
+            ownerName: 'Aria',
+            source: 'memo',
+        });
+        expect(draft).toBeTruthy();
+        expect(draft.compiled).toBe(false);
+        expect(draft.owners).toEqual([{ type: 'character', name: 'Aria' }]);
+
+        upsertSkillRace(registry, { ...makeRaceCard('High Elf'), brief: 'Canonical arcane lineage.' }, { force: true });
+        const afterDraftAttempt = registerRaceDraftInRegistry(settings, 'high-elf', 'High Elf', {
+            ownerName: 'Lyra',
+            source: 'memo',
+        });
+        expect(afterDraftAttempt.compiled).toBe(true);
+        expect(afterDraftAttempt.brief).toBe('Canonical arcane lineage.');
+        expect(afterDraftAttempt.owners).toEqual(
+            expect.arrayContaining([
+                { type: 'character', name: 'Aria' },
+                { type: 'character', name: 'Lyra' },
+            ]),
+        );
+
+        const state = createEmptyClassSystemState('chat-draft-sync', 'Paladin');
+        setCharacterRace(state, 'Dragonkin', registry);
+        syncClassLoadoutToRegistry(settings, state, 'Kael', { racesEnabled: true });
+        const dragonkinDraft = findSkillRace(registry, 'Dragonkin');
+        expect(dragonkinDraft).toBeTruthy();
+        expect(dragonkinDraft.compiled).toBe(false);
+        expect(dragonkinDraft.owners).toEqual([{ type: 'character', name: 'Kael' }]);
+    });
+
+    it('buildModulesInstructionText appends opt-in RACE REGISTRY hint only when both classSystemEnabled and classSystemRacesEnabled are true', () => {
+        const baseSettings = {
+            modules: { character: true, party: true },
+            stockPrompts: { ...DEFAULT_STOCK_PROMPTS },
+            classSystemEnabled: true,
+            classSystemRacesEnabled: false,
+        };
+        const withoutRaces = buildModulesInstructionText(baseSettings);
+        expect(withoutRaces).not.toContain('RACE REGISTRY:');
+
+        const classDisabledWithRaces = buildModulesInstructionText({
+            ...baseSettings,
+            classSystemEnabled: false,
+            classSystemRacesEnabled: true,
+        });
+        expect(classDisabledWithRaces).not.toContain('RACE REGISTRY:');
+
+        const withRaces = buildModulesInstructionText({
+            ...baseSettings,
+            classSystemEnabled: true,
+            classSystemRacesEnabled: true,
+        });
+        expect(withRaces).toContain('RACE REGISTRY: Include a concise `Species: <RaceName>` line in [CHARACTER]');
+        expect(withRaces).toContain('RACE REGISTRY: When a party member\'s species/race is established');
+    });
+});
+
+// ---------------------------------------------------------------------------
+// 9. Interactive Class Codex Modal: Set Race, Assign Race, Delete & Auto-Seed
+// ---------------------------------------------------------------------------
+
+function createCodexDomHarness() {
+    const docListeners = new Map();
+
+    const decodeEntities = (str) => String(str || '')
+        .replace(/&quot;/g, '"')
+        .replace(/&#39;/g, "'")
+        .replace(/&lt;/g, '<')
+        .replace(/&gt;/g, '>')
+        .replace(/&amp;/g, '&');
+
+    const toDatasetKey = (attrName) => attrName
+        .slice(5)
+        .replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+
+    const VOID_TAGS = new Set(['input', 'br', 'hr', 'img', 'meta', 'link']);
+
+    class MockElement {
+        constructor(tagName = 'div') {
+            this.tagName = String(tagName || 'div').toLowerCase();
+            this.id = '';
+            this.className = '';
+            this.style = {};
+            this.dataset = {};
+            this.attributes = {};
+            this.children = [];
+            this.parentNode = null;
+            this.value = '';
+            this.checked = false;
+            this.textContent = '';
+            this.listeners = new Map();
+            this._innerHTML = '';
+        }
+
+        get innerHTML() {
+            return this._innerHTML;
+        }
+
+        set innerHTML(html) {
+            this._innerHTML = String(html || '');
+            this.children = [];
+            const stack = [this];
+            const tokenRx = /<!--[\s\S]*?-->|<\/?([a-zA-Z0-9-]+)([^>]*)>|([^<]+)/g;
+            let m;
+            while ((m = tokenRx.exec(this._innerHTML))) {
+                if (m[0].startsWith('<!--')) continue;
+                if (m[1]) {
+                    const isClose = m[0].startsWith('</');
+                    const tag = m[1].toLowerCase();
+                    if (isClose) {
+                        if (stack.length > 1) stack.pop();
+                        continue;
+                    }
+                    const rawAttrs = m[2] || '';
+                    const selfClosing = rawAttrs.endsWith('/') || VOID_TAGS.has(tag);
+                    const node = new MockElement(tag);
+                    const attrRx = /([a-zA-Z0-9:-]+)(?:=(?:"([^"]*)"|'([^']*)'|([^\s"'>]+)))?/g;
+                    let am;
+                    while ((am = attrRx.exec(rawAttrs))) {
+                        const aName = am[1];
+                        const aVal = decodeEntities(am[2] ?? am[3] ?? am[4] ?? '');
+                        node.attributes[aName] = aVal;
+                        if (aName === 'id') node.id = aVal;
+                        else if (aName === 'class') node.className = aVal;
+                        else if (aName === 'value') node.value = aVal;
+                        else if (aName === 'checked') node.checked = true;
+                        else if (aName.startsWith('data-')) {
+                            node.dataset[toDatasetKey(aName)] = aVal;
+                        }
+                    }
+                    stack[stack.length - 1].appendChild(node);
+                    if (!selfClosing) stack.push(node);
+                } else if (m[3]) {
+                    const parent = stack[stack.length - 1];
+                    parent.textContent += decodeEntities(m[3]);
+                }
+            }
+        }
+
+        appendChild(child) {
+            child.parentNode = this;
+            this.children.push(child);
+            return child;
+        }
+
+        remove() {
+            if (!this.parentNode) return;
+            this.parentNode.children = this.parentNode.children.filter(c => c !== this);
+            this.parentNode = null;
+        }
+
+        contains(node) {
+            let cur = node;
+            while (cur) {
+                if (cur === this) return true;
+                cur = cur.parentNode;
+            }
+            return false;
+        }
+
+        matches(selector) {
+            const raw = String(selector || '').trim();
+            const clauses = [...raw.matchAll(/\[([a-zA-Z0-9-]+)(?:="([^"]*)")?\]/g)];
+            if (!clauses.length || clauses.map(c => c[0]).join('') !== raw) return false;
+            return clauses.every(([, attr, val]) => (
+                (attr in this.attributes) && (val === undefined || this.attributes[attr] === val)
+            ));
+        }
+
+        closest(selector) {
+            let cur = this;
+            while (cur) {
+                if (cur.matches(selector)) return cur;
+                cur = cur.parentNode;
+            }
+            return null;
+        }
+
+        querySelectorAll(selector) {
+            const out = [];
+            const visit = (node) => {
+                for (const child of node.children) {
+                    if (child.matches(selector)) out.push(child);
+                    visit(child);
+                }
+            };
+            visit(this);
+            return out;
+        }
+
+        querySelector(selector) {
+            return this.querySelectorAll(selector)[0] || null;
+        }
+
+        addEventListener(type, fn) {
+            if (!this.listeners.has(type)) this.listeners.set(type, new Set());
+            this.listeners.get(type).add(fn);
+        }
+
+        removeEventListener(type, fn) {
+            this.listeners.get(type)?.delete(fn);
+        }
+
+        dispatchEvent(event) {
+            let cur = event.target || this;
+            while (cur) {
+                const handlers = cur.listeners?.get(event.type);
+                if (handlers) {
+                    for (const fn of [...handlers]) fn(event);
+                }
+                if (event._stopped) break;
+                cur = cur.parentNode;
+            }
+            return true;
+        }
+    }
+
+    const head = new MockElement('head');
+    const body = new MockElement('body');
+    const findById = (node, id) => {
+        if (node.id === id) return node;
+        for (const child of node.children) {
+            const hit = findById(child, id);
+            if (hit) return hit;
+        }
+        return null;
+    };
+
+    const mockDocument = {
+        head,
+        body,
+        createElement: (tag) => new MockElement(tag),
+        getElementById: (id) => findById(head, id) || findById(body, id),
+        addEventListener: (type, fn) => {
+            if (!docListeners.has(type)) docListeners.set(type, new Set());
+            docListeners.get(type).add(fn);
+        },
+        removeEventListener: (type, fn) => {
+            docListeners.get(type)?.delete(fn);
+        },
+        dispatchEvent: (event) => {
+            const handlers = docListeners.get(event.type);
+            if (handlers) {
+                for (const fn of [...handlers]) fn(event);
+            }
+            return true;
+        },
+    };
+
+    const click = async (el) => {
+        el.dispatchEvent({
+            type: 'click',
+            target: el,
+            preventDefault() {},
+            stopPropagation() { this._stopped = true; },
+        });
+        await Promise.resolve();
+        await Promise.resolve();
+        await new Promise(r => setTimeout(r, 0));
+    };
+
+    return { mockDocument, click };
+}
+
+describe('9. Interactive Class Codex Modal: Set Race, Assign Race, Delete & Auto-Seed', () => {
+    beforeEach(() => {
+        sendStateRequest.mockReset();
+        sendStateRequest.mockRejectedValue(new Error('offline in test'));
+    });
+
+    it('Set Race works immediately as Draft without LLM, updates [CLASS_SYSTEM] and Race Encyclopedia, and Assign Race & Delete work cleanly', async () => {
+        const prevDoc = globalThis.document;
+        const { mockDocument, click } = createCodexDomHarness();
+        globalThis.document = mockDocument;
+
+        try {
+            const settings = makeSettings({
+                currentMemo: '[CHARACTER]\nAria (Paladin): 24/24 HP\n[/CHARACTER]\n[ABILITIES]\n[/ABILITIES]',
+            });
+            const saveSettingsMock = vi.fn();
+            const overlay = openClassCodexModal({
+                getSettings: () => settings,
+                saveSettings: saveSettingsMock,
+                getChatId: () => 'chat-codex-set-race',
+                getCurrentMemo: () => settings.currentMemo,
+                setCurrentMemo: (m) => { settings.currentMemo = m; },
+            });
+
+            // Switch to Lineage & Forms tab
+            await click(overlay.querySelector('[data-cs-action="select-main-tab"][data-tab="lineage"]'));
+            const input = overlay.querySelector('[data-cs-input="set-race-input"]');
+            expect(input).toBeTruthy();
+            input.value = 'High Elf';
+
+            // Click Set Race — must not throw and must not invoke LLM compilation
+            await click(overlay.querySelector('[data-cs-action="set-race"]'));
+
+            expect(sendStateRequest).not.toHaveBeenCalled();
+            const savedState = getClassSystemState(settings, 'chat-codex-set-race');
+            expect(savedState.raceId).toBe('high-elf');
+            expect(savedState.raceName).toBe('High Elf');
+
+            const draftEntry = findSkillRace(settings.skillRegistry, 'High Elf');
+            expect(draftEntry).toBeTruthy();
+            expect(draftEntry.compiled).toBe(false);
+            expect(draftEntry.owners).toEqual(expect.arrayContaining([{ type: 'character', name: 'Aria' }]));
+
+            expect(settings.currentMemo).toContain('Race: ((BADGE)) High Elf');
+            expect(overlay.innerHTML).toContain('Draft');
+            expect(overlay.innerHTML).toContain('Race Card not compiled yet.');
+
+            // Switch to Race Encyclopedia tab and confirm High Elf Draft + Active on Aria are rendered
+            await click(overlay.querySelector('[data-cs-action="select-main-tab"][data-tab="encyclopedia"]'));
+            expect(overlay.innerHTML).toContain('Registered Races (1)');
+            expect(overlay.innerHTML).toContain('High Elf');
+            expect(overlay.innerHTML).toContain('Active on:</strong> Aria');
+
+            // Seed a second race in Encyclopedia and assign it cleanly via encyc-assign-race
+            upsertSkillRace(settings.skillRegistry, { id: 'dragonkin', name: 'Dragonkin', compiled: false, owners: [] });
+            await click(overlay.querySelector('[data-cs-action="select-main-tab"][data-tab="lineage"]'));
+            await click(overlay.querySelector('[data-cs-action="select-main-tab"][data-tab="encyclopedia"]'));
+
+            const assignBtn = overlay.querySelector('[data-cs-action="encyc-assign-race"][data-race-id="dragonkin"]');
+            expect(assignBtn).toBeTruthy();
+            await click(assignBtn);
+
+            expect(sendStateRequest).not.toHaveBeenCalled();
+            expect(getClassSystemState(settings, 'chat-codex-set-race').raceName).toBe('Dragonkin');
+            expect(findSkillRace(settings.skillRegistry, 'Dragonkin').owners).toEqual(
+                expect.arrayContaining([{ type: 'character', name: 'Aria' }]),
+            );
+
+            // Delete High Elf from Race Encyclopedia — must stay deleted across re-renders
+            const deleteBtn = overlay.querySelector('[data-cs-action="encyc-delete-race"][data-race-id="high-elf"]');
+            expect(deleteBtn).toBeTruthy();
+            await click(deleteBtn);
+
+            expect(findSkillRace(settings.skillRegistry, 'High Elf')).toBeNull();
+            await click(overlay.querySelector('[data-cs-action="select-main-tab"][data-tab="lineage"]'));
+            await click(overlay.querySelector('[data-cs-action="select-main-tab"][data-tab="encyclopedia"]'));
+            expect(findSkillRace(settings.skillRegistry, 'High Elf')).toBeNull();
+        } finally {
+            closeClassCodexModal();
+            if (prevDoc === undefined) delete globalThis.document;
+            else globalThis.document = prevDoc;
+        }
+    });
+
+    it('openClassCodexModal hydrates missing player race from [CHARACTER] and Player Card bio into Active Race and Race Encyclopedia Draft without calling LLM', async () => {
+        const prevDoc = globalThis.document;
+        const { mockDocument, click } = createCodexDomHarness();
+        globalThis.document = mockDocument;
+
+        try {
+            // Case A: Race specified in [CHARACTER]
+            const settingsA = makeSettings({
+                currentMemo: '[CHARACTER]\nAria (Paladin): 24/24 HP\nSpecies: Moon Elf\n[/CHARACTER]\n[ABILITIES]\n[/ABILITIES]',
+            });
+            const overlayA = openClassCodexModal({
+                getSettings: () => settingsA,
+                saveSettings: vi.fn(),
+                getChatId: () => 'chat-open-memo',
+                getCurrentMemo: () => settingsA.currentMemo,
+                setCurrentMemo: (m) => { settingsA.currentMemo = m; },
+            });
+
+            expect(sendStateRequest).not.toHaveBeenCalled();
+            expect(getClassSystemState(settingsA, 'chat-open-memo')?.raceName).toBe('Moon Elf');
+            const memoDraft = findSkillRace(settingsA.skillRegistry, 'Moon Elf');
+            expect(memoDraft).toBeTruthy();
+            expect(memoDraft.compiled).toBe(false);
+            expect(memoDraft.owners).toEqual([{ type: 'character', name: 'Aria' }]);
+
+            await click(overlayA.querySelector('[data-cs-action="select-main-tab"][data-tab="lineage"]'));
+            expect(overlayA.innerHTML).toContain('Moon Elf');
+            expect(overlayA.innerHTML).toContain('Race Card not compiled yet.');
+            closeClassCodexModal();
+
+            // Case B: [CHARACTER] lacks Species, Player Card bio supplies Species prose
+            const settingsB = makeSettings({
+                currentMemo: '[CHARACTER]\nKael (Ranger): 22/22 HP\n[/CHARACTER]\n[ABILITIES]\n[/ABILITIES]',
+                chatStates: {
+                    'chat-open-bio': {
+                        playerCharacter: {
+                            bio: 'Species:\nKael is a proud Tiefling ranger with obsidian horns.\n\nBody:\nLean.',
+                        },
+                    },
+                },
+            });
+            const overlayB = openClassCodexModal({
+                getSettings: () => settingsB,
+                saveSettings: vi.fn(),
+                getChatId: () => 'chat-open-bio',
+                getCurrentMemo: () => settingsB.currentMemo,
+                setCurrentMemo: (m) => { settingsB.currentMemo = m; },
+            });
+
+            expect(sendStateRequest).not.toHaveBeenCalled();
+            expect(getClassSystemState(settingsB, 'chat-open-bio')?.raceName).toBe('Tiefling');
+            const bioDraft = findSkillRace(settingsB.skillRegistry, 'Tiefling');
+            expect(bioDraft).toBeTruthy();
+            expect(bioDraft.compiled).toBe(false);
+            expect(bioDraft.owners).toEqual([{ type: 'character', name: 'Kael' }]);
+
+            await click(overlayB.querySelector('[data-cs-action="select-main-tab"][data-tab="encyclopedia"]'));
+            expect(overlayB.innerHTML).toContain('Tiefling');
+            expect(overlayB.innerHTML).toContain('Active on:</strong> Kael');
+        } finally {
+            closeClassCodexModal();
+            if (prevDoc === undefined) delete globalThis.document;
+            else globalThis.document = prevDoc;
+        }
     });
 });

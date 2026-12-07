@@ -37,6 +37,7 @@ import {
     applyRaceSystemAnnotation,
     computeCharacterRaceAndFormLoadout,
     evaluateLineageAmbitionStatus,
+    registerRaceDraftInRegistry,
 } from './class-system-races.js';
 
 const RACE_ANNOTATION_TYPES = new Set([
@@ -2607,12 +2608,21 @@ export function computeActiveClassLoadout(state, registry, options = {}) {
  */
 export function syncClassLoadoutToRegistry(settings, state, ownerName = 'Player', options = {}) {
     const registry = ensureSkillRegistry(settings);
+    const racesEnabled = options.racesEnabled ?? (settings?.classSystemRacesEnabled === true);
     const loadout = computeActiveClassLoadout(state, registry, {
         level: options.level,
-        racesEnabled: options.racesEnabled ?? (settings?.classSystemRacesEnabled === true),
+        racesEnabled,
     });
     const cleanOwner = cleanStr(ownerName, 80) || 'Player';
     const ownerKey = normalizeSkillKey(cleanOwner);
+
+    if (racesEnabled && state?.raceName) {
+        registerRaceDraftInRegistry(registry, state.raceId, state.raceName, {
+            ownerName: cleanOwner,
+            kind: state.raceHistory?.[state.raceId]?.kind || 'base',
+            source: options.raceSource || 'memo',
+        });
+    }
 
     let synced = 0;
     for (const skill of loadout.allSkills) {
