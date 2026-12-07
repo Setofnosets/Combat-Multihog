@@ -5,9 +5,12 @@
  */
 
 import {
+    CLASS_AMBITION_MAX_GENERAL_HOOKS,
+    CLASS_AMBITION_MAX_HOOKS_PER_STEP,
     CLASS_KINDS,
     CLASS_SYSTEM_BY_CHAT_KEY,
     CLASS_SYSTEM_MAX_APPLIED_KEYS,
+    CLASS_SYSTEM_MAX_COMPANIONS,
     CLASS_SYSTEM_MAX_RECENT_EVENTS,
     CLASS_SYSTEM_MAX_SNAPSHOTS,
     CLASS_SYSTEM_VERSION,
@@ -21,6 +24,8 @@ const CLASS_KIND_SET = new Set(CLASS_KINDS);
 const ROSTER_STATUS_SET = new Set(['available', 'ready', 'locked', 'formed', 'lost']);
 const AMBITION_STATUS_SET = new Set(['active', 'ready', 'blocked']);
 const AMBITION_KIND_SET = new Set(['promotion', 'hybrid', 'discoverable', 'reclaim', 'custom']);
+const HOOK_STATUS_SET = new Set(['active', 'resolved', 'closed']);
+const COMPANION_ROLE_SET = new Set(['party', 'benched', 'npc']);
 
 function cloneJson(value) {
     try { return JSON.parse(JSON.stringify(value)); } catch (_) { return value; }
@@ -168,6 +173,87 @@ function normalizeRosterBuckets(rawRoster, activeClassId = '', activeClassName =
     return out;
 }
 
+export function normalizeAmbitionHook(raw, index = 0) {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const summary = cleanStr(raw.summary || raw.text, 240);
+    if (!summary) return null;
+    const id = cleanStr(raw.id, 60) || cleanStr(`hook-${index + 1}`, 60);
+    const statusRaw = cleanStr(raw.status, 20).toLowerCase();
+    return {
+        id,
+        summary,
+        status: HOOK_STATUS_SET.has(statusRaw) ? statusRaw : 'active',
+        plantedAt: clampInt(raw.plantedAt, 0, Number.MAX_SAFE_INTEGER, 0),
+        updatedAt: clampInt(raw.updatedAt, 0, Number.MAX_SAFE_INTEGER, 0),
+        closedReason: cleanStr(raw.closedReason, 200),
+    };
+}
+
+function normalizeAmbitionHookList(rawHooks, maxTotal) {
+    if (!Array.isArray(rawHooks)) return [];
+    const deduped = [];
+    const byId = new Map();
+    const bySummary = new Map();
+
+    for (let i = 0; i < rawHooks.length; i += 1) {
+        const hook = normalizeAmbitionHook(rawHooks[i], i);
+        if (!hook) continue;
+        const idKey = hook.id.toLowerCase();
+        const summaryKey = hook.summary.toLowerCase();
+        const existingIdx = byId.has(idKey)
+            ? byId.get(idKey)
+            : (bySummary.has(summaryKey) ? bySummary.get(summaryKey) : -1);
+
+        if (existingIdx >= 0) {
+            const prev = deduped[existingIdx];
+            const prevTime = Math.max(prev.updatedAt || 0, prev.plantedAt || 0);
+            const nextTime = Math.max(hook.updatedAt || 0, hook.plantedAt || 0);
+            if (nextTime > prevTime || (nextTime === prevTime && hook.status !== 'active' && prev.status === 'active')) {
+                deduped[existingIdx] = hook;
+                byId.set(hook.id.toLowerCase(), existingIdx);
+                bySummary.set(hook.summary.toLowerCase(), existingIdx);
+            }
+            continue;
+        }
+
+        const idx = deduped.length;
+        deduped.push(hook);
+        byId.set(idKey, idx);
+        bySummary.set(summaryKey, idx);
+    }
+
+    if (deduped.length <= maxTotal) return deduped;
+
+    const indexed = deduped.map((hook, idx) => ({
+        hook,
+        idx,
+        recency: Math.max(hook.updatedAt || 0, hook.plantedAt || 0),
+    }));
+    const active = indexed.filter(entry => entry.hook.status === 'active');
+    const closed = indexed.filter(entry => entry.hook.status !== 'active');
+
+    const byRecencyDesc = (a, b) => (b.recency - a.recency) || (b.idx - a.idx);
+    const kept = new Set();
+
+    if (active.length >= maxTotal) {
+        active.sort(byRecencyDesc);
+        for (const entry of active.slice(0, maxTotal)) {
+            kept.add(entry.idx);
+        }
+    } else {
+        for (const entry of active) {
+            kept.add(entry.idx);
+        }
+        const remaining = maxTotal - active.length;
+        closed.sort(byRecencyDesc);
+        for (const entry of closed.slice(0, remaining)) {
+            kept.add(entry.idx);
+        }
+    }
+
+    return deduped.filter((_, idx) => kept.has(idx));
+}
+
 function normalizeAmbitionStep(raw, index = 0) {
     if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
     const label = cleanStr(raw.label, 240);
@@ -183,6 +269,7 @@ function normalizeAmbitionStep(raw, index = 0) {
         done: raw.done === true,
         rule,
         completedNote: cleanStr(raw.completedNote, 200),
+        hooks: normalizeAmbitionHookList(raw.hooks, CLASS_AMBITION_MAX_HOOKS_PER_STEP * 3),
     };
 }
 
@@ -201,6 +288,7 @@ function normalizeAmbition(raw) {
         targetClassId: slugifySkill(raw.targetClassId || targetName, 'class'),
         kind: AMBITION_KIND_SET.has(kindRaw) ? kindRaw : 'custom',
         steps,
+        hooks: normalizeAmbitionHookList(raw.hooks, CLASS_AMBITION_MAX_GENERAL_HOOKS * 3),
         status: AMBITION_STATUS_SET.has(statusRaw) ? statusRaw : 'active',
         blockedReason: cleanStr(raw.blockedReason, 240),
         setAt: clampInt(raw.setAt, 0, Number.MAX_SAFE_INTEGER, 0),
@@ -230,6 +318,128 @@ function stripSnapshotsForClone(state) {
         delete copy.snapshots;
     }
     return copy;
+}
+
+/**
+ * Create a clean companion or NPC class tracking state object.
+ * @param {string} [name]
+ * @param {string} [initialClassName]
+ * @param {'party'|'benched'|'npc'} [role]
+ * @returns {object}
+ */
+export function createEmptyCompanionClassState(name = '', initialClassName = '', role = 'party') {
+    const now = Date.now();
+    const cleanName = cleanStr(name, 80);
+    const id = slugifySkill(cleanName, '');
+    const rawClassName = cleanStr(initialClassName, 80);
+    const cleanClassName = sanitizeClassDisplayName(rawClassName, 80) || rawClassName;
+    const classId = cleanClassName ? slugifySkill(cleanClassName, 'class') : '';
+    const history = {};
+    if (classId) {
+        history[classId] = {
+            classId,
+            name: cleanClassName,
+            mastery: 0,
+            mastered: false,
+            masteredAt: 0,
+            capstoneUnlocked: false,
+            suppressed: false,
+            suppressedBy: '',
+            reclaimLocked: false,
+            reclaimSealedBy: '',
+            reclaimReason: '',
+            reclaimUnlocked: false,
+            kind: 'base',
+            lastActiveAt: now,
+        };
+    }
+    const roleRaw = cleanStr(role, 20).toLowerCase();
+    return {
+        id,
+        name: cleanName,
+        role: COMPANION_ROLE_SET.has(roleRaw) ? roleRaw : 'party',
+        paused: false,
+        activeClassId: classId,
+        activeClassName: cleanClassName,
+        mastery: 0,
+        tier: 'novice',
+        capstonePending: false,
+        history,
+        roster: { promotions: [], hybrids: [], discoverables: [] },
+        ambition: null,
+        forcedArc: null,
+        recentEvents: [],
+        lastSeenAt: now,
+        updatedAt: now,
+    };
+}
+
+/**
+ * Normalize an arbitrary saved/serialized companion or NPC class tracking state.
+ * Returns `null` if no valid `id` or `name` can be resolved.
+ * @param {any} raw
+ * @param {string} [fallbackId]
+ * @returns {object|null}
+ */
+export function normalizeCompanionClassState(raw, fallbackId = '') {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const name = cleanStr(raw.name, 80);
+    const id = slugifySkill(raw.id || fallbackId || name, '');
+    if (!id || !name) return null;
+
+    const roleRaw = cleanStr(raw.role, 20).toLowerCase();
+    const role = COMPANION_ROLE_SET.has(roleRaw) ? roleRaw : 'party';
+    const rawActiveName = cleanStr(raw.activeClassName, 80);
+    const activeClassName = sanitizeClassDisplayName(rawActiveName, 80) || rawActiveName;
+    const activeClassId = slugifySkill(raw.activeClassId || activeClassName, '');
+    const mastery = clampInt(raw.mastery, 0, 100, 0);
+    const tier = getMasteryTier(mastery).id;
+
+    const history = {};
+    if (raw.history && typeof raw.history === 'object' && !Array.isArray(raw.history)) {
+        for (const [key, entry] of Object.entries(raw.history)) {
+            const normalized = normalizeHistoryEntry(entry, key);
+            if (normalized) history[normalized.classId] = normalized;
+        }
+    }
+    if (activeClassId && !history[activeClassId]) {
+        history[activeClassId] = normalizeHistoryEntry({
+            classId: activeClassId,
+            name: activeClassName || activeClassId,
+            mastery,
+            mastered: mastery >= 100,
+            capstoneUnlocked: mastery >= 100,
+        }, activeClassId);
+    }
+
+    const rawRoster = raw.roster && typeof raw.roster === 'object' ? raw.roster : {};
+    const roster = normalizeRosterBuckets(rawRoster, activeClassId, activeClassName || history[activeClassId]?.name || '');
+
+    const recentEvents = Array.isArray(raw.recentEvents)
+        ? raw.recentEvents
+            .filter(ev => ev && typeof ev === 'object')
+            .slice(-CLASS_SYSTEM_MAX_RECENT_EVENTS)
+            .map(ev => cloneJson(ev))
+        : [];
+
+    return {
+        id,
+        name,
+        role,
+        paused: raw.paused === true,
+        activeClassId,
+        activeClassName: activeClassName || history[activeClassId]?.name || '',
+        mastery,
+        tier,
+        capstonePending: false,
+        history,
+        roster,
+        ambition: normalizeAmbition(raw.ambition),
+        forcedArc: normalizeForcedArc(raw.forcedArc),
+        recentEvents,
+        lastSeenAt: clampInt(raw.lastSeenAt, 0, Number.MAX_SAFE_INTEGER, 0),
+        updatedAt: clampInt(raw.updatedAt, 0, Number.MAX_SAFE_INTEGER, 0),
+    };
 }
 
 /**
@@ -278,6 +488,7 @@ export function createEmptyClassSystemState(chatId = '', initialClassName = '') 
         },
         ambition: null,
         forcedArc: null,
+        companions: {},
         appliedMessageKeys: [],
         snapshots: [],
         recentEvents: [],
@@ -323,6 +534,34 @@ export function normalizeClassSystemState(raw, chatId = '') {
     const rawRoster = raw.roster && typeof raw.roster === 'object' ? raw.roster : {};
     const roster = normalizeRosterBuckets(rawRoster, activeClassId, activeClassName || history[activeClassId]?.name || '');
 
+    const companionById = new Map();
+    if (raw.companions && typeof raw.companions === 'object' && !Array.isArray(raw.companions)) {
+        for (const [key, entry] of Object.entries(raw.companions)) {
+            const normalized = normalizeCompanionClassState(entry, key);
+            if (!normalized) continue;
+            const existing = companionById.get(normalized.id);
+            if (!existing || normalized.updatedAt >= existing.updatedAt) {
+                companionById.set(normalized.id, normalized);
+            }
+        }
+    }
+    let companionEntries = Array.from(companionById.values());
+    if (companionEntries.length > CLASS_SYSTEM_MAX_COMPANIONS) {
+        companionEntries.sort((a, b) => {
+            const aParty = a.role === 'party' ? 1 : 0;
+            const bParty = b.role === 'party' ? 1 : 0;
+            if (aParty !== bParty) return bParty - aParty;
+            const updatedDiff = (b.updatedAt || 0) - (a.updatedAt || 0);
+            if (updatedDiff !== 0) return updatedDiff;
+            return (b.lastSeenAt || 0) - (a.lastSeenAt || 0);
+        });
+        companionEntries = companionEntries.slice(0, CLASS_SYSTEM_MAX_COMPANIONS);
+    }
+    const companions = {};
+    for (const entry of companionEntries) {
+        companions[entry.id] = entry;
+    }
+
     const appliedMessageKeys = Array.isArray(raw.appliedMessageKeys)
         ? [...new Set(raw.appliedMessageKeys.map(k => cleanStr(k, 120)).filter(Boolean))]
             .slice(-CLASS_SYSTEM_MAX_APPLIED_KEYS)
@@ -359,6 +598,7 @@ export function normalizeClassSystemState(raw, chatId = '') {
         roster,
         ambition: normalizeAmbition(raw.ambition),
         forcedArc: normalizeForcedArc(raw.forcedArc),
+        companions,
         appliedMessageKeys,
         snapshots,
         recentEvents,

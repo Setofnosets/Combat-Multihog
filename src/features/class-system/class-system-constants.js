@@ -11,6 +11,10 @@ export const CLASS_SYSTEM_BY_CHAT_KEY = 'classSystemByChat';
 export const CLASS_SYSTEM_MAX_SNAPSHOTS = 20;
 export const CLASS_SYSTEM_MAX_APPLIED_KEYS = 50;
 export const CLASS_SYSTEM_MAX_RECENT_EVENTS = 24;
+export const CLASS_AMBITION_MAX_HOOKS_PER_STEP = 3;
+export const CLASS_AMBITION_MAX_GENERAL_HOOKS = 4;
+export const CLASS_SYSTEM_MAX_COMPANIONS = 24;
+export const CLASS_SYSTEM_MAX_NPC_CONTEXT = 6;
 
 export const CLASS_KINDS = Object.freeze([
     'base',

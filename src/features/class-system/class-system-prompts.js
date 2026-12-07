@@ -7,8 +7,13 @@
  * `settings.lewdCombatEnabled`.
  */
 
-import { getMasteryTier } from './class-system-constants.js';
+import * as classSystemConstants from './class-system-constants.js';
 import { findSkillClass, slugifySkill } from '../skill-registry/skill-registry.js';
+
+const { getMasteryTier } = classSystemConstants;
+const CLASS_SYSTEM_MAX_NPC_CONTEXT = Number(classSystemConstants.CLASS_SYSTEM_MAX_NPC_CONTEXT) > 0
+    ? Number(classSystemConstants.CLASS_SYSTEM_MAX_NPC_CONTEXT)
+    : 6;
 
 export const DEFAULT_CLASS_SYSTEM_GM_PROMPT = `<class_system>
 You are running the Dynamic Class System for {{user}}. Code tracks exact mastery arithmetic, unlock tiers, ambitions, and [CLASS_SYSTEM] state; your role is to narrate growth organically and emit the exact inline OOC annotations below whenever class progression occurs.
@@ -37,10 +42,13 @@ Use these exact italicized inline annotations on their own line or at the end of
 - Class option ready / unlocked: \`*(Class option ready: <ClassName>)*\` (or \`*(Class option ready: <ClassName>. Reason: <...>)*\`) when {{user}} fulfills the story condition for a Promotion, Hybrid, or Discoverable class without needing a pinned Ambition.
 - Class option lost: \`*(Class option lost: <ClassName>. Reason: <...>)*\`
 - Class option updated: \`*(Class option updated: <ClassName>. New condition: <...>)*\`
-- Ambition set / cleared / progress:
+- Ambition set / cleared / progress & hidden hook tags:
   - \`*(Ambition set: <ClassName>)*\`
   - \`*(Ambition cleared: <ClassName>)*\`
-  - \`*(Ambition progress: <ClassName>. Milestone: <...>)*\`
+  - \`*(Ambition progress: <ClassName> [<step-id>]. Milestone: <...>)*\` — emit ONLY when an unmet narrative milestone is **fully fulfilled**; NEVER re-emit for already-completed (\`✓\`) steps or auto-tracked mechanical steps.
+  - Hidden GM-only hook tags (invisible to the player in chat, remembered by code across turns):
+    - Plant/update a subtle lead or partial setup: \`<!-- Ambition hook: <ClassName> [<step-id>] — <concise lead summary> -->\`
+    - Retire/close a lead that went stale, failed, or was abandoned: \`<!-- Ambition hook closed: <ClassName> [<step-id>] — <summary or reason> -->\`
 - Forced class change (curse, captivity, magical transformation, binding contract):
   - \`*(Forced class change: <OldClass> → <NewClass>. Cause: <...>)*\`
 - Class reclaimed / unsealed (unlocks a past class sealed by a forced class change so {{user}} can switch back and recover previous mastery):
@@ -56,6 +64,7 @@ Use these exact italicized inline annotations on their own line or at the end of
   - Party companions with distinct fighting or magic styles (seed potential hybrids when fighting, training, or improvising together);
   - Rare training manuals, grimoires, relics/artifacts, bloodline awakenings, rituals, curses, or blessings;
   - World-canon archetypes, orders, or traditions from active lorebooks when {{user}} crosses paths with them in play.
+- **Ambition Hook Continuity & No Repeat Milestones:** Whenever you plant a subtle lead, rumor, mentor sighting, or clue for an unmet Ambition step, record it with a hidden \`<!-- Ambition hook: ... -->\` comment so you remember it in later turns and build on existing leads instead of inventing duplicate hooks. Never emit \`Ambition progress\` for partial progress, for already-completed (\`✓\`) steps, or for mechanical steps tracked automatically by code.
 - If {{user}} burns a bridge, breaks an oath, or loses access to a mentor/order, emit \`Class option lost\` or \`Class option updated\` so the roster reflects real narrative consequences.
 - Never railroad an Ambition: weave natural world hooks and opportunities, letting {{user}} earn or ignore them freely.
 </class_system>`;
@@ -65,6 +74,18 @@ export const DEFAULT_CLASS_SYSTEM_LEWD_ADDENDUM = `### Adult, Seduction & Transf
 - Forced-class arcs and transformative hybrids (for example, Warrior → forced Maid → Warrior Maid, or Knight → Tempted Oathbreaker) are valid narrative trajectories when grounded in the scene.
 - Award \`Class mastery progress\` for seductive, persuasive, alluring, or transformation-aligned feats just like martial or arcane deeds.
 - Seduction and temptation skills resolve naturally in Narrated Combat and map cleanly to Willpower-resource or utility/noncombat mechanics in structured combat without requiring any separate lewd combat board.`;
+
+export const DEFAULT_CLASS_SYSTEM_COMPANIONS_ADDENDUM = `### Companion & Recurring NPC Class Tracking (Opt-In Enabled)
+- Untargeted annotations ALWAYS apply to {{user}}. To track class progression, transitions, forced arcs, or ambitions for \`[PARTY]\` companions and recurring named NPCs, include the character's name in brackets immediately before the colon:
+  - Mastery progress: \`*(Class mastery progress [<Name>]: <ClassName> +<minor|moderate|major|N> — <reason>)*\`
+  - Mastery achieved: \`*(Class mastery [<Name>]: <ClassName>. Mastery achieved)*\`
+  - Class change / promotion: \`*(Class change [<Name>]: <OldClass> → <NewClass>. Reason: <...>)*\`
+  - Forced class change: \`*(Forced class change [<Name>]: <OldClass> → <NewClass>. Cause: <...>)*\`
+  - Class reclaimed / unsealed: \`*(Class reclaimed [<Name>]: <ClassName>. Reason: <...>)*\`
+  - Hybrid class formed: \`*(Hybrid class formed [<Name>]: <HybridName> — combines <ClassA> and <ClassB>. Reason: <...>)*\`
+  - Ambition annotations: \`*(Ambition set [<Name>]: <ClassName>)*\`, \`*(Ambition cleared [<Name>])*\`, \`*(Ambition progress [<Name>]: <ClassName> [<step-id>]. Milestone: <...>)*\`
+  - Hidden ambition hooks: \`<!-- Ambition hook [<Name>]: <ClassName> [<step-id>] — <lead> -->\` and \`<!-- Ambition hook closed [<Name>]: <ClassName> [<step-id>] — <reason> -->\`
+- Use \`[<Name>]\` selectively for meaningful companion/NPC growth, forced arcs, or companion ambitions rather than spamming mastery ticks for background bystanders.`;
 
 export const DEFAULT_CLASS_COMPILER_PROMPT = `You are the Dynamic Class Card Compiler. Given a class name, campaign setting, active lorebooks, and recent narrative context, compile ONE balanced, story-grounded Class Card as a single strict JSON object.
 
@@ -250,20 +271,157 @@ export const CLASS_DISCOVERY_JSON_SCHEMA = Object.freeze({
     required: ['discoverables', 'hybrids'],
 });
 
+function escapeRegExp(value) {
+    return String(value || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function isNameMentionedInText(name, text) {
+    const trimmed = String(name || '').trim();
+    if (!trimmed || !text) return false;
+    const rx = new RegExp(`(?:^|[^a-zA-Z0-9_])${escapeRegExp(trimmed)}(?=$|[^a-zA-Z0-9_])`, 'i');
+    return rx.test(text);
+}
+
+function formatCompanionContextEntry(comp) {
+    const className = comp.activeClassName || comp.className || 'Unclassed';
+    const mastery = Math.max(0, Math.min(100, Math.round(Number(comp.mastery) || 0)));
+    const tierLabel = getMasteryTier(mastery).label;
+    const extras = [];
+    if (comp.forcedArc?.className) {
+        extras.push(`Forced: ${comp.forcedArc.className}`);
+    }
+    const sealedNames = Object.values(comp.history || {})
+        .filter(entry => entry && entry.classId && entry.classId !== comp.activeClassId && entry.reclaimLocked === true && entry.name)
+        .map(entry => entry.name);
+    if (sealedNames.length > 0) {
+        extras.push(`Sealed: ${sealedNames.join(', ')}`);
+    }
+    if (comp.ambition?.targetName) {
+        extras.push(`Ambition: ${comp.ambition.targetName}`);
+    }
+    const extraStr = extras.length > 0 ? `, ${extras.join(', ')}` : '';
+    return `${comp.name} — ${className} (${tierLabel}, ${mastery}/100${extraStr})`;
+}
+
+/**
+ * Build rich GM ambition hook lines for either `{{user}}` (`subjectName = ''`)
+ * or a tracked companion/NPC (`subjectName = 'Name'`).
+ *
+ * @param {object|null} ambition
+ * @param {string} [subjectName]
+ * @returns {string[]}
+ */
+function buildAmbitionHookLines(ambition, subjectName = '') {
+    if (!ambition || !ambition.targetName) return [];
+
+    const cleanSubject = String(subjectName || '').trim();
+    const targetBracket = cleanSubject ? ` [${cleanSubject}]` : '';
+    const subjectLabel = cleanSubject || '{{user}}';
+    const headerScope = cleanSubject ? ` (${cleanSubject})` : '';
+    const steps = Array.isArray(ambition?.steps) ? ambition.steps : [];
+
+    const unmetNarrative = steps.filter(s => s && s.type !== 'mechanical' && !s.done);
+    const unmetMechanical = steps.filter(s => s && s.type === 'mechanical' && !s.done);
+    const completedSteps = steps.filter(s => s && s.done);
+
+    if (ambition.status === 'blocked') {
+        return [
+            `Pinned Ambition${headerScope}: ${ambition.targetName} is currently BLOCKED (${ambition.blockedReason || 'original path lost'}). If organically fitting, surface rumors of an alternate mentor, relic, or unconventional route without forcing it.`,
+        ];
+    }
+
+    if (ambition.status === 'ready') {
+        return [
+            `Pinned Ambition${headerScope}: ${ambition.targetName} has ALL checklist steps complete (READY) — do NOT emit Ambition progress or Ambition hook. When ${subjectLabel} takes a fitting moment to embrace the transition, emit *(Class change${targetBracket}: <Old> → ${ambition.targetName}. Reason: ...)* or *(Hybrid class formed${targetBracket}: ${ambition.targetName} — combines <ClassA> and <ClassB>. Reason: ...)*.`,
+        ];
+    }
+
+    if (unmetNarrative.length === 0 && unmetMechanical.length > 0) {
+        const lines = [
+            `Pinned Ambition${headerScope}: ${ambition.targetName} — All narrative milestones are COMPLETE.`,
+        ];
+        if (completedSteps.length > 0) {
+            lines.push('Completed steps:');
+            for (const step of completedSteps) {
+                lines.push(`- ✓ [${step.id}] ${step.label}`);
+            }
+        }
+        lines.push('Remaining mechanical requirements:');
+        for (const step of unmetMechanical) {
+            lines.push(`- ○ [${step.id}] ${step.label} — tracked automatically by code`);
+        }
+        lines.push('Do NOT emit Ambition progress or Ambition hook again; wait for code-tracked mechanical progress to finish.');
+        return lines;
+    }
+
+    if (unmetNarrative.length > 0) {
+        const lines = [
+            `Pinned Ambition${headerScope}: ${ambition.targetName} (OOC — NPCs do not know this goal).`,
+            `Unmet narrative milestones to weave organic hooks for (never railroad; let ${subjectLabel} choose whether to pursue them):`,
+        ];
+
+        const shownHookKeys = new Set();
+        for (const step of unmetNarrative) {
+            lines.push(`- [${step.id}] ${step.label}`);
+            const activeStepHooks = (Array.isArray(step.hooks) ? step.hooks : [])
+                .filter(h => h && h.status === 'active' && h.summary);
+            for (const hook of activeStepHooks) {
+                lines.push(`  • Active planted lead: ${hook.summary}`);
+                shownHookKeys.add(hook.id || hook.summary);
+            }
+        }
+
+        const unlinkedHooks = (Array.isArray(ambition.hooks) ? ambition.hooks : [])
+            .filter(h => h && h.status === 'active' && h.summary && !shownHookKeys.has(h.id || h.summary));
+        if (unlinkedHooks.length > 0) {
+            lines.push('Other active planted leads:');
+            for (const hook of unlinkedHooks) {
+                lines.push(`  • ${hook.summary}`);
+            }
+        }
+
+        if (completedSteps.length > 0) {
+            lines.push('Already completed (DONE — NEVER re-emit Ambition progress or Ambition hook for these):');
+            for (const step of completedSteps) {
+                lines.push(`- ✓ [${step.id}] ${step.label}`);
+            }
+        }
+
+        if (unmetMechanical.length > 0) {
+            lines.push('Auto-tracked mechanical requirements (tracked by code — NEVER emit Ambition progress for these):');
+            for (const step of unmetMechanical) {
+                lines.push(`- ○ [${step.id}] ${step.label}`);
+            }
+        }
+
+        lines.push(
+            `- If you plant a new subtle lead/rumor/clue for an unmet step (avoid duplicating active leads above), append hidden tag: <!-- Ambition hook${targetBracket}: ${ambition.targetName} [<step-id>] — <short lead summary> -->`,
+            `- If a planted lead goes stale or is abandoned, append: <!-- Ambition hook closed${targetBracket}: ${ambition.targetName} [<step-id>] — <summary or reason> -->`,
+            `- Emit *(Ambition progress${targetBracket}: ${ambition.targetName} [<step-id>]. Milestone: <summary>)* ONLY when that milestone is fully completed.`,
+        );
+        return lines;
+    }
+
+    return [];
+}
+
 /**
  * Assemble the live GM `<class_system>` prompt section for narrator context.
  *
  * - Returns `''` when `settings.classSystemEnabled === false`.
- * - Appends `[CLASS_AMBITION_HOOK]` only when an Ambition exists with unmet
- *   narrative milestones (or is Ready / Blocked).
+ * - Appends `[CLASS_AMBITION_HOOK]` when `{{user}}` (or tracked companions/NPCs)
+ *   has an Ambition with unmet narrative milestones, mechanical-only waiting steps,
+ *   or Ready / Blocked status.
  * - Appends adult/lewd/seduction/transformation class guidance ONLY when
  *   `settings.classSystemAllowLewdClasses === true` (strictly independent of
  *   `settings.lewdCombatEnabled`).
+ * - Appends companion/NPC tracking guidance, compact status context, and
+ *   companion ambition hooks ONLY when `settings.classSystemTrackCompanions === true`.
  *
  * @param {Record<string, any>} settings
  * @param {object|null} [state]
  * @param {object|null} [registry]
- * @param {{ lorebookHints?: string }} [extraContext]
+ * @param {{ lorebookHints?: string, presentNames?: string[], recentNarrative?: string }} [extraContext]
  * @returns {string}
  */
 export function buildClassSystemGmSection(settings = {}, state = null, registry = null, extraContext = {}) {
@@ -277,7 +435,61 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
         parts.push(DEFAULT_CLASS_SYSTEM_LEWD_ADDENDUM);
     }
 
+    const trackCompanions = settings?.classSystemTrackCompanions === true;
+    if (trackCompanions) {
+        parts.push(DEFAULT_CLASS_SYSTEM_COMPANIONS_ADDENDUM);
+    }
+
     const lorebookHints = String(extraContext?.lorebookHints || '').trim();
+    const recentNarrative = String(extraContext?.recentNarrative || '');
+    const presentNameSet = new Set(
+        (Array.isArray(extraContext?.presentNames) ? extraContext.presentNames : [])
+            .map(n => String(n || '').trim().toLowerCase())
+            .filter(Boolean),
+    );
+
+    const companionContextLines = [];
+    let partyCompanions = [];
+    let relevantNpcs = [];
+
+    if (trackCompanions && state && typeof state === 'object') {
+        const rawCompanions = state.companions;
+        const allCompanions = Array.isArray(rawCompanions)
+            ? rawCompanions
+            : (rawCompanions && typeof rawCompanions === 'object' ? Object.values(rawCompanions) : []);
+        const activeCompanions = allCompanions.filter(comp => comp && typeof comp === 'object' && comp.paused !== true && comp.name);
+
+        partyCompanions = activeCompanions.filter(comp => comp.role === 'party');
+        if (partyCompanions.length > 0) {
+            companionContextLines.push(
+                `Party Companion Classes: ${partyCompanions.map(formatCompanionContextEntry).join('; ')}`,
+            );
+        }
+
+        const nonParty = activeCompanions.filter(comp => comp.role !== 'party');
+        relevantNpcs = nonParty
+            .filter(comp => {
+                if (comp.forcedArc?.className || comp.ambition?.targetName) return true;
+                if (presentNameSet.has(String(comp.name || '').trim().toLowerCase())) return true;
+                if (isNameMentionedInText(comp.name, recentNarrative)) return true;
+                return false;
+            })
+            .sort((a, b) => {
+                const aHasArcOrAmb = (a.forcedArc?.className || a.ambition?.targetName) ? 1 : 0;
+                const bHasArcOrAmb = (b.forcedArc?.className || b.ambition?.targetName) ? 1 : 0;
+                if (bHasArcOrAmb !== aHasArcOrAmb) return bHasArcOrAmb - aHasArcOrAmb;
+                const aTime = Number(a.lastSeenAt || a.updatedAt || 0);
+                const bTime = Number(b.lastSeenAt || b.updatedAt || 0);
+                return bTime - aTime;
+            })
+            .slice(0, CLASS_SYSTEM_MAX_NPC_CONTEXT);
+
+        if (relevantNpcs.length > 0) {
+            companionContextLines.push(
+                `Tracked NPC Classes: ${relevantNpcs.map(formatCompanionContextEntry).join('; ')}`,
+            );
+        }
+    }
 
     if (state && typeof state === 'object' && state.activeClassName) {
         const tier = getMasteryTier(state.mastery);
@@ -341,6 +553,10 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
             );
         }
 
+        if (companionContextLines.length > 0) {
+            statusLines.push(...companionContextLines);
+        }
+
         if (lorebookHints) {
             statusLines.push(
                 `Lorebook Class & Order Reference (OOC catalog — reveal organically via Class option revealed / Potential hybrid discovered when fitting):\n${lorebookHints}`,
@@ -349,31 +565,41 @@ export function buildClassSystemGmSection(settings = {}, state = null, registry 
 
         statusLines.push(`[/CLASS_SYSTEM_CONTEXT]`);
         parts.push(statusLines.join('\n'));
-    } else if (lorebookHints) {
-        parts.push(
-            `[CLASS_SYSTEM_CONTEXT]\nLorebook Class & Order Reference (OOC catalog — reveal organically via Class option revealed / Potential hybrid discovered when fitting):\n${lorebookHints}\n[/CLASS_SYSTEM_CONTEXT]`,
-        );
-    }
-
-    const ambition = state?.ambition;
-    if (ambition && ambition.targetName) {
-        const steps = Array.isArray(ambition.steps) ? ambition.steps : [];
-        const unmetNarrative = steps.filter(step => step.type === 'narrative' && !step.done);
-
-        if (ambition.status === 'blocked') {
-            parts.push(
-                `[CLASS_AMBITION_HOOK]\nPinned Ambition: ${ambition.targetName} is currently BLOCKED (${ambition.blockedReason || 'original path lost'}). If organically fitting, surface rumors of an alternate mentor, relic, or unconventional route without forcing it.\n[/CLASS_AMBITION_HOOK]`,
-            );
-        } else if (ambition.status === 'ready') {
-            parts.push(
-                `[CLASS_AMBITION_HOOK]\nPinned Ambition: ${ambition.targetName} has ALL checklist steps complete (READY). When {{user}} takes a fitting moment to embrace the transition, emit the appropriate Class change / Hybrid class formed annotation.\n[/CLASS_AMBITION_HOOK]`,
-            );
-        } else if (unmetNarrative.length > 0) {
-            const bullets = unmetNarrative.map(step => `- ${step.label}`).join('\n');
-            parts.push(
-                `[CLASS_AMBITION_HOOK]\nPinned Ambition: ${ambition.targetName} (OOC — NPCs do not know this goal).\nUnmet narrative milestones to weave organic hooks for (never railroad; let {{user}} choose whether to pursue them):\n${bullets}\nWhen {{user}} fulfills a milestone, emit: *(Ambition progress: ${ambition.targetName}. Milestone: <summary>)*\n[/CLASS_AMBITION_HOOK]`,
+    } else if (lorebookHints || companionContextLines.length > 0) {
+        const ctxLines = [`[CLASS_SYSTEM_CONTEXT]`];
+        if (companionContextLines.length > 0) {
+            ctxLines.push(...companionContextLines);
+        }
+        if (lorebookHints) {
+            ctxLines.push(
+                `Lorebook Class & Order Reference (OOC catalog — reveal organically via Class option revealed / Potential hybrid discovered when fitting):\n${lorebookHints}`,
             );
         }
+        ctxLines.push(`[/CLASS_SYSTEM_CONTEXT]`);
+        parts.push(ctxLines.join('\n'));
+    }
+
+    const ambitionSections = [];
+    const userHookLines = buildAmbitionHookLines(state?.ambition, '');
+    if (userHookLines.length > 0) {
+        ambitionSections.push(userHookLines.join('\n'));
+    }
+
+    if (trackCompanions) {
+        const seenCompanions = new Set();
+        for (const comp of [...partyCompanions, ...relevantNpcs]) {
+            if (!comp || seenCompanions.has(comp)) continue;
+            seenCompanions.add(comp);
+            if (!comp.ambition?.targetName) continue;
+            const compHookLines = buildAmbitionHookLines(comp.ambition, comp.name);
+            if (compHookLines.length > 0) {
+                ambitionSections.push(compHookLines.join('\n'));
+            }
+        }
+    }
+
+    if (ambitionSections.length > 0) {
+        parts.push(`[CLASS_AMBITION_HOOK]\n${ambitionSections.join('\n\n')}\n[/CLASS_AMBITION_HOOK]`);
     }
 
     return parts.join('\n\n');

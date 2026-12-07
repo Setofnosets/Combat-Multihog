@@ -4,10 +4,12 @@ const { sendStateRequest } = vi.hoisted(() => ({ sendStateRequest: vi.fn() }));
 vi.mock('../llm-client.js', () => ({ sendStateRequest }));
 
 import {
+    CLASS_AMBITION_MAX_HOOKS_PER_STEP,
     CLASS_MASTERY_TICK_AMOUNTS,
     CLASS_MASTERY_TIERS,
     CLASS_MAX_CUMULATIVE_SAVE_BONUS,
     CLASS_MAX_CUMULATIVE_SKILL_BONUS,
+    CLASS_SYSTEM_MAX_NPC_CONTEXT,
     CLASS_SYSTEM_MAX_SNAPSHOTS,
     CLASS_SYSTEM_VERSION,
     areClassNamesEquivalent,
@@ -29,6 +31,7 @@ import {
     DEFAULT_AMBITION_COMPILER_PROMPT,
     DEFAULT_CLASS_COMPILER_PROMPT,
     DEFAULT_CLASS_DISCOVERY_PROMPT,
+    DEFAULT_CLASS_SYSTEM_COMPANIONS_ADDENDUM,
     DEFAULT_CLASS_SYSTEM_GM_PROMPT,
     buildClassSystemGmSection,
 } from '../src/features/class-system/class-system-prompts.js';
@@ -38,13 +41,19 @@ import {
     applyCombatMasteryTick,
     applyLevelUpMasteryTick,
     applyMasteryDelta,
+    applyPartyCombatMasteryTicks,
+    applyPartyLevelUpMasteryTicks,
     clearClassAmbition,
+    closeAmbitionHook,
     completeCapstoneTrial,
     computeActiveClassLoadout,
     evaluateAmbitionStatus,
     evaluateClassTransitionEligibility,
+    recordAmbitionHook,
+    removeAmbitionHook,
     setClassAmbition,
     syncClassLoadoutToRegistry,
+    syncPartyCompanionsIntoState,
     transitionClass,
     unlockReclaimClass,
 } from '../src/features/class-system/class-system-engine.js';
@@ -62,6 +71,7 @@ import {
     replaceClassSystemBlock,
     stripClassSystemBlock,
     syncClassSkillsIntoMemo,
+    syncCompanionClassHeaderInPartyMemo,
 } from '../src/features/class-system/class-system-memo.js';
 import {
     extractClassLorebookHints,
@@ -1612,6 +1622,739 @@ describe('Class Discovery Pass (lorebook GM hints, enriched context & broad-cata
     });
 });
 
+describe('class-system-memo: hidden hooks omission, compact Companions summary & [PARTY] header sync', () => {
+    it('never renders hidden ambition hooks in [CLASS_SYSTEM] and formats active non-paused party companions concisely', () => {
+        const settings = makeSettings();
+        upsertSkillClass(settings, makeClassCard('Warrior'));
 
+        const state = createEmptyClassSystemState('chat-comp-memo', 'Warrior');
+        setClassAmbition(state, 'Knight', {
+            steps: [
+                {
+                    id: 'n1',
+                    label: 'Swear fealty to a border baron',
+                    type: 'narrative',
+                    rule: null,
+                    hooks: [{ id: 'h-step', summary: 'SECRET_STEP_HOOK_BARON_RUMOR', status: 'active' }],
+                },
+            ],
+        });
+        state.ambition.hooks = [{ id: 'h-gen', summary: 'SECRET_GENERAL_HOOK_COURIER', status: 'active' }];
 
+        state.companions = {
+            lyra: {
+                id: 'lyra',
+                name: 'Lyra',
+                role: 'party',
+                paused: false,
+                activeClassId: 'cleric',
+                activeClassName: 'Cleric',
+                mastery: 58,
+                ambition: {
+                    targetName: 'Paladin',
+                    hooks: [{ id: 'ch1', summary: 'SECRET_COMPANION_HOOK_CHAPEL', status: 'active' }],
+                    steps: [
+                        { id: 'cs1', label: 'Purify the chapel', type: 'narrative', hooks: [{ id: 'ch2', summary: 'SECRET_COMPANION_STEP_HOOK', status: 'active' }] },
+                    ],
+                },
+            },
+            garret: {
+                id: 'garret',
+                name: 'Garret',
+                role: 'party',
+                paused: false,
+                activeClassId: 'thrall',
+                activeClassName: 'Thrall',
+                mastery: 12,
+                forcedArc: { classId: 'thrall', className: 'Thrall', cause: 'Collar' },
+            },
+            kael: {
+                id: 'kael',
+                name: 'Kael',
+                role: 'party',
+                paused: false,
+                activeClassId: 'rogue',
+                activeClassName: 'Rogue',
+                mastery: 35,
+                forcedArc: { classId: 'puppet', className: 'Puppet', cause: 'Strings' },
+                ambition: { targetName: 'Shadowblade' },
+            },
+            pausedAlly: {
+                id: 'sera',
+                name: 'Sera',
+                role: 'party',
+                paused: true,
+                activeClassId: 'mage',
+                activeClassName: 'Mage',
+                mastery: 44,
+            },
+            benchedAlly: {
+                id: 'bram',
+                name: 'Bram',
+                role: 'benched',
+                paused: false,
+                activeClassId: 'fighter',
+                activeClassName: 'Fighter',
+                mastery: 70,
+            },
+            npcTracker: {
+                id: 'vex',
+                name: 'Vex',
+                role: 'npc',
+                paused: false,
+                activeClassId: 'assassin',
+                activeClassName: 'Assassin',
+                mastery: 90,
+            },
+            unclassedAlly: {
+                id: 'pip',
+                name: 'Pip',
+                role: 'party',
+                paused: false,
+                activeClassId: '',
+                activeClassName: '',
+                mastery: 10,
+            },
+        };
+
+        const block = buildClassSystemMemoBlock(state, settings.skillRegistry);
+        expect(block).toContain(
+            'Companions: Lyra — Cleric (Adept, 58/100, Ambition: Paladin); Garret — Thrall (Novice, 12/100, Forced); Kael — Rogue (Apprentice, 35/100, Forced: Puppet, Ambition: Shadowblade)',
+        );
+        expect(block).not.toContain('Sera');
+        expect(block).not.toContain('Bram');
+        expect(block).not.toContain('Vex');
+        expect(block).not.toContain('Pip');
+        expect(block).not.toContain('SECRET_STEP_HOOK_BARON_RUMOR');
+        expect(block).not.toContain('SECRET_GENERAL_HOOK_COURIER');
+        expect(block).not.toContain('SECRET_COMPANION_HOOK_CHAPEL');
+        expect(block).not.toContain('SECRET_COMPANION_STEP_HOOK');
+        expect(block).not.toContain('Ambition hook');
+        expect(block).not.toContain('<!--');
+
+        // Opting out via options.includeCompanions === false omits the Companions line
+        const withoutCompanions = buildClassSystemMemoBlock(state, settings.skillRegistry, { includeCompanions: false });
+        expect(withoutCompanions).not.toContain('Companions:');
+        expect(withoutCompanions).toContain('Active Class: ((BADGE)) Warrior (Novice)');
+    });
+
+    it('synchronizes companion (Class) headers inside [PARTY] across formats without altering stats or other lines', () => {
+        const baseMemo = [
+            '[CHARACTER]',
+            'Aria (Warrior): 32/32 HP | AC 17',
+            '[/CHARACTER]',
+            '',
+            '[PARTY]',
+            'Lyra (Cleric): 24/24 HP | AC 16',
+            'Attr: STR 10 (+0), DEX 12 (+1), CON 14 (+2), WIS 16 (+3)',
+            'Saves: Fort +4, Ref +2, Will +6',
+            'Status: (+) Bless (9 turns)',
+            '',
+            'Garret (Warrior, Lv 3): 30/30 HP',
+            '[/PARTY]',
+        ].join('\n');
+
+        expect(syncCompanionClassHeaderInPartyMemo(baseMemo, 'lyra', 'Paladin')).toBe([
+            '[CHARACTER]',
+            'Aria (Warrior): 32/32 HP | AC 17',
+            '[/CHARACTER]',
+            '',
+            '[PARTY]',
+            'Lyra (Paladin): 24/24 HP | AC 16',
+            'Attr: STR 10 (+0), DEX 12 (+1), CON 14 (+2), WIS 16 (+3)',
+            'Saves: Fort +4, Ref +2, Will +6',
+            'Status: (+) Bless (9 turns)',
+            '',
+            'Garret (Warrior, Lv 3): 30/30 HP',
+            '[/PARTY]',
+        ].join('\n'));
+
+        // Preserves Lv / Level suffixes, race prefixes, bullets, HTML wrappers, and ((MARKER)) tokens
+        const variantsMemo = [
+            '[PARTY]',
+            '- Lyra (Cleric, Lv 3): 24/24 HP',
+            '* <b>Sera</b> (High Elf, Cleric, Level 4): 20/20 HP',
+            '• ((NPC)) Kael (Half-Elf / Rogue): 22/22 HP',
+            '<b>Bram (Fighter, Level 3)</b> ((BARGREEN)) 28/28 HP',
+            '[/PARTY]',
+        ].join('\n');
+
+        let updated = syncCompanionClassHeaderInPartyMemo(variantsMemo, 'LYRA', 'Paladin');
+        updated = syncCompanionClassHeaderInPartyMemo(updated, 'sera', 'Archmage');
+        updated = syncCompanionClassHeaderInPartyMemo(updated, 'Kael', 'Shadowblade');
+        updated = syncCompanionClassHeaderInPartyMemo(updated, 'Bram', 'Knight');
+
+        expect(updated).toBe([
+            '[PARTY]',
+            '- Lyra (Paladin, Lv 3): 24/24 HP',
+            '* <b>Sera</b> (High Elf, Archmage, Level 4): 20/20 HP',
+            '• ((NPC)) Kael (Half-Elf / Shadowblade): 22/22 HP',
+            '<b>Bram (Knight, Level 3)</b> ((BARGREEN)) 28/28 HP',
+            '[/PARTY]',
+        ].join('\n'));
+
+        // No-op when [PARTY] is absent, companion not found, or newClassName is empty
+        const noPartyMemo = '[CHARACTER]\nLyra (Cleric): 24/24 HP\n[/CHARACTER]';
+        expect(syncCompanionClassHeaderInPartyMemo(noPartyMemo, 'Lyra', 'Paladin')).toBe(noPartyMemo);
+        expect(syncCompanionClassHeaderInPartyMemo(baseMemo, 'Unknown', 'Paladin')).toBe(baseMemo);
+        expect(syncCompanionClassHeaderInPartyMemo(baseMemo, 'Lyra', '   ')).toBe(baseMemo);
+        expect(syncCompanionClassHeaderInPartyMemo(baseMemo, '', 'Paladin')).toBe(baseMemo);
+    });
+});
+
+describe('Ambition Hook Tracking, Checklist Deduplication & [CharName]/[step-id] Annotations', () => {
+    it('parses hidden HTML comment ambition hooks, ignores unrelated comments, supports parenthesized fallback, and extracts [CharName] target prefixes in document order', () => {
+        const text = [
+            '<!-- RT_CUSTOM_LIBRARY_START -->',
+            '*(Class mastery progress: Cleric +minor — Tended wounded villagers)*',
+            '<!-- Ambition hook: Paladin [earn-oath] — Rumor of Sir Kaelen at the chapel -->',
+            '*(Ambition hook: Paladin [earn-oath] — Defensive fallback rumor of chapel bells)*',
+            '<!-- Ambition hook closed: Paladin [earn-oath] — Chapel abandoned -->',
+            '<!-- SOME_OTHER_INTERNAL_COMMENT: ignored -->',
+            '*(Class mastery progress [Lyra]: Cleric +moderate — Channeled dawn light)*',
+            '*(Forced class change [Lyra]: Cleric → Thrall. Cause: Bound by dusk collar)*',
+            '*(Class reclaimed [Lyra]: Cleric. Reason: Shattered the dusk collar)*',
+            '*(Class change [Lyra]: Cleric → Paladin. Reason: Swore the Silver Dawn oath)*',
+            '*(Ambition set [Lyra]: Solar Archon)*',
+            '*(Ambition progress [Lyra]: Solar Archon [dawn-vigil]. Milestone: Survived the Dawn Vigil)*',
+            '<!-- Ambition hook [Lyra]: Solar Archon [dawn-vigil] — High Templar waits at the spire -->',
+            '<!-- Ambition hook closed [Lyra]: Solar Archon [dawn-vigil] — Spire road collapsed -->',
+        ].join('\n');
+
+        const parsed = parseClassSystemAnnotations(text);
+        expect(parsed).toHaveLength(12);
+
+        expect(parsed[0]).toMatchObject({
+            type: 'mastery_progress',
+            targetCharacter: '',
+            className: 'Cleric',
+            amount: 5,
+            reason: 'Tended wounded villagers',
+        });
+        expect(parsed[1]).toMatchObject({
+            type: 'ambition_hook',
+            targetCharacter: '',
+            className: 'Paladin',
+            stepId: 'earn-oath',
+            summary: 'Rumor of Sir Kaelen at the chapel',
+        });
+        expect(parsed[2]).toMatchObject({
+            type: 'ambition_hook',
+            targetCharacter: '',
+            className: 'Paladin',
+            stepId: 'earn-oath',
+            summary: 'Defensive fallback rumor of chapel bells',
+        });
+        expect(parsed[3]).toMatchObject({
+            type: 'ambition_hook_closed',
+            targetCharacter: '',
+            className: 'Paladin',
+            stepId: 'earn-oath',
+            summary: 'Chapel abandoned',
+        });
+        expect(parsed[4]).toMatchObject({
+            type: 'mastery_progress',
+            targetCharacter: 'Lyra',
+            className: 'Cleric',
+            amount: 12,
+            reason: 'Channeled dawn light',
+        });
+        expect(parsed[5]).toMatchObject({
+            type: 'forced_class_change',
+            targetCharacter: 'Lyra',
+            oldClass: 'Cleric',
+            newClass: 'Thrall',
+            cause: 'Bound by dusk collar',
+        });
+        expect(parsed[6]).toMatchObject({
+            type: 'class_reclaimed',
+            targetCharacter: 'Lyra',
+            className: 'Cleric',
+            reason: 'Shattered the dusk collar',
+        });
+        expect(parsed[7]).toMatchObject({
+            type: 'class_change',
+            targetCharacter: 'Lyra',
+            oldClass: 'Cleric',
+            newClass: 'Paladin',
+            reason: 'Swore the Silver Dawn oath',
+        });
+        expect(parsed[8]).toMatchObject({
+            type: 'ambition_set',
+            targetCharacter: 'Lyra',
+            className: 'Solar Archon',
+        });
+        expect(parsed[9]).toMatchObject({
+            type: 'ambition_progress',
+            targetCharacter: 'Lyra',
+            className: 'Solar Archon',
+            stepId: 'dawn-vigil',
+            milestone: 'Survived the Dawn Vigil',
+        });
+        expect(parsed[10]).toMatchObject({
+            type: 'ambition_hook',
+            targetCharacter: 'Lyra',
+            className: 'Solar Archon',
+            stepId: 'dawn-vigil',
+            summary: 'High Templar waits at the spire',
+        });
+        expect(parsed[11]).toMatchObject({
+            type: 'ambition_hook_closed',
+            targetCharacter: 'Lyra',
+            className: 'Solar Archon',
+            stepId: 'dawn-vigil',
+            summary: 'Spire road collapsed',
+        });
+
+        // Verify strict document order by index
+        for (let i = 1; i < parsed.length; i += 1) {
+            expect(parsed[i].index).toBeGreaterThan(parsed[i - 1].index);
+        }
+    });
+
+    it('manages Ambition Hook lifecycle: per-step storage, deduplication, cap enforcement, rejection on done/mechanical steps, close/remove, and auto-resolution', () => {
+        const state = createEmptyClassSystemState('chat-hooks', 'Cleric');
+        setClassAmbition(state, 'Paladin', {
+            steps: [
+                { id: 'master-cleric', label: 'Master Cleric (100/100)', type: 'mechanical', rule: { kind: 'mastery', classId: 'cleric', min: 100 } },
+                { id: 'earn-oath', label: 'Swear the Silver Dawn oath before a Templar', type: 'narrative', rule: null },
+                { id: 'purify-shrine', label: 'Purify the corrupted roadside shrine', type: 'narrative', rule: null },
+            ],
+        });
+
+        // Rejects hooks targeting mechanical steps
+        const mechReject = recordAmbitionHook(state, 'Train more in combat', {
+            className: 'Paladin',
+            stepId: 'master-cleric',
+            now: 1000,
+        });
+        expect(mechReject.ok).toBe(false);
+        expect(mechReject.mechanicalStep).toBe(true);
+
+        // Stores per-step hook and deduplicates near-identical lead in place
+        const first = recordAmbitionHook(state, 'Rumor of Sir Kaelen holding vigil at the chapel', {
+            className: 'Paladin',
+            stepId: 'earn-oath',
+            now: 1001,
+        });
+        expect(first.ok).toBe(true);
+        expect(first.deduplicated).toBe(false);
+        expect(first.step.id).toBe('earn-oath');
+
+        const dup = recordAmbitionHook(state, 'Rumor of Sir Kaelen holding vigil at the chapel ruins', {
+            className: 'Paladin',
+            stepId: 'earn-oath',
+            now: 1002,
+        });
+        expect(dup.ok).toBe(true);
+        expect(dup.deduplicated).toBe(true);
+        expect(dup.hook.id).toBe(first.hook.id);
+
+        const oathStep = state.ambition.steps.find(s => s.id === 'earn-oath');
+        expect(oathStep.hooks).toHaveLength(1);
+
+        // Enforces CLASS_AMBITION_MAX_HOOKS_PER_STEP (3 active; 4th closes oldest as superseded)
+        const h2 = recordAmbitionHook(state, 'Sealed temple courier carries a dawn sigil', {
+            className: 'Paladin',
+            stepId: 'earn-oath',
+            now: 1003,
+        });
+        const h3 = recordAmbitionHook(state, 'Bishop Aldric seeks an acolyte in Highwatch', {
+            className: 'Paladin',
+            stepId: 'earn-oath',
+            now: 1004,
+        });
+        expect(h2.ok && h3.ok).toBe(true);
+        expect(oathStep.hooks.filter(h => h.status === 'active')).toHaveLength(CLASS_AMBITION_MAX_HOOKS_PER_STEP);
+
+        const h4 = recordAmbitionHook(state, 'Ancient paladin tomb beneath Silverhold', {
+            className: 'Paladin',
+            stepId: 'earn-oath',
+            now: 1005,
+        });
+        expect(h4.ok).toBe(true);
+        expect(h4.deduplicated).toBe(false);
+        expect(first.hook.status).toBe('closed');
+        expect(first.hook.closedReason).toBe('Superseded by newer lead');
+        expect(oathStep.hooks.filter(h => h.status === 'active')).toHaveLength(CLASS_AMBITION_MAX_HOOKS_PER_STEP);
+
+        // closeAmbitionHook closes a specific active hook cleanly
+        const closedRes = closeAmbitionHook(state, 'Highwatch', {
+            className: 'Paladin',
+            stepId: 'earn-oath',
+            reason: 'Bishop Aldric departed',
+            now: 1006,
+        });
+        expect(closedRes.ok).toBe(true);
+        expect(h3.hook.status).toBe('closed');
+        expect(h3.hook.closedReason).toBe('Bishop Aldric departed');
+
+        // removeAmbitionHook removes a hook cleanly
+        const remRes = removeAmbitionHook(state, h2.hook.id, 'earn-oath');
+        expect(remRes).toEqual({ ok: true, removed: true });
+        expect(oathStep.hooks.some(h => h.id === h2.hook.id)).toBe(false);
+
+        // Completing the step via advanceAmbitionStep resolves remaining active hooks (without altering already-closed hooks)
+        const advRes = advanceAmbitionStep(state, 'Swore the Silver Dawn oath', 'earn-oath', { now: 1007 });
+        expect(advRes.ok).toBe(true);
+        expect(h4.hook.status).toBe('resolved');
+        expect(h4.hook.closedReason).toBe('Milestone completed');
+        expect(first.hook.status).toBe('closed');
+
+        // Rejects hooks on already-done steps
+        const doneReject = recordAmbitionHook(state, 'Late rumor for completed oath', {
+            className: 'Paladin',
+            stepId: 'earn-oath',
+            now: 1008,
+        });
+        expect(doneReject.ok).toBe(false);
+        expect(doneReject.alreadyDone).toBe(true);
+    });
+
+    it('enforces hardened advanceAmbitionStep checklist deduplication, mechanical/class guards, and strict ambiguity rejection', () => {
+        const state = createEmptyClassSystemState('chat-step-strict', 'Warrior');
+        setClassAmbition(state, 'Paladin', {
+            steps: [
+                { id: 'master-warrior', label: 'Master Warrior (100/100)', type: 'mechanical', rule: { kind: 'mastery', classId: 'warrior', min: 100 } },
+                { id: 'earn-oath', label: 'Swear the Silver Dawn oath at the cathedral', type: 'narrative', rule: null },
+                { id: 'purify-shrine', label: 'Purify the corrupted roadside shrine', type: 'narrative', rule: null },
+                { id: 'guard-pilgrims', label: 'Escort pilgrims safely across the border pass', type: 'narrative', rule: null },
+            ],
+        });
+
+        // Mismatched className rejected
+        const wrongClass = advanceAmbitionStep(state, 'Swore the oath', 'earn-oath', { className: 'Spellblade' });
+        expect(wrongClass.ok).toBe(false);
+        expect(wrongClass.mismatchedClass).toBe(true);
+
+        // Mechanical step rejected
+        const mechStep = advanceAmbitionStep(state, 'Mastered Warrior', 'master-warrior', { className: 'Paladin' });
+        expect(mechStep.ok).toBe(false);
+        expect(mechStep.mechanicalStep).toBe(true);
+
+        // Unrelated/ambiguous milestone text with 2+ unmet narrative steps returns unmatched (no blind guess!)
+        const ambiguous = advanceAmbitionStep(state, 'Bought apples at the market', '', { className: 'Paladin' });
+        expect(ambiguous.ok).toBe(false);
+        expect(ambiguous.unmatched).toBe(true);
+        expect(state.ambition.steps.filter(s => s.done)).toHaveLength(0);
+
+        // Complete step 1 cleanly
+        const doneFirst = advanceAmbitionStep(state, 'Swear the Silver Dawn oath at the cathedral', 'earn-oath', { className: 'Paladin' });
+        expect(doneFirst.ok).toBe(true);
+        expect(doneFirst.step.id).toBe('earn-oath');
+
+        // Repeating already-completed step by [step-id] returns alreadyDone and NEVER touches other unmet steps
+        const repeatById = advanceAmbitionStep(state, 'Repeated oath note', 'earn-oath', { className: 'Paladin' });
+        expect(repeatById.ok).toBe(false);
+        expect(repeatById.alreadyDone).toBe(true);
+
+        // Repeating already-completed step by matching/paraphrased text returns alreadyDone and NEVER falls through!
+        const repeatByText = advanceAmbitionStep(state, 'Swore the Silver Dawn oath inside the cathedral', '', { className: 'Paladin' });
+        expect(repeatByText.ok).toBe(false);
+        expect(repeatByText.alreadyDone).toBe(true);
+        expect(state.ambition.steps.find(s => s.id === 'purify-shrine').done).toBe(false);
+        expect(state.ambition.steps.find(s => s.id === 'guard-pilgrims').done).toBe(false);
+
+        // Complete step 2 cleanly, leaving exactly 1 unmet narrative step ('guard-pilgrims')
+        const doneSecond = advanceAmbitionStep(state, 'Purified the corrupted roadside shrine', '', { className: 'Paladin' });
+        expect(doneSecond.ok).toBe(true);
+        expect(doneSecond.step.id).toBe('purify-shrine');
+
+        // With exactly 1 unmet narrative step remaining and no match to any done step, it completes that 1 step cleanly
+        const doneLast = advanceAmbitionStep(state, 'Helped travelers through the mountain trail', '', { className: 'Paladin' });
+        expect(doneLast.ok).toBe(true);
+        expect(doneLast.step.id).toBe('guard-pilgrims');
+        expect(state.ambition.steps.filter(s => s.type === 'narrative' && !s.done)).toHaveLength(0);
+    });
+
+    it('renders [step-id], active planted leads, DONE/mechanical lists, mechanical-only wait block, and companion context in buildClassSystemGmSection', () => {
+        const settings = makeSettings({ classSystemTrackCompanions: false });
+        const state = createEmptyClassSystemState('chat-gm-hooks', 'Cleric');
+        setClassAmbition(state, 'Paladin', {
+            steps: [
+                { id: 'master-cleric', label: 'Master Cleric (100/100)', type: 'mechanical', rule: { kind: 'mastery', classId: 'cleric', min: 100 } },
+                { id: 'earn-oath', label: 'Swear the Silver Dawn oath', type: 'narrative', rule: null },
+                { id: 'purify-shrine', label: 'Purify the roadside shrine', type: 'narrative', rule: null },
+            ],
+        });
+        recordAmbitionHook(state, 'Rumor of Sir Kaelen at the chapel', { className: 'Paladin', stepId: 'earn-oath' });
+        advanceAmbitionStep(state, 'Purified the roadside shrine', 'purify-shrine');
+
+        const promptWithNarrative = buildClassSystemGmSection(settings, state, settings.skillRegistry);
+        expect(promptWithNarrative).toContain('[CLASS_AMBITION_HOOK]');
+        expect(promptWithNarrative).toContain('- [earn-oath] Swear the Silver Dawn oath');
+        expect(promptWithNarrative).toContain('  • Active planted lead: Rumor of Sir Kaelen at the chapel');
+        expect(promptWithNarrative).toContain('Already completed (DONE');
+        expect(promptWithNarrative).toContain('- ✓ [purify-shrine] Purify the roadside shrine');
+        expect(promptWithNarrative).toContain('Auto-tracked mechanical requirements');
+        expect(promptWithNarrative).toContain('- ○ [master-cleric] Master Cleric (100/100)');
+
+        // Mechanical-only waiting state (all narrative steps done, mechanical Mastery 100/100 unmet)
+        advanceAmbitionStep(state, 'Swore the Silver Dawn oath', 'earn-oath');
+        expect(state.ambition.status).toBe('active');
+        const promptMechOnly = buildClassSystemGmSection(settings, state, settings.skillRegistry);
+        expect(promptMechOnly).toContain('[CLASS_AMBITION_HOOK]');
+        expect(promptMechOnly).toContain('All narrative milestones are COMPLETE');
+        expect(promptMechOnly).toContain('- ○ [master-cleric] Master Cleric (100/100) — tracked automatically by code');
+        expect(promptMechOnly).toContain('Do NOT emit Ambition progress or Ambition hook again');
+
+        // Companion tracking enabled: addendum, Party Companion Classes, relevance-filtered & capped NPCs (<= 6), and selective companion ambition hooks
+        const compSettings = makeSettings({ classSystemTrackCompanions: true });
+        syncPartyCompanionsIntoState(state, [
+            { name: 'Lyra', classLabel: 'Cleric' },
+            { name: 'Garret', classLabel: 'Fighter' },
+        ], { now: 2000 });
+        applyMasteryDelta(state.companions.lyra, 40, 'Healed allies');
+        setClassAmbition(state.companions.lyra, 'Paladin', {
+            steps: [{ id: 'dawn-vow', label: 'Take the Dawn Vow', type: 'narrative', rule: null }],
+        });
+
+        // Add 8 NPCs: 2 with arc/ambition, 2 present/mentioned, 4 relevant recent NPCs (to exceed cap 6), plus 2 irrelevant NPCs
+        state.companions.npcArc = {
+            id: 'npcarc', name: 'Lady Vespera', role: 'npc', paused: false,
+            activeClassId: 'warlock', activeClassName: 'Warlock', mastery: 60,
+            forcedArc: { classId: 'warlock', className: 'Warlock', cause: 'Pact' },
+            lastSeenAt: 10, updatedAt: 10,
+        };
+        state.companions.npcAmb = {
+            id: 'npcamb', name: 'Sir Cedric', role: 'npc', paused: false,
+            activeClassId: 'knight', activeClassName: 'Knight', mastery: 50,
+            ambition: { targetName: 'Crusader', status: 'active', steps: [{ id: 'crusade', label: 'Lead the crusade', type: 'narrative', done: false }] },
+            lastSeenAt: 20, updatedAt: 20,
+        };
+        for (let i = 1; i <= 6; i += 1) {
+            state.companions[`present${i}`] = {
+                id: `present${i}`,
+                name: `Scout${i}`,
+                role: 'npc',
+                paused: false,
+                activeClassId: 'ranger',
+                activeClassName: 'Ranger',
+                mastery: 10 * i,
+                lastSeenAt: 100 + i,
+                updatedAt: 100 + i,
+            };
+        }
+        state.companions.offscreen = {
+            id: 'offscreen', name: 'OffscreenMerchant', role: 'npc', paused: false,
+            activeClassId: 'merchant', activeClassName: 'Merchant', mastery: 20,
+            lastSeenAt: 9999, updatedAt: 9999,
+        };
+
+        const compGm = buildClassSystemGmSection(compSettings, state, compSettings.skillRegistry, {
+            presentNames: ['Scout1', 'Scout2', 'Scout3'],
+            recentNarrative: 'Scout4 and Scout5 arrived near the gate while Scout6 stood watch.',
+        });
+        expect(CLASS_SYSTEM_MAX_NPC_CONTEXT).toBe(6);
+        expect(compGm).toContain(DEFAULT_CLASS_SYSTEM_COMPANIONS_ADDENDUM);
+        expect(compGm).toContain('Party Companion Classes: Lyra — Cleric (Apprentice, 40/100, Ambition: Paladin); Garret — Fighter (Novice, 0/100)');
+        expect(compGm).toContain('Tracked NPC Classes:');
+        expect(compGm).toContain('Lady Vespera');
+        expect(compGm).toContain('Sir Cedric');
+        expect(compGm).not.toContain('OffscreenMerchant');
+
+        const npcLine = compGm.split('\n').find(l => l.startsWith('Tracked NPC Classes:'));
+        expect(npcLine).toBeTruthy();
+        expect(npcLine.split('; ')).toHaveLength(CLASS_SYSTEM_MAX_NPC_CONTEXT);
+
+        // Companion ambition hook blocks only for companions with active ambitions (Lyra & Sir Cedric, NOT Garret or Scouts)
+        expect(compGm).toContain('Pinned Ambition (Lyra): Paladin');
+        expect(compGm).toContain('Pinned Ambition (Sir Cedric): Crusader');
+        expect(compGm).not.toContain('Pinned Ambition (Garret)');
+        expect(compGm).not.toContain('Pinned Ambition (Scout1)');
+    });
+});
+
+describe('Companion & NPC Class Tracking End-to-End & Codex UI', () => {
+    it('syncs party companions, benches departed allies preserving state, and restores them on rejoin without clobbering promoted/forced classes', () => {
+        const state = createEmptyClassSystemState('chat-party-sync', 'Warrior');
+
+        // 1. Initial enrollment
+        const enroll = syncPartyCompanionsIntoState(state, [
+            { name: 'Lyra', classLabel: 'Cleric' },
+            { name: 'Garret', classLabel: 'Fighter' },
+        ], { now: 100 });
+        expect(enroll).toMatchObject({ enrolled: 2, updated: 0, benched: 0 });
+        expect(state.companions.lyra).toMatchObject({ role: 'party', activeClassName: 'Cleric', mastery: 0 });
+        expect(state.companions.garret).toMatchObject({ role: 'party', activeClassName: 'Fighter', mastery: 0 });
+
+        // Progress Lyra to Paladin (promoted) with ambition and Garret with forced arc
+        applyMasteryDelta(state.companions.lyra, 65, 'Temple healing');
+        transitionClass(state.companions.lyra, { type: 'promotion', toClassName: 'Paladin', reason: 'Swore oath' });
+        applyMasteryDelta(state.companions.lyra, 25, 'Vigil');
+        setClassAmbition(state.companions.lyra, 'Solar Archon', {
+            steps: [{ id: 'sun-trial', label: 'Survive the sun trial', type: 'narrative', rule: null }],
+        });
+
+        transitionClass(state.companions.garret, { type: 'forced', toClassName: 'Thrall', cause: 'Captured' });
+
+        // 2. Garret leaves [PARTY] -> benched while preserving forcedArc, history, and mastery
+        const benchRes = syncPartyCompanionsIntoState(state, [
+            { name: 'Lyra', classLabel: 'Cleric' }, // stale [PARTY] label must NOT overwrite Paladin!
+        ], { now: 200 });
+        expect(benchRes).toMatchObject({ enrolled: 0, updated: 1, benched: 1 });
+        expect(state.companions.lyra.activeClassName).toBe('Paladin');
+        expect(state.companions.lyra.mastery).toBe(25);
+        expect(state.companions.garret.role).toBe('benched');
+        expect(state.companions.garret.activeClassName).toBe('Thrall');
+        expect(state.companions.garret.forcedArc?.className).toBe('Thrall');
+        expect(state.companions.garret.history.fighter).toBeTruthy();
+
+        // 3. Garret rejoins [PARTY] -> restored to role='party' without clobbering Thrall or Lyra's Paladin/ambition
+        const rejoinRes = syncPartyCompanionsIntoState(state, [
+            { name: 'Lyra', classLabel: 'Cleric' },
+            { name: 'Garret', classLabel: 'Fighter' },
+        ], { now: 300 });
+        expect(rejoinRes).toMatchObject({ enrolled: 0, updated: 2, benched: 0 });
+        expect(state.companions.garret.role).toBe('party');
+        expect(state.companions.garret.activeClassName).toBe('Thrall');
+        expect(state.companions.garret.forcedArc?.className).toBe('Thrall');
+        expect(state.companions.lyra.activeClassName).toBe('Paladin');
+        expect(state.companions.lyra.ambition?.targetName).toBe('Solar Archon');
+    });
+
+    it('routes [CharName] annotations cleanly across PC, companions, NPCs, paused companions, auto-mastery at 100/100, and trackCompanions=false', () => {
+        const settings = makeSettings({ classSystemRequireCapstone: true });
+        const state = createEmptyClassSystemState('chat-routing', 'Warrior');
+        syncPartyCompanionsIntoState(state, [
+            { name: 'Lyra', classLabel: 'Cleric' },
+            { name: 'Bram', classLabel: 'Fighter' },
+        ], { now: 100 });
+        applyMasteryDelta(state.companions.lyra, 92, 'Prior battles');
+        state.companions.bram.paused = true;
+
+        const narrative = [
+            '*(Class mastery progress [Aria]: Warrior +moderate — Held the shield wall)*',
+            '*(Class mastery progress [Lyra]: Cleric +moderate — Turned the undead horde)*',
+            '*(Class mastery progress [Lady Vespera]: Warlock +major — Channeled abyssal pact)*',
+            '*(Class mastery progress [Bram]: Fighter +major — Ignored because paused)*',
+        ].join('\n');
+
+        // trackCompanions: false skips targeted companion/NPC annotations without mutating {{user}}
+        const offState = normalizeClassSystemState(JSON.parse(JSON.stringify(state)), 'chat-routing');
+        const offRes = applyClassSystemAnnotations(offState, narrative, settings.skillRegistry, {
+            trackCompanions: false,
+            pcName: 'Aria',
+            requireCapstone: true,
+            messageKey: 'off-1',
+        });
+        expect(offState.mastery).toBe(12); // [Aria] routed to PC
+        expect(offState.companions.lyra.mastery).toBe(92); // unchanged
+        expect(offState.companions['lady-vespera']).toBeUndefined(); // NPC not created
+        expect(offRes.applied.filter(a => a.result?.skippedCompanion)).toHaveLength(3);
+
+        // trackCompanions: true routes [Aria] to PC, auto-creates Lady Vespera NPC, skips paused Bram, and auto-masters Lyra at 100/100 despite requireCapstone: true!
+        const onRes = applyClassSystemAnnotations(state, narrative, settings.skillRegistry, {
+            trackCompanions: true,
+            pcName: 'Aria',
+            requireCapstone: true,
+            messageKey: 'on-1',
+        });
+        expect(state.mastery).toBe(12); // [Aria] routed to {{user}}
+        expect(state.companions.lyra.mastery).toBe(100);
+        expect(state.companions.lyra.capstonePending).toBe(false);
+        expect(state.companions.lyra.history.cleric.mastered).toBe(true);
+        expect(state.companions['lady-vespera']).toMatchObject({
+            name: 'Lady Vespera',
+            role: 'npc',
+            activeClassName: 'Warlock',
+            mastery: 25,
+        });
+        expect(state.companions.bram.mastery).toBe(0);
+        expect(onRes.applied.some(a => a.result?.paused === true)).toBe(true);
+    });
+
+    it('applies party combat and level-up mastery ticks with partyNames filtering, solo-fight opt-out, paused skipping, and auto-mastery at 100/100', () => {
+        const state = createEmptyClassSystemState('chat-ticks', 'Warrior');
+        syncPartyCompanionsIntoState(state, [
+            { name: 'Lyra', classLabel: 'Cleric' },
+            { name: 'Garret', classLabel: 'Fighter' },
+            { name: 'Sera', classLabel: 'Mage' },
+        ], { now: 100 });
+        state.companions.sera.paused = true;
+        applyMasteryDelta(state.companions.lyra, 90, 'Earlier combat');
+
+        // 1. partyNames omitted -> ticks all active non-paused party companions (Lyra & Garret, skips paused Sera)
+        const allTick = applyPartyCombatMasteryTicks(state, { enemyTier: 'soldier', outcome: 'victory' }, { requireCapstone: true });
+        expect(allTick.map(r => r.companionId)).toEqual(['lyra', 'garret']);
+        expect(state.companions.lyra.mastery).toBe(98); // +8
+        expect(state.companions.garret.mastery).toBe(8);
+        expect(state.companions.sera.mastery).toBe(0);
+
+        // 2. partyNames provided -> filters to matching companion only
+        const filteredTick = applyPartyCombatMasteryTicks(state, {
+            enemyTier: 'minion',
+            outcome: 'victory',
+            partyNames: ['Garret'],
+        });
+        expect(filteredTick.map(r => r.companionId)).toEqual(['garret']);
+        expect(state.companions.garret.mastery).toBe(14); // 8 + 6
+        expect(state.companions.lyra.mastery).toBe(98);
+
+        // 3. partyNames: [] (solo fight) -> ticks 0 companions
+        const soloTick = applyPartyCombatMasteryTicks(state, {
+            enemyTier: 'boss',
+            outcome: 'victory',
+            partyNames: [],
+        });
+        expect(soloTick).toHaveLength(0);
+        expect(state.companions.lyra.mastery).toBe(98);
+        expect(state.companions.garret.mastery).toBe(14);
+
+        // 4. applyPartyLevelUpMasteryTicks ticks active non-paused party companions (+15) and auto-masters at 100/100 even when requireCapstone: true
+        const lvlTicks = applyPartyLevelUpMasteryTicks(state, 4, { requireCapstone: true });
+        expect(lvlTicks.map(r => r.companionId)).toEqual(['lyra', 'garret']);
+        expect(state.companions.lyra.mastery).toBe(100);
+        expect(state.companions.lyra.capstonePending).toBe(false);
+        expect(state.companions.lyra.history.cleric.mastered).toBe(true);
+        expect(state.companions.garret.mastery).toBe(29); // 14 + 15
+        expect(state.companions.sera.mastery).toBe(0);
+    });
+
+    it('renders closed-by-default Planted Hooks (Spoiler) drawer and companion character switcher/banner in buildClassCodexMarkup', () => {
+        const settings = makeSettings({ classSystemTrackCompanions: true });
+        upsertSkillClass(settings, makeClassCard('Warrior'));
+        upsertSkillClass(settings, makeClassCard('Cleric'));
+
+        const state = createEmptyClassSystemState('chat-ui-comp', 'Warrior');
+        setClassAmbition(state, 'Knight', {
+            steps: [{ id: 'earn-oath', label: 'Swear fealty to the Crown', type: 'narrative', rule: null }],
+        });
+        recordAmbitionHook(state, 'Baroness awaits at Highkeep', { className: 'Knight', stepId: 'earn-oath' });
+
+        syncPartyCompanionsIntoState(state, [{ name: 'Lyra', classLabel: 'Cleric' }], { now: 100 });
+        applyMasteryDelta(state.companions.lyra, 55, 'Sanctuary healing');
+        setClassAmbition(state.companions.lyra, 'Paladin', {
+            steps: [{ id: 'dawn-vow', label: 'Take the Dawn Vow', type: 'narrative', rule: null }],
+        });
+        recordAmbitionHook(state.companions.lyra, 'Silver Dawn envoy arrived in town', {
+            className: 'Paladin',
+            stepId: 'dawn-vow',
+        });
+
+        // PC view: closed-by-default hooks drawer (NO open attribute) + char switcher
+        const pcHtml = buildClassCodexMarkup(state, settings.skillRegistry, settings, { pcName: 'Aria' });
+        expect(pcHtml).toContain('<details class="rt-cs-hooks-drawer">');
+        expect(pcHtml).not.toMatch(/<details\s+class="rt-cs-hooks-drawer"\s+open/i);
+        expect(pcHtml).toContain('Planted Hooks (Spoiler)');
+        expect(pcHtml).toContain('Baroness awaits at Highkeep');
+        expect(pcHtml).toContain('class="rt-cs-char-switcher"');
+        expect(pcHtml).not.toContain('class="rt-cs-companion-bar"');
+
+        // Companion view: .rt-cs-char-switcher + .rt-cs-companion-bar + companion's active class, mastery bar, ambition, and closed hooks drawer
+        const compHtml = buildClassCodexMarkup(state, settings.skillRegistry, settings, {
+            pcName: 'Aria',
+            selectedCharacterId: 'lyra',
+        });
+        expect(compHtml).toContain('class="rt-cs-char-switcher"');
+        expect(compHtml).toContain('class="rt-cs-companion-bar"');
+        expect(compHtml).toContain('Lyra — Active: Cleric');
+        expect(compHtml).toContain('55/100');
+        expect(compHtml).toContain('rt-cs-bar-fill');
+        expect(compHtml).toContain('Ambition: Paladin');
+        expect(compHtml).toContain('<details class="rt-cs-hooks-drawer">');
+        expect(compHtml).not.toMatch(/<details\s+class="rt-cs-hooks-drawer"\s+open/i);
+        expect(compHtml).toContain('Silver Dawn envoy arrived in town');
+    });
+});
 

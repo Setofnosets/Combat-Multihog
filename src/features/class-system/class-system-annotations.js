@@ -2,9 +2,11 @@
  * class-system-annotations.js — deterministic parser for inline GM narrative
  * annotations used by the Dynamic Class System.
  *
- * Extracts all 12 annotation event types in exact order of appearance while
+ * Extracts all annotation event types in exact order of appearance while
  * tolerating italic wrappers, arrow variants (`→`, `->`, `=>`), dash variants
- * (`—`, `–`, `-`), and minor punctuation differences.
+ * (`—`, `–`, `-`), optional `[CharName]` target tags, `[step-id]` tokens,
+ * hidden HTML comment ambition hooks (`<!-- Ambition hook: ... -->`), and
+ * minor punctuation differences.
  */
 
 import {
@@ -19,6 +21,47 @@ function clean(value) {
 
 function stripTrailingPunctuation(value) {
     return clean(value).replace(/[.,;:]+$/, '').trim();
+}
+
+function stripOuterFormatting(value) {
+    let text = clean(value);
+    let prev = '';
+    while (text && text !== prev) {
+        prev = text;
+        text = text
+            .replace(/^(\*\*|__|\*|_|`|["'“”‘’])+/, '')
+            .replace(/(\*\*|__|\*|_|`|["'“”‘’])+$/, '')
+            .trim();
+    }
+    return text;
+}
+
+function cleanTargetCharacter(raw) {
+    return stripOuterFormatting(raw).slice(0, 80).trim();
+}
+
+function cleanStepId(raw) {
+    return String(raw ?? '')
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9_-]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 60);
+}
+
+function extractStepIdFromTarget(rawClassPart) {
+    const source = stripOuterFormatting(rawClassPart);
+    if (!source) return { className: '', stepId: '' };
+    const match = source.match(/^(.*?)\s*\[\s*([^\]]+?)\s*\]\s*$/);
+    if (!match) {
+        return { className: sanitizeClassDisplayName(source), stepId: '' };
+    }
+    const beforeBracket = clean(match[1]);
+    const stepId = cleanStepId(match[2]);
+    return {
+        className: beforeBracket ? sanitizeClassDisplayName(beforeBracket) : '',
+        stepId,
+    };
 }
 
 /**
@@ -80,6 +123,30 @@ function extractParenthesizedSpans(text) {
         offset += line.length + 1;
     }
 
+    return spans;
+}
+
+/**
+ * Scan HTML comment segments (`<!-- ... -->`) across lines.
+ * @param {string} text
+ * @returns {Array<{ inner: string, raw: string, index: number, source: 'comment' }>}
+ */
+function extractHtmlCommentSpans(text) {
+    const source = String(text || '');
+    const spans = [];
+    const rx = /<!--([\s\S]*?)-->/g;
+    let match;
+    while ((match = rx.exec(source)) !== null) {
+        const inner = match[1].trim();
+        if (inner) {
+            spans.push({
+                inner,
+                raw: match[0],
+                index: match.index,
+                source: 'comment',
+            });
+        }
+    }
     return spans;
 }
 
@@ -169,23 +236,74 @@ function normalizeRevealCategory(raw) {
     return 'discoverable';
 }
 
+function parseAmbitionHookAnnotations(body, span) {
+    // 13b. Ambition hook closed:
+    // <!-- Ambition hook closed [Char]: <ClassName> [<step-id>] — <summary> -->
+    let match = body.match(/^ambition\s+hook\s+(?:closed|resolved|retired|expired|dismissed|dropped)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawHead, detail } = splitNameAndDetail(match[2], ['reason', 'lead', 'hook', 'summary']);
+        const { className, stepId } = extractStepIdFromTarget(rawHead);
+        if (detail || stepId) {
+            return {
+                type: 'ambition_hook_closed',
+                targetCharacter,
+                className,
+                stepId,
+                summary: detail,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    // 13a. Ambition hook planted:
+    // <!-- Ambition hook [Char]: <ClassName> [<step-id>] — <summary> -->
+    match = body.match(/^ambition\s+hook(?:\s+planted)?(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
+    if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawHead, detail } = splitNameAndDetail(match[2], ['lead', 'hook', 'note', 'summary', 'detail']);
+        const { className, stepId } = extractStepIdFromTarget(rawHead);
+        if (detail) {
+            return {
+                type: 'ambition_hook',
+                targetCharacter,
+                className,
+                stepId,
+                summary: detail,
+                raw: span.raw,
+                index: span.index,
+            };
+        }
+    }
+
+    return null;
+}
+
 function parseSingleAnnotation(span) {
     const body = clean(span.inner);
     if (!body) return null;
 
+    // HTML comments only parse ambition_hook and ambition_hook_closed.
+    if (span.source === 'comment') {
+        return parseAmbitionHookAnnotations(body, span);
+    }
+
     // 1. Mastery progress:
     // *(Class mastery progress: <ClassName> +<minor|moderate|major|N> — <reason>)*
-    let match = body.match(/^class\s+mastery\s+progress\s*:\s*(.+?)\s+\+?(minor|moderate|major|\d+)\b(?:\s*(?:[—–:]|\s-\s|\.)\s*(.+))?$/i);
+    let match = body.match(/^class\s+mastery\s+progress(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+?)\s+\+?(minor|moderate|major|\d+)\b(?:\s*(?:[—–:]|\s-\s|\.)\s*(.+))?$/i);
     if (match) {
-        const resolved = resolveMasteryAmount(match[2]);
-        const className = sanitizeClassDisplayName(stripTrailingPunctuation(match[1]));
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const resolved = resolveMasteryAmount(match[3]);
+        const className = sanitizeClassDisplayName(stripTrailingPunctuation(match[2]));
         if (className && resolved) {
             return {
                 type: 'mastery_progress',
+                targetCharacter,
                 className,
                 amount: resolved.amount,
                 amountLabel: resolved.amountLabel,
-                reason: clean(match[3] || ''),
+                reason: clean(match[4] || ''),
                 raw: span.raw,
                 index: span.index,
             };
@@ -195,15 +313,17 @@ function parseSingleAnnotation(span) {
     // 2. Mastery achieved:
     // *(Class mastery: <ClassName>. Mastery achieved)*
     // *(Class mastery achieved: <ClassName>)*
-    match = body.match(/^class\s+mastery\s*:\s*(.+?)\s*(?:[.—–]|\s-\s)\s*mastery\s+achieved\b(?:\s*[—–\-:.]\s*(.+))?$/i)
-        || body.match(/^class\s+mastery\s+achieved\s*:\s*(.+?)(?:\s*(?:[—–:]|\s-\s|\.)\s*(.+))?$/i);
+    match = body.match(/^class\s+mastery(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+?)\s*(?:[.—–]|\s-\s)\s*mastery\s+achieved\b(?:\s*[—–\-:.]\s*(.+))?$/i)
+        || body.match(/^class\s+mastery\s+achieved(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+?)(?:\s*(?:[—–:]|\s-\s|\.)\s*(.+))?$/i);
     if (match) {
-        const className = sanitizeClassDisplayName(stripTrailingPunctuation(match[1]));
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const className = sanitizeClassDisplayName(stripTrailingPunctuation(match[2]));
         if (className) {
             return {
                 type: 'mastery_achieved',
+                targetCharacter,
                 className,
-                reason: clean(match[2] || ''),
+                reason: clean(match[3] || ''),
                 raw: span.raw,
                 index: span.index,
             };
@@ -212,14 +332,16 @@ function parseSingleAnnotation(span) {
 
     // 3. Forced class change:
     // *(Forced class change: <OldClass> → <NewClass>. Cause: <...>)*
-    match = body.match(/^forced\s+class\s+change\s*:\s*(.+?)\s*(?:→|->|=>)\s*(.+)$/i);
+    match = body.match(/^forced\s+class\s+change(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+?)\s*(?:→|->|=>)\s*(.+)$/i);
     if (match) {
-        const oldClass = sanitizeClassDisplayName(stripTrailingPunctuation(match[1]));
-        const { name: rawNewClass, detail: cause } = splitNameAndDetail(match[2], ['cause', 'reason']);
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const oldClass = sanitizeClassDisplayName(stripTrailingPunctuation(match[2]));
+        const { name: rawNewClass, detail: cause } = splitNameAndDetail(match[3], ['cause', 'reason']);
         const newClass = sanitizeClassDisplayName(rawNewClass);
         if (oldClass && newClass) {
             return {
                 type: 'forced_class_change',
+                targetCharacter,
                 oldClass,
                 newClass,
                 cause,
@@ -234,13 +356,15 @@ function parseSingleAnnotation(span) {
     // *(Class reclaimed: <ClassName>. Reason: <...>)*
     // *(Class unsealed: <ClassName>)*
     // *(Class seal broken: <ClassName>)*
-    match = body.match(/^class\s+(?:reclaimed|unsealed|restored|seal\s+broken)\s*:\s*(.+)$/i);
+    match = body.match(/^class\s+(?:reclaimed|unsealed|restored|seal\s+broken)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
     if (match) {
-        const { name: rawClassName, detail: reason } = splitNameAndDetail(match[1], ['reason', 'cause']);
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawClassName, detail: reason } = splitNameAndDetail(match[2], ['reason', 'cause']);
         const className = sanitizeClassDisplayName(rawClassName);
         if (className) {
             return {
                 type: 'class_reclaimed',
+                targetCharacter,
                 className,
                 reason,
                 raw: span.raw,
@@ -251,14 +375,16 @@ function parseSingleAnnotation(span) {
 
     // 4. Class change:
     // *(Class change: <OldClass> → <NewClass>. Reason: <...>)*
-    match = body.match(/^class\s+change\s*:\s*(.+?)\s*(?:→|->|=>)\s*(.+)$/i);
+    match = body.match(/^class\s+change(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+?)\s*(?:→|->|=>)\s*(.+)$/i);
     if (match) {
-        const oldClass = sanitizeClassDisplayName(stripTrailingPunctuation(match[1]));
-        const { name: rawNewClass, detail: reason } = splitNameAndDetail(match[2], ['reason', 'cause']);
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const oldClass = sanitizeClassDisplayName(stripTrailingPunctuation(match[2]));
+        const { name: rawNewClass, detail: reason } = splitNameAndDetail(match[3], ['reason', 'cause']);
         const newClass = sanitizeClassDisplayName(rawNewClass);
         if (oldClass && newClass) {
             return {
                 type: 'class_change',
+                targetCharacter,
                 oldClass,
                 newClass,
                 reason,
@@ -270,11 +396,13 @@ function parseSingleAnnotation(span) {
 
     // 5. Hybrid class formed:
     // *(Hybrid class formed: <HybridName> — combines <ClassA> and <ClassB>. Reason: <...>)*
-    match = body.match(/^hybrid\s+class\s+formed\s*:\s*(.+)$/i);
+    match = body.match(/^hybrid\s+class\s+formed(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
     if (match) {
-        const { name: beforeReason, detail: reason } = splitNameAndDetail(match[1], ['reason', 'cause']);
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const rest = match[2];
+        const { name: beforeReason, detail: reason } = splitNameAndDetail(rest, ['reason', 'cause']);
         const combineMatch = beforeReason.match(/^(.+?)\s*(?:[—–:]|\s-\s)\s*combines\s+(.+)$/i)
-            || match[1].match(/^(.+?)\s*(?:[—–:]|\s-\s)\s*combines\s+(.+?)(?:\.\s*(?:reason\s*:\s*)?(.+))?$/i);
+            || rest.match(/^(.+?)\s*(?:[—–:]|\s-\s)\s*combines\s+(.+?)(?:\.\s*(?:reason\s*:\s*)?(.+))?$/i);
         if (combineMatch) {
             const className = sanitizeClassDisplayName(stripTrailingPunctuation(combineMatch[1]));
             const parents = parseParentsClause(combineMatch[2]).map(p => sanitizeClassDisplayName(p)).filter(Boolean);
@@ -282,6 +410,7 @@ function parseSingleAnnotation(span) {
             if (className) {
                 return {
                     type: 'hybrid_formed',
+                    targetCharacter,
                     className,
                     parents,
                     reason: finalReason,
@@ -294,6 +423,7 @@ function parseSingleAnnotation(span) {
         if (className) {
             return {
                 type: 'hybrid_formed',
+                targetCharacter,
                 className,
                 parents: [],
                 reason,
@@ -305,9 +435,10 @@ function parseSingleAnnotation(span) {
 
     // 6. Potential hybrid discovered:
     // *(Potential hybrid discovered: <HybridName> — combines <ClassA> and <ClassB>. Condition: <...>)*
-    match = body.match(/^potential\s+hybrid\s+discovered\s*:\s*(.+)$/i);
+    match = body.match(/^potential\s+hybrid\s+discovered(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
     if (match) {
-        const { name: beforeCond, detail: condition } = splitNameAndDetail(match[1], ['condition', 'requirement', 'description']);
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: beforeCond, detail: condition } = splitNameAndDetail(match[2], ['condition', 'requirement', 'description']);
         const combineMatch = beforeCond.match(/^(.+?)\s*(?:[—–:]|\s-\s)\s*combines\s+(.+)$/i);
         if (combineMatch) {
             const className = sanitizeClassDisplayName(stripTrailingPunctuation(combineMatch[1]));
@@ -315,6 +446,7 @@ function parseSingleAnnotation(span) {
             if (className) {
                 return {
                     type: 'potential_hybrid',
+                    targetCharacter,
                     className,
                     parents,
                     condition,
@@ -327,6 +459,7 @@ function parseSingleAnnotation(span) {
         if (className) {
             return {
                 type: 'potential_hybrid',
+                targetCharacter,
                 className,
                 parents: [],
                 condition,
@@ -338,9 +471,10 @@ function parseSingleAnnotation(span) {
 
     // 7. Class option revealed:
     // *(Class option revealed: <ClassName> — <Promotion Path|Hybrid|Discoverable>. Condition: <...>)*
-    match = body.match(/^class\s+option\s+revealed\s*:\s*(.+)$/i);
+    match = body.match(/^class\s+option\s+revealed(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
     if (match) {
-        const { name: head, detail: condition } = splitNameAndDetail(match[1], ['condition', 'requirement', 'description']);
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: head, detail: condition } = splitNameAndDetail(match[2], ['condition', 'requirement', 'description']);
         const extracted = extractCategoryAndCleanName(head);
         let className = extracted.name;
         let category = extracted.category;
@@ -355,6 +489,7 @@ function parseSingleAnnotation(span) {
         if (className) {
             return {
                 type: 'option_revealed',
+                targetCharacter,
                 className,
                 category,
                 condition,
@@ -366,13 +501,15 @@ function parseSingleAnnotation(span) {
 
     // 8. Class option lost:
     // *(Class option lost: <ClassName>. Reason: <...>)*
-    match = body.match(/^class\s+option\s+lost\s*:\s*(.+)$/i);
+    match = body.match(/^class\s+option\s+lost(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
     if (match) {
-        const { name: rawClassName, detail: reason } = splitNameAndDetail(match[1], ['reason', 'cause']);
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawClassName, detail: reason } = splitNameAndDetail(match[2], ['reason', 'cause']);
         const className = sanitizeClassDisplayName(rawClassName);
         if (className) {
             return {
                 type: 'option_lost',
+                targetCharacter,
                 className,
                 reason,
                 raw: span.raw,
@@ -383,16 +520,18 @@ function parseSingleAnnotation(span) {
 
     // 9. Class option updated:
     // *(Class option updated: <ClassName>. New condition: <...>)*
-    match = body.match(/^class\s+option\s+updated\s*:\s*(.+)$/i);
+    match = body.match(/^class\s+option\s+updated(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
     if (match) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
         const { name: rawClassName, detail: condition } = splitNameAndDetail(
-            match[1],
+            match[2],
             ['new condition', 'updated condition', 'condition', 'requirement', 'new description', 'description'],
         );
         const className = sanitizeClassDisplayName(rawClassName);
         if (className) {
             return {
                 type: 'option_updated',
+                targetCharacter,
                 className,
                 condition,
                 raw: span.raw,
@@ -406,13 +545,15 @@ function parseSingleAnnotation(span) {
     // *(Class option ready: <ClassName>. Reason: <...>)*
     // *(Class option ready: <ClassName> — <reason>)*
     // *(Class option unlocked: <ClassName>)*
-    match = body.match(/^class\s+option\s+(?:ready|unlocked)\s*:\s*(.+)$/i);
+    match = body.match(/^class\s+option\s+(?:ready|unlocked)(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
     if (match) {
-        const { name: rawClassName, detail: reason } = splitNameAndDetail(match[1], ['reason', 'cause']);
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawClassName, detail: reason } = splitNameAndDetail(match[2], ['reason', 'cause']);
         const className = sanitizeClassDisplayName(rawClassName);
         if (className) {
             return {
                 type: 'option_ready',
+                targetCharacter,
                 className,
                 reason,
                 raw: span.raw,
@@ -423,13 +564,15 @@ function parseSingleAnnotation(span) {
 
     // 10. Ambition set:
     // *(Ambition set: <ClassName>)*
-    match = body.match(/^ambition\s+set\s*:\s*(.+)$/i);
+    match = body.match(/^ambition\s+set(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
     if (match) {
-        const { name: rawClassName, detail: note } = splitNameAndDetail(match[1], ['note', 'reason']);
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawClassName, detail: note } = splitNameAndDetail(match[2], ['note', 'reason']);
         const className = sanitizeClassDisplayName(rawClassName);
         if (className) {
             return {
                 type: 'ambition_set',
+                targetCharacter,
                 className,
                 note,
                 raw: span.raw,
@@ -439,13 +582,15 @@ function parseSingleAnnotation(span) {
     }
 
     // 11. Ambition cleared:
-    // *(Ambition cleared: <ClassName>)* or *(Ambition cleared)*
-    match = body.match(/^ambition\s+cleared(?:\s*:\s*(.+))?$/i);
+    // *(Ambition cleared: <ClassName>)* or *(Ambition cleared)* or *(Ambition cleared [Lyra])*
+    match = body.match(/^ambition\s+cleared(?:\s*\[\s*([^\]]+?)\s*\])?(?:\s*:\s*(.+))?$/i);
     if (match) {
-        const { name: rawClassName, detail: reason } = splitNameAndDetail(match[1] || '', ['reason']);
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawClassName, detail: reason } = splitNameAndDetail(match[2] || '', ['reason']);
         const className = sanitizeClassDisplayName(rawClassName);
         return {
             type: 'ambition_cleared',
+            targetCharacter,
             className,
             reason,
             raw: span.raw,
@@ -454,15 +599,18 @@ function parseSingleAnnotation(span) {
     }
 
     // 12. Ambition progress:
-    // *(Ambition progress: <ClassName>. Milestone: <...>)*
-    match = body.match(/^ambition\s+progress\s*:\s*(.+)$/i);
+    // *(Ambition progress: <ClassName> [<step-id>]. Milestone: <...>)*
+    match = body.match(/^ambition\s+progress(?:\s*\[\s*([^\]]+?)\s*\])?\s*:\s*(.+)$/i);
     if (match) {
-        const { name: rawClassName, detail: milestone } = splitNameAndDetail(match[1], ['milestone', 'step', 'progress']);
-        const className = sanitizeClassDisplayName(rawClassName);
-        if (className) {
+        const targetCharacter = cleanTargetCharacter(match[1]);
+        const { name: rawClassPart, detail: milestone } = splitNameAndDetail(match[2], ['milestone', 'step', 'progress']);
+        const { className, stepId } = extractStepIdFromTarget(rawClassPart);
+        if (className || stepId) {
             return {
                 type: 'ambition_progress',
+                targetCharacter,
                 className,
+                stepId,
                 milestone,
                 raw: span.raw,
                 index: span.index,
@@ -470,7 +618,8 @@ function parseSingleAnnotation(span) {
         }
     }
 
-    return null;
+    // 13. Defensive parenthesized fallback for Ambition hook / Ambition hook closed:
+    return parseAmbitionHookAnnotations(body, span);
 }
 
 /**
@@ -482,7 +631,10 @@ function parseSingleAnnotation(span) {
  */
 export function parseClassSystemAnnotations(narrativeText) {
     if (!narrativeText || typeof narrativeText !== 'string') return [];
-    const spans = extractParenthesizedSpans(narrativeText);
+    const spans = [
+        ...extractParenthesizedSpans(narrativeText),
+        ...extractHtmlCommentSpans(narrativeText),
+    ].sort((a, b) => a.index - b.index);
     const results = [];
     for (const span of spans) {
         const parsed = parseSingleAnnotation(span);

@@ -114,6 +114,8 @@ import {
 import {
     applyCombatMasteryTick,
     applyLevelUpMasteryTick,
+    applyPartyCombatMasteryTicks,
+    applyPartyLevelUpMasteryTicks,
 } from './src/features/class-system/class-system-engine.js';
 import { captureClassSystemSnapshot } from './src/features/class-system/class-system-store.js';
 import { stripClassSystemBlock } from './src/features/class-system/class-system-memo.js';
@@ -3473,15 +3475,23 @@ async function runStateModelPass(narrativeOutput, isFullContext = false, overrid
                         const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
                         if (narratedCombatEnded) {
                             const beforeTick = captureClassSystemSnapshot(csState);
+                            const registry = ensureSkillRegistry(settings);
                             applyCombatMasteryTick(
                                 csState,
                                 { outcome: 'victory', enemyTier: 'soldier', title: 'Narrated Combat' },
                                 {
                                     requireCapstone: settings.classSystemRequireCapstone === true,
-                                    registry: ensureSkillRegistry(settings),
+                                    registry,
                                     level,
                                 },
                             );
+                            if (settings.classSystemTrackCompanions === true) {
+                                applyPartyCombatMasteryTicks(
+                                    csState,
+                                    { outcome: 'victory', enemyTier: 'soldier', title: 'Narrated Combat' },
+                                    { registry, level },
+                                );
+                            }
                             recordClassSystemSwipeMutation(SillyTavern.getContext()?.chat, settings, passChatId, beforeTick, csState);
                         }
                         syncClassSystemIntoMemoAndPersist(settings, passChatId, csState, { save: false, updateUi: false });
@@ -3794,10 +3804,23 @@ function getClassSystemUiDeps() {
             if (typeof refreshRenderedView === 'function') refreshRenderedView();
         },
         onStateChanged: ({ settings, reason } = {}) => {
-            if (reason !== 'toggle_enabled') return;
             const s = settings || getSettings();
             const chatId = getActiveChatId();
             if (!s || !chatId) return;
+            if (reason === 'toggle_track_companions') {
+                if (s.classSystemEnabled === true) {
+                    const csState = ensureChatClassSystemState(s, chatId);
+                    if (csState) {
+                        syncClassSystemIntoMemoAndPersist(s, chatId, csState);
+                        scheduleMissingClassCompilations(s, chatId, csState, s.currentMemo || '');
+                        if (typeof syncMemoView === 'function') syncMemoView();
+                        if (typeof refreshRenderedView === 'function') refreshRenderedView();
+                        try { document.dispatchEvent(new CustomEvent('rt_class_system_changed')); } catch (_) { /* non-fatal */ }
+                    }
+                }
+                return;
+            }
+            if (reason !== 'toggle_enabled') return;
             if (s.classSystemEnabled === true) {
                 bootstrapClassSystemForActiveChat(s, chatId, { forceSync: true });
             } else {
@@ -3830,10 +3853,14 @@ function handleLevelUp() {
             if (csState) {
                 const beforeTick = captureClassSystemSnapshot(csState);
                 const { level } = extractPcClassAndLevelFromMemo(settings.currentMemo);
+                const registry = ensureSkillRegistry(settings);
                 applyLevelUpMasteryTick(csState, level, {
                     requireCapstone: settings.classSystemRequireCapstone === true,
-                    registry: ensureSkillRegistry(settings),
+                    registry,
                 });
+                if (settings.classSystemTrackCompanions === true) {
+                    applyPartyLevelUpMasteryTicks(csState, level, { registry });
+                }
                 recordClassSystemSwipeMutation(SillyTavern.getContext()?.chat, settings, chatId, beforeTick, csState);
                 syncClassSystemIntoMemoAndPersist(settings, chatId, csState);
             }
@@ -6894,11 +6921,25 @@ function organizeConnectionSettingsUI() {
                     const csState = ensureChatClassSystemState(s, chatId);
                     if (!csState) return;
                     const { level } = extractPcClassAndLevelFromMemo(s.currentMemo);
+                    const registry = ensureSkillRegistry(s);
                     applyCombatMasteryTick(csState, detail, {
                         requireCapstone: s.classSystemRequireCapstone === true,
-                        registry: ensureSkillRegistry(s),
+                        registry,
                         level,
                     });
+                    if (s.classSystemTrackCompanions === true) {
+                        const companionOutcome = Array.isArray(detail.state?.units)
+                            ? {
+                                ...detail,
+                                partyNames: detail.state.units
+                                    .filter(u => u && !u.isPlayerCharacter && !u.isEnemy && !u.observing && u.side !== 'enemy'
+                                        && (u.side === 'party' || u.side === 'player' || u.side === 'ally' || u.isAlly === true || !u.side))
+                                    .map(u => String(u.name || '').trim())
+                                    .filter(Boolean),
+                            }
+                            : detail;
+                        applyPartyCombatMasteryTicks(csState, companionOutcome, { registry, level });
+                    }
                     syncClassSystemIntoMemoAndPersist(s, chatId, csState);
                     try { document.dispatchEvent(new CustomEvent('rt_class_system_changed')); } catch (_) { /* non-fatal */ }
                 } catch (err) {
