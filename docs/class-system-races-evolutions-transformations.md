@@ -130,7 +130,8 @@ All 19 new event types support optional `[CharName]` target prefixes (`targetCha
 ## 6. Engine, Loadout Merging & Compilers (`class-system-races.js`, `class-system-engine.js`)
 
 ### Core Race & Form Engine (`class-system-races.js`)
-- **Memo Extraction:** `extractSpeciesFromMemo(memo)` and `extractPartySpeciesFromMemo(memo)` parse `Species:`/`Race:` lines and multi-part `Name (Race, Class)` / `Name (Race / Class)` headers without misidentifying single-segment class headers (`Aria (Paladin):`).
+- **Memo & Player Card Extraction:** `extractSpeciesFromMemo(memo)`, `extractSpeciesFromPlayerCardBio(bio)`, `extractPcSpeciesFromContext(memo, settings, chatId)`, and `extractPartySpeciesFromMemo(memo)` parse `Species:`/`Race:`/`Ancestry:` lines, bold markdown or inline labels, multi-part `Name (Race, Class)` / `Name (Race / Class)` / `Name (Race - Class)` headers, `[CLASS_SYSTEM]` `Race:` fallbacks, and Lorebook Player Card `Species:` sections without misidentifying single-segment class headers (`Aria (Paladin):`).
+- **Draft-First Registry Seeding:** `registerRaceDraftInRegistry(settingsOrRegistry, raceId, raceName, options)` inserts uncompiled (`compiled: false`) Draft race entries with character owners into `registry.races` immediately when a character's race is seeded or set manually, without downgrading compiled Race Cards or blocking the UI on an LLM call.
 - **Race Lifecycle:** `setCharacterRace`, `awakenCharacterBloodline`, `evolveCharacterRace` (clean skill replacement — no passive stacking across stages), `applyForcedRaceChange` (seals prior race with `reclaimLocked: true`), `unlockReclaimRace`, `reclaimCharacterRace` (restores prior `awakened` state and clears `forcedRaceArc`).
 - **Roster & Forms:** `upsertEvolutionOption`, `upsertTransformationOption`, `setActiveTransformationForm`, `clearActiveTransformationForm`, `evaluateRaceTransitionEligibility`.
 - **Dedicated Lineage Ambition & Hidden Hook Engine:** `setLineageAmbition`, `clearLineageAmbition`, `evaluateLineageAmbitionStatus` (auto-evaluates `level`, `has_race`, `bloodline_awakened`, `mastered_count`), `advanceLineageAmbitionStep` (same stop-word-filtered `alreadyDone`/`mechanicalStep`/`unmatched` guards and auto-resolution of active step hooks), `recordLineageHook`, `closeLineageHook`, `removeLineageHook`.
@@ -142,17 +143,18 @@ All 19 new event types support optional `[CharName]` target prefixes (`targetCha
   - Combines racial `+1` bonuses with class tier bonuses under the shared global bounded accuracy caps (`≤ +2` save, `≤ +3` skill).
   - **Full-Shift Form (`replaceSkills: true`):** temporarily shelves normal class/capstone/racial skills and sets `allSkills = formSkills`; reverts cleanly on `clearActiveTransformationForm`.
   - **Additive Aspect Form (`replaceSkills: false`):** retains class + racial skills and appends `formSkills`.
-- `syncClassLoadoutToRegistry` tags skill owners with `{ type: 'race', name }` and `{ type: 'form', name }`.
+- `syncClassLoadoutToRegistry` registers active race Draft entries (via `registerRaceDraftInRegistry`) and tags skill owners with `{ type: 'race', name }` and `{ type: 'form', name }`.
 - `applyClassSystemAnnotations` routes all 19 race/evolution/transformation/lineage annotations through `applyRaceSystemAnnotation` (respecting `racesEnabled`, `evolutionsEnabled`, `transformationsEnabled`, and `[CharName]` companion targeting).
 
 ---
 
 ## 7. Prompts, Memo, Combat Consistency & Runtime
 
-- **GM Prompts (`class-system-prompts.js`):**
+- **GM & Tracker Prompts (`class-system-prompts.js`, `memo-processor.js`):**
   - Exported opt-in `DEFAULT_RACE_SYSTEM_ADDENDUM`, `DEFAULT_RACE_EVOLUTIONS_ADDENDUM`, and `DEFAULT_TRANSFORMATIONS_ADDENDUM`.
   - Extended `buildAmbitionHookLines(ambition, subjectName, { mode: 'class' | 'lineage' })`.
   - Injects `Active Race`, `Forced Race Arc Active`, `Sealed Past Races`, `Active Transformation Form`, `Known Evolutions`, `Known Transformations`, up to 6 **Canonical World Races** in-scene (for NPC/enemy consistency), and `raceAmbition` hook sections inside `[CLASS_AMBITION_HOOK]`.
+  - `buildModulesInstructionText` (`memo-processor.js`) injects opt-in `RACE REGISTRY:` guidance into `[CHARACTER]` and `[PARTY]` instructions when `classSystemEnabled && classSystemRacesEnabled` are both `true` so `Species:` lines stay populated.
 - **State Memo (`class-system-memo.js`):**
   - Appends compact `Race:`, `Forced Race Arc:`, `Active Form:`, `Lineage Goal:`, `Evolutions:`, and `Transformations:` lines inside `[CLASS_SYSTEM]` (never leaking hidden hooks).
   - Exported `syncSpeciesInMemo(memo, characterName, newRaceName, isPcOrOptions)` to update `Species:`/`Race:` lines or multi-part `(Race, Class)` headers in `[CHARACTER]` / `[PARTY]` on race evolution or forced race change.
@@ -160,17 +162,18 @@ All 19 new event types support optional `[CharName]` target prefixes (`targetCha
   - Encounter payloads include `knownRaces` (up to 12) and `knownForms` (up to 10) right alongside `knownClasses`.
   - `applyTransform` / `revertTransform` now support Additive Aspect Forms (`replaceSkills: false` with `form.skills`), appending deduplicated form skills onto the combatant and restoring `originalSkills` cleanly on revert.
   - Skill Registry status line displays race count alongside skills, forms, and classes.
-- **Runtime Hooks (`narrative-hooks.js`, `index.js`):**
-  - Auto-seeds PC & companion races from memo, compiles missing Race Cards & Form Cards in background (`scheduleMissingClassCompilations`), syncs `[CHARACTER]`/`[PARTY]` species headers on race transitions, suppresses toasts for hidden `lineage_hook` / `lineage_hook_closed` tags, and wires settings toggles (`toggle_races`, `toggle_race_evolutions`, `toggle_transformations`).
+- **Runtime Hooks & Character Creation (`narrative-hooks.js`, `character-creator.js`, `index.js`):**
+  - `ensureChatClassSystemState` and `initializeClassSystemForNewCharacter` auto-seed PC & companion races from memo or Player Card bio (or `fallbackRaceName`) and register Draft entries in `registry.races` immediately, mirroring active classes without blocking on LLM compilation; background `scheduleMissingClassCompilations` and the Codex's `Compile / Refresh Race Card` button perform compilation on demand.
+  - Syncs `[CHARACTER]`/`[PARTY]` species headers on race transitions, suppresses toasts for hidden `lineage_hook` / `lineage_hook_closed` tags, and wires settings toggles (`toggle_races_enabled`, `toggle_race_evolutions_enabled`, `toggle_transformations_enabled` plus legacy short names).
 
 ---
 
 ## 8. 3-Tab Class Codex UI (`class-system-ui.js`, `style.css`)
 
-When `classSystemRacesEnabled === true`, the Class Codex renders a 3-tab bar sharing the Character Switcher (`{{user}}` | Party | NPCs):
+When `classSystemRacesEnabled === true`, the Class Codex hydrates missing PC/companion race Drafts once on open (`hydrateCodexRacesOnOpen`) and renders a 3-tab bar sharing the Character Switcher (`{{user}}` | Party | NPCs):
 1. **`Classes`** — existing class progression, mastery track, Class Ambition, living roster, and past classes.
-2. **`Lineage & Forms`** — Active Race Card (innate skills, traits/affinities/weaknesses, Bloodline Awakening toggle, Compile/Edit/Change Race), Forced Race Arc banner, Lineage & Form Ambition + collapsed **Planted Hooks (Spoiler)** drawer, Racial Evolutions section, Transformations section (with Active Form banner & Shift toggle + Lorebook Discovery scan), and Lineage History / Sealed Races.
-3. **`Race Encyclopedia`** — campaign-wide catalog of `registry.races` (showing character membership, Compile/Edit/Delete/Assign) and `registry.forms` (`Additive Aspect` vs `Full-Shift` badge, Compile/Activate), plus quick "Add & Compile Race" and "Add & Compile Form" inputs.
+2. **`Lineage & Forms`** — Active Race Card (showing `Draft` badge until compiled, innate skills, traits/affinities/weaknesses, Bloodline Awakening toggle, Compile/Edit/instant Set or Change Race), Forced Race Arc banner, Lineage & Form Ambition + collapsed **Planted Hooks (Spoiler)** drawer, Racial Evolutions section, Transformations section (with Active Form banner & Shift toggle + Lorebook Discovery scan), and Lineage History / Sealed Races.
+3. **`Race Encyclopedia`** — campaign-wide catalog of `registry.races` (`Draft` & `Compiled` entries, showing character membership, Compile/Edit/Delete/instant Assign) and `registry.forms` (`Additive Aspect` vs `Full-Shift` badge, Compile/Activate), plus quick "Add & Compile Race" and "Add & Compile Form" inputs.
 
 ---
 
@@ -182,13 +185,14 @@ When `classSystemRacesEnabled === true`, the Class Codex renders a 3-tab bar sha
 | `src/features/skill-registry/skill-lorebook.js` | Mirror, prune, and hydrate `registry.races` (`multihogRace`) in `<prefix>_Skills` |
 | `src/features/class-system/class-system-constants.js` | `RACE_KINDS`, `CLASS_RACE_DEFAULT_AWAKEN_LEVEL` |
 | `src/features/class-system/class-system-store.js` | Per-character race, bloodline, `raceHistory`, `forcedRaceArc`, `raceRoster`, `activeForm*`, `raceAmbition` on PC & companions |
-| `src/features/class-system/class-system-races.js` | **New module:** memo species extraction, Race/Evolution/Transformation/Forced-Race/Lineage-Ambition engine, loadout computation, LLM Race/Form/Discovery compilers + fallbacks |
+| `src/features/class-system/class-system-races.js` | **New module:** memo & Player Card species extraction (`extractSpeciesFromPlayerCardBio`, `extractPcSpeciesFromContext`), `registerRaceDraftInRegistry`, Race/Evolution/Transformation/Forced-Race/Lineage-Ambition engine, loadout computation, LLM Race/Form/Discovery compilers + fallbacks |
 | `src/features/class-system/class-system-annotations.js` | 19 race/evolution/transformation/lineage annotation & hidden HTML hook parsers (`[CharName]` + `[step-id]`) |
-| `src/features/class-system/class-system-engine.js` | Merges race/form loadouts & bounded caps, supports Full-Shift shelving, delegates race annotations |
+| `src/features/class-system/class-system-engine.js` | Merges race/form loadouts & bounded caps, registers active race Draft in `syncClassLoadoutToRegistry`, supports Full-Shift shelving, delegates race annotations |
 | `src/features/class-system/class-system-prompts.js` | 3 opt-in addenda, `lineage` mode in `buildAmbitionHookLines`, Canonical World Races & active race/form context |
 | `src/features/class-system/class-system-memo.js` | Compact race/form/lineage lines in `[CLASS_SYSTEM]`, `syncSpeciesInMemo` |
-| `src/features/class-system/class-system-ui.js`, `style.css` | 3-tab Codex (`Classes` / `Lineage & Forms` / `Race Encyclopedia`), settings checkboxes & sub-options |
+| `memo-processor.js`, `character-creator.js` | Opt-in `RACE REGISTRY:` prompt hint in `[CHARACTER]`/`[PARTY]` instructions; PC race + Draft registry seeding in `initializeClassSystemForNewCharacter` |
+| `src/features/class-system/class-system-ui.js`, `style.css` | 3-tab Codex (`Classes` / `Lineage & Forms` / `Race Encyclopedia`), instant Draft-first Set/Assign Race, on-open race hydration, Draft badge, settings checkboxes & sub-options |
 | `src/features/tactical-combat/tactical-combat-agent.js`, `tactical-combat-engine.js`, `tactical-combat-settings.js` | `knownRaces`/`knownForms` combat context, additive form skill append/revert, registry status race count |
 | `src/state/defaults.js`, `src/state/settings.js`, `settings.html` | 3 opt-in settings & Settings UI checkboxes |
-| `narrative-hooks.js`, `index.js` | Memo species auto-seed, background Race/Form compilation, species sync, toast suppression/prefixing, toggle handlers |
-| `tests/class-system-races.test.js`, `tests/class-system.test.js`, `tests/settings-migration-combat-class.test.js`, `tests/skill-registry.test.js`, `tests/skill-registry-lorebook.test.js` | Unit & integration coverage across all new capabilities and per-swipe rollback |
+| `narrative-hooks.js`, `index.js` | Memo/Player-Card species auto-seed + Draft registration, background Race/Form compilation, species sync, toast suppression/prefixing, `toggle_*_enabled` handlers |
+| `tests/class-system-races.test.js`, `tests/class-system.test.js`, `tests/character-creator-class-init.test.js`, `tests/settings-migration-combat-class.test.js`, `tests/skill-registry.test.js`, `tests/skill-registry-lorebook.test.js` | Unit, Codex interactive UI, and integration coverage across all new capabilities and per-swipe rollback |

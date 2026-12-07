@@ -1911,6 +1911,14 @@ export function buildModulesInstructionText(settings, options = {}) {
                 p = `${p}\n${COMBAT_RESOLUTION_PROMPT_RULE}`;
             }
 
+            if (settings.classSystemEnabled === true && settings.classSystemRacesEnabled === true) {
+                if (key === 'character' && !/\bSpecies\s*:/i.test(p)) {
+                    p = `${p}\nRACE REGISTRY: Include a concise \`Species: <RaceName>\` line in [CHARACTER] (or format the header as \`Name (Species, Class): current/max HP\`) whenever the character's species/race is established.`;
+                } else if (key === 'party' && !/\bSpecies\s*:/i.test(p)) {
+                    p = `${p}\nRACE REGISTRY: When a party member's species/race is established, format their header as \`Name (Species, Class): current/max HP\` or include a concise \`Species: <RaceName>\` line.`;
+                }
+            }
+
             modulesText += `- [${key.toUpperCase()}]: ${p}\n`;
         }
     }
