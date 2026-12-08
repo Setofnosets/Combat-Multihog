@@ -29,6 +29,10 @@ import {
     clearActiveTransformationForm,
     compileRaceCardWithAgent,
     compileTransformationFormWithAgent,
+    DEFAULT_FORM_COMPILER_PROMPT,
+    DEFAULT_RACE_COMPILER_PROMPT,
+    DEFAULT_RACE_DISCOVERY_PROMPT,
+    discoverRaceOptionsWithAgent,
     evolveCharacterRace,
     extractPartySpeciesFromMemo,
     extractPcSpeciesFromContext,
@@ -1485,3 +1489,216 @@ describe('9. Interactive Class Codex Modal: Set Race, Assign Race, Delete & Auto
         }
     });
 });
+
+// ---------------------------------------------------------------------------
+// 10. Race Compiler Prompt Contract, Resilient Validation & Diagnostics
+// ---------------------------------------------------------------------------
+
+describe('10. Race Compiler Prompt Contract, Resilient Validation & Diagnostics', () => {
+    beforeEach(() => {
+        sendStateRequest.mockReset();
+    });
+
+    it('embeds concrete JSON Schema examples with required field names in race, form, and discovery compiler prompts', () => {
+        expect(DEFAULT_RACE_COMPILER_PROMPT).toContain('JSON Schema:');
+        for (const key of ['"name"', '"brief"', '"traits"', '"innateSkills"', '"bonus"', '"awakened"', '"awakeningTrigger"', '"evolutionSeeds"', '"mechanics"']) {
+            expect(DEFAULT_RACE_COMPILER_PROMPT).toContain(key);
+        }
+
+        expect(DEFAULT_FORM_COMPILER_PROMPT).toContain('JSON Schema:');
+        for (const key of ['"name"', '"notes"', '"replaceSkills"', '"skills"', '"duration"', '"mechanics"']) {
+            expect(DEFAULT_FORM_COMPILER_PROMPT).toContain(key);
+        }
+
+        expect(DEFAULT_RACE_DISCOVERY_PROMPT).toContain('JSON Schema:');
+        for (const key of ['"evolutions"', '"transformations"', '"condition"', '"brief"', '"replaceSkills"']) {
+            expect(DEFAULT_RACE_DISCOVERY_PROMPT).toContain(key);
+        }
+    });
+
+    it('compiles Race Cards cleanly from wrapped objects, alias fields, flat awakened, string skills, and save/skill bonus shorthands', async () => {
+        const settings = makeSettings({ classSystemAllowLewdClasses: false });
+
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            raceCard: {
+                name: 'Silver Elf',
+                summary: 'Starlit nocturnal elves bound to silver glades.',
+                traits: 'Sharp low-light vision and silver tongue.',
+                affinities: ['arcane', 'starlight'],
+                weaknesses: ['cold-iron'],
+                innate_skills: [
+                    { title: 'Silvergrace', description: 'Passive: graceful poise and charm resilience.' },
+                    'Starbeam Bolt: Launch a luminous astral bolt at a foe.',
+                ],
+                bonus: { save: 'will', value: 3 },
+                awakened: {
+                    level: 6,
+                    name: 'Silver Star Resonance',
+                    description: 'Passive: awakened silverblood bolsters arcane focus.',
+                    trigger: 'Invoke ancestral silverlight under the full moon.',
+                },
+                evolution_seeds: [
+                    { title: 'Celestial Elf', unlockCondition: 'Bind your silver bloodline to an astral nexus.', summary: 'Radiant celestial elf.' },
+                ],
+            },
+        }));
+
+        const res = await compileRaceCardWithAgent('Silver Elf', { owners: [{ type: 'character', name: 'Lyra' }] }, settings, { skipLorebooks: true });
+        expect(res.ok).toBe(true);
+        expect(res.fallback).toBe(false);
+        expect(res.raceCard.brief).toBe('Starlit nocturnal elves bound to silver glades.');
+        expect(res.raceCard.traits.summary).toBe('Sharp low-light vision and silver tongue.');
+        expect(res.raceCard.traits.affinities).toEqual(['arcane', 'starlight']);
+        expect(res.raceCard.traits.weaknesses).toEqual(['cold-iron']);
+        expect(res.raceCard.innateSkills.map(s => s.name)).toEqual(['Silvergrace', 'Starbeam Bolt']);
+        expect(res.raceCard.bonus).toEqual({ type: 'save', target: 'will', value: 1 });
+        expect(res.raceCard.awakened.minLevel).toBe(6);
+        expect(res.raceCard.awakened.skill.name).toBe('Silver Star Resonance');
+        expect(res.raceCard.awakened.awakeningTrigger).toBe('Invoke ancestral silverlight under the full moon.');
+        expect(res.raceCard.evolutionSeeds[0]).toEqual({
+            name: 'Celestial Elf',
+            condition: 'Bind your silver bloodline to an astral nexus.',
+            brief: 'Radiant celestial elf.',
+        });
+
+        // Inspect schema passed to sendStateRequest for scalar JSON Schema types (no array unions)
+        const capturedSchema = sendStateRequest.mock.calls[0]?.[4]?.jsonSchema;
+        expect(capturedSchema).toBeTruthy();
+        expect(JSON.stringify(capturedSchema)).not.toContain('["object","null"]');
+        expect(typeof capturedSchema.properties.bonus.type).toBe('string');
+    });
+
+    it('extracts JSON after <think>{bad}</think> reasoning preambles and recovers on retry with field-specific errors', async () => {
+        const settings = makeSettings();
+
+        // Case A: <think> contains braces before valid fenced JSON
+        sendStateRequest.mockResolvedValueOnce(
+            `<think>Draft thoughts {not valid: json} while thinking through Moonkin traits...</think>\n\`\`\`json\n${JSON.stringify({
+                name: 'Sun Elf',
+                brief: 'Solar-attuned highborn elves.',
+                innateSkills: [{ name: 'Sunfire Sight', brief: 'Passive: keen solar perception.', passive: true }],
+                awakened: { minLevel: 5, skill: { name: 'Solar Flare', brief: 'Passive: radiant aura.', passive: true } },
+            })}\n\`\`\``,
+        );
+
+        const thinkRes = await compileRaceCardWithAgent('Sun Elf', {}, settings, { skipLorebooks: true });
+        expect(thinkRes.ok).toBe(true);
+        expect(thinkRes.fallback).toBe(false);
+        expect(thinkRes.raceCard.name).toBe('Sun Elf');
+
+        // Case B: Attempt 1 returns invalid shape without brief/awakened -> Attempt 2 succeeds
+        sendStateRequest.mockReset();
+        sendStateRequest
+            .mockResolvedValueOnce(JSON.stringify({ name: 'Dwarf' }))
+            .mockResolvedValueOnce(JSON.stringify({
+                name: 'Dwarf',
+                brief: 'Sturdy subterranean artisans forged of stone and resolve.',
+                innateSkills: [{ name: 'Stoneborn', brief: 'Passive: resist poisons.', passive: true }],
+                awakened: { minLevel: 5, skill: { name: 'Runeblood', brief: 'Passive: ancient rune vitality.', passive: true } },
+            }));
+
+        const retryRes = await compileRaceCardWithAgent('Dwarf', {}, settings, { skipLorebooks: true });
+        expect(retryRes.ok).toBe(true);
+        expect(retryRes.fallback).toBe(false);
+        expect(sendStateRequest).toHaveBeenCalledTimes(2);
+        const retryPrompt = sendStateRequest.mock.calls[1]?.[2] || '';
+        expect(retryPrompt).toContain('"brief"');
+        expect(retryPrompt).toContain('"innateSkills"');
+        expect(retryPrompt).toContain('"awakened"');
+    });
+
+    it('compiles wrapped Transformation Forms (avoiding integer/null array unions) and alias-keyed Discovery payloads without fallback', async () => {
+        const settings = makeSettings();
+
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            form: {
+                name: 'Starlight Aspect',
+                brief: 'Shining celestial aspect woven over existing martial techniques.',
+                replace_skills: false,
+                attack_bonus: 2,
+                abilities: [
+                    'Astral Radiance: Passive luminous glow sharpens focus.',
+                    { title: 'Comet Lance', description: 'Hurl a lance of concentrated starlight.' },
+                ],
+            },
+        }));
+
+        const formRes = await compileTransformationFormWithAgent('Starlight Aspect', {}, settings, { skipLorebooks: true });
+        expect(formRes.ok).toBe(true);
+        expect(formRes.fallback).toBe(false);
+        expect(formRes.form.replaceSkills).toBe(false);
+        expect(formRes.form.attackBonus).toBe(2);
+        expect(formRes.form.skills.map(s => s.name)).toEqual(['Astral Radiance', 'Comet Lance']);
+        const formSchema = sendStateRequest.mock.calls[0]?.[4]?.jsonSchema;
+        expect(typeof formSchema.properties.ac.type).toBe('string');
+        expect(typeof formSchema.properties.attackBonus.type).toBe('string');
+        expect(typeof formSchema.properties.speed.type).toBe('string');
+
+        sendStateRequest.mockReset();
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            discoveries: {
+                evolutions: [
+                    { name: 'Starlight High Elf', unlockCondition: 'Attune at a celestial leyline.', description: 'Ascended star-elf lineage.' },
+                ],
+                transformations: [
+                    { name: 'Lunar Shroud', requirement: 'Meditate beneath a full moon.', summary: 'Veil of lunar mist.', replace_skills: false },
+                ],
+            },
+        }));
+
+        const subject = { raceId: 'high-elf', raceName: 'High Elf', raceRoster: { evolutions: [], transformations: [] } };
+        const discRes = await discoverRaceOptionsWithAgent(subject, {}, settings, {
+            skipLorebooks: true,
+            evolutionsEnabled: true,
+            transformationsEnabled: true,
+        });
+        expect(discRes.ok).toBe(true);
+        expect(discRes.fallback).toBe(false);
+        expect(discRes.evolutions[0]).toEqual({
+            name: 'Starlight High Elf',
+            condition: 'Attune at a celestial leyline.',
+            brief: 'Ascended star-elf lineage.',
+        });
+        expect(discRes.transformations[0]).toEqual({
+            name: 'Lunar Shroud',
+            condition: 'Meditate beneath a full moon.',
+            brief: 'Veil of lunar mist.',
+            replaceSkills: false,
+        });
+    });
+
+    it('surfaces the fallback failure reason in the Codex status banner when race compilation falls back', async () => {
+        const prevDoc = globalThis.document;
+        const { mockDocument, click } = createCodexDomHarness();
+        globalThis.document = mockDocument;
+        const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+        try {
+            sendStateRequest.mockRejectedValue(new Error('HTTP 400 invalid schema'));
+            const settings = makeSettings({
+                currentMemo: '[CHARACTER]\nAria (Paladin): 24/24 HP\nSpecies: High Elf\n[/CHARACTER]',
+            });
+            const overlay = openClassCodexModal({
+                getSettings: () => settings,
+                saveSettings: vi.fn(),
+                getChatId: () => 'chat-fallback-diag',
+                getCurrentMemo: () => settings.currentMemo,
+                setCurrentMemo: (m) => { settings.currentMemo = m; },
+            });
+
+            await click(overlay.querySelector('[data-cs-action="select-main-tab"][data-tab="lineage"]'));
+            const compileBtn = overlay.querySelector('[data-cs-action="compile-race"]');
+            expect(compileBtn).toBeTruthy();
+            await click(compileBtn);
+
+            expect(overlay.innerHTML).toContain('Compiled High Elf using local fallback (Attempt 1 failed: HTTP 400 invalid schema)');
+            expect(warnSpy).toHaveBeenCalled();
+        } finally {
+            warnSpy.mockRestore();
+            closeClassCodexModal();
+            if (prevDoc === undefined) delete globalThis.document;
+            else globalThis.document = prevDoc;
+        }
+    });
+});
+
