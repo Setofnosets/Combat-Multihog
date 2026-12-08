@@ -98,10 +98,14 @@ describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Clas
         expect(defaults.classSystemSandboxBypass).toBe(false);
         expect(defaults.classSystemInjectLorebooks).toBe(false);
         expect(defaults.classSystemLorebookFilter).toEqual([]);
+        expect(defaults.classSystemInjectCharacterCards).toBe(false);
+        expect(defaults.classSystemCharacterCardFilter).toEqual([]);
         expect(defaults.blockOrder).not.toContain('CLASS_SYSTEM');
         expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemSandboxBypass');
         expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemInjectLorebooks');
         expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemLorebookFilter');
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemInjectCharacterCards');
+        expect(CHAT_STATE_GLOBAL_UI_KEYS).toContain('classSystemCharacterCardFilter');
 
         const fresh = getSettings();
         expect(fresh.tacticalCombatTurnStyle).toBe('initiative');
@@ -110,6 +114,8 @@ describe('Legacy Hydration, Safe Migrations, Class Codex & Independent Lewd Clas
         expect(fresh.classSystemSandboxBypass).toBe(false);
         expect(fresh.classSystemInjectLorebooks).toBe(false);
         expect(fresh.classSystemLorebookFilter).toEqual([]);
+        expect(fresh.classSystemInjectCharacterCards).toBe(false);
+        expect(fresh.classSystemCharacterCardFilter).toEqual([]);
     });
 
     it('preserves existing users tacticalCombatTurnStyle and user-edited prompts while cleaning up runaway CLASS_SYSTEM_1 clones', () => {

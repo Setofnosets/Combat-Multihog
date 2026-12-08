@@ -330,6 +330,8 @@ export function buildDefaultSettings() {
         classSystemFloatingWidget: false,
         classSystemInjectLorebooks: false,
         classSystemLorebookFilter: [],
+        classSystemInjectCharacterCards: false,
+        classSystemCharacterCardFilter: [],
         classSystemGmPrompt: "",
         classSystemByChat: {},
 

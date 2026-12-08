@@ -45,6 +45,7 @@ import { hasFightingPlayerInMemo, inspectPartyIncapacitation, stripEndedCombatFr
 import { isTacticalCombatMode, isTraditionalCombatMode } from './src/features/combat/combat-mode.js';
 import { isCyoaEnabled, isEffectiveSectionEnabled, isLorebookAgentRuntimeActive, isLocationMappingEnabled } from './src/state/section-enabled.js';
 import { buildNarrativeModeTags, hasInjectableNarrativePacing } from './src/state/narrative-pacing.js';
+import { areClassNamesEquivalent } from './src/features/class-system/class-system-constants.js';
 import { buildClassSystemGmSection } from './src/features/class-system/class-system-prompts.js';
 import {
     captureClassSystemSnapshot,
@@ -3605,15 +3606,18 @@ export function scheduleMissingClassCompilations(settings, chatId, state, recent
                 for (const raceUnit of uncompiledRaces) {
                     if (getActiveChatId() !== chatId) break;
                     if (!raceUnit?.name || findSkillRace(liveRegistry, raceUnit.name)?.compiled === true) continue;
+                    const isPcRace = Boolean(liveState?.raceName && areClassNamesEquivalent(liveState.raceName, raceUnit.name));
                     const raceRes = await compileRaceCardWithAgent(
                         raceUnit.name,
                         {
+                            chatId,
                             kind: raceUnit.kind || 'base',
                             recentNarrative: String(recentNarrative || '').slice(-1500),
                             owners: Array.isArray(raceUnit.owners) ? raceUnit.owners : [],
+                            includePlayerCard: isPcRace,
                         },
                         liveSettings,
-                        { force: false },
+                        { force: false, chatId, includePlayerCard: isPcRace },
                     );
                     const raceCard = raceRes?.ok ? raceRes.raceCard : null;
                     if (raceCard) {
@@ -3641,14 +3645,17 @@ export function scheduleMissingClassCompilations(settings, chatId, state, recent
                 for (const formUnit of uncompiledForms) {
                     if (getActiveChatId() !== chatId) break;
                     if (!formUnit?.name || findSkillForm(liveRegistry, formUnit.name)?.compiled === true) continue;
+                    const isPcForm = Boolean(liveState?.activeFormName && areClassNamesEquivalent(liveState.activeFormName, formUnit.name));
                     const formRes = await compileTransformationFormWithAgent(
                         formUnit.name,
                         {
+                            chatId,
                             recentNarrative: String(recentNarrative || '').slice(-1500),
                             owners: Array.isArray(formUnit.owners) ? formUnit.owners : [],
+                            includePlayerCard: isPcForm,
                         },
                         liveSettings,
-                        { force: false },
+                        { force: false, chatId, includePlayerCard: isPcForm },
                     );
                     const form = formRes?.ok ? formRes.form : null;
                     if (form) {

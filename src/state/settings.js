@@ -1455,6 +1455,14 @@ function getSettingsInternal(extensionSettings) {
             s.classSystemLorebookFilter.map(name => String(name || '').trim()).filter(Boolean),
         )];
     }
+    if (typeof s.classSystemInjectCharacterCards !== 'boolean') s.classSystemInjectCharacterCards = false;
+    if (!Array.isArray(s.classSystemCharacterCardFilter)) {
+        s.classSystemCharacterCardFilter = [];
+    } else {
+        s.classSystemCharacterCardFilter = [...new Set(
+            s.classSystemCharacterCardFilter.map(key => String(key || '').trim()).filter(Boolean),
+        )];
+    }
     if (typeof s.classSystemGmPrompt !== 'string') s.classSystemGmPrompt = '';
     if (!s.classSystemByChat || typeof s.classSystemByChat !== 'object' || Array.isArray(s.classSystemByChat)) {
         s.classSystemByChat = {};
@@ -1901,6 +1909,8 @@ export const CHAT_STATE_GLOBAL_UI_KEYS = [
     'classSystemFloatingWidget',
     'classSystemInjectLorebooks',
     'classSystemLorebookFilter',
+    'classSystemInjectCharacterCards',
+    'classSystemCharacterCardFilter',
     'classSystemGmPrompt',
     'classSystemByChat',
     'classSystemBlockOrderMigrated',

@@ -76,8 +76,11 @@ import {
 } from './class-system-races.js';
 import { DEFAULT_CLASS_SYSTEM_GM_PROMPT } from './class-system-prompts.js';
 import {
+    getAvailableCharacterCards,
     getAvailableLorebookNames,
+    normalizeCharacterCardFilterList,
     normalizeLorebookFilterList,
+    summarizeClassCharacterCardSelection,
     summarizeClassLorebookSelection,
 } from './class-system-lorebooks.js';
 import {
@@ -901,6 +904,86 @@ function renderCodexLorebooksBar(settings = {}, options = {}) {
                 ${selectedPreview}
             </div>
             <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="toggle-lorebook-panel">${isOpen ? 'Hide Lorebooks' : 'Select Lorebooks'}</button>
+        </div>
+        ${pickerHtml}
+    </section>`;
+}
+
+function renderCodexCharacterCardsBar(settings = {}, options = {}) {
+    const availableCards = Array.isArray(options.availableCharacterCards)
+        ? options.availableCharacterCards.filter(c => c && typeof c === 'object' && c.key && c.name)
+        : [];
+    const summary = summarizeClassCharacterCardSelection(settings, availableCards);
+    const isOpen = options.characterCardsOpen === true;
+    const isLoading = options.characterCardsLoading === true;
+    const selectedKeys = summary.keys;
+    const selectedSet = new Set(selectedKeys);
+    const availableByKey = new Map(availableCards.map(card => [card.key, card]));
+    const allDisplayCards = [
+        ...availableCards,
+        ...selectedKeys
+            .filter(key => !availableByKey.has(key))
+            .map(key => ({ key, name: key.replace(/\.png$/i, ''), avatar: '', isActive: false, missing: true })),
+    ];
+
+    const badgeClass = summary.enabled ? 'rt-cs-status-ready' : 'rt-cs-status-idle';
+    const selectedPreview = summary.enabled && summary.count > 1
+        ? `<span class="rt-cs-hint">${escapeHtml(summary.labels.slice(0, 3).join(', '))}${summary.count > 3 ? ` +${summary.count - 3} more` : ''}</span>`
+        : '';
+
+    let pickerHtml = '';
+    if (isOpen) {
+        let listHtml = '';
+        if (summary.enabled) {
+            if (isLoading) {
+                listHtml = `<div class="rt-cs-empty-inline">Loading available character cards…</div>`;
+            } else if (!allDisplayCards.length) {
+                listHtml = `<div class="rt-cs-empty-inline">No character cards found. Click Refresh after loading characters in SillyTavern.</div>`;
+            } else {
+                listHtml = `<div class="rt-cs-lorebook-picker-list">${allDisplayCards.map(card => {
+                    const checked = selectedSet.has(card.key) ? ' checked' : '';
+                    const activeTag = card.isActive
+                        ? ' <span class="rt-cs-hint">(active)</span>'
+                        : '';
+                    const missingTag = card.missing
+                        ? ' <span class="rt-cs-lorebook-missing">(not found)</span>'
+                        : '';
+                    return `<label class="rt-cs-lorebook-option">
+                        <input type="checkbox" data-cs-change="toggle-character-card" data-card-key="${escapeHtml(card.key)}"${checked} />
+                        <span>${escapeHtml(card.name)}${activeTag}${missingTag}</span>
+                    </label>`;
+                }).join('')}</div>`;
+            }
+        }
+
+        const clearBtn = summary.enabled && summary.count > 0
+            ? `<button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="clear-character-card-filter">Active Only</button>`
+            : '';
+
+        pickerHtml = `<div class="rt-cs-lorebook-picker-body">
+            <div class="rt-cs-lorebook-head-row">
+                <label class="rt-cs-lorebook-option">
+                    <input type="checkbox" data-cs-change="toggle-inject-character-cards"${summary.enabled ? ' checked' : ''} />
+                    <span><strong>Inject Character Cards into Class Codex</strong></span>
+                </label>
+                <div class="rt-cs-head-actions">
+                    ${clearBtn}
+                    <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="refresh-character-cards">↻ Refresh</button>
+                </div>
+            </div>
+            <div class="rt-cs-hint">Selected character cards feed into Class, Race, Form &amp; Ambition compilation so skills stay faithful to setting lore. With none checked, only the active chat's character card is included.</div>
+            ${listHtml}
+        </div>`;
+    }
+
+    return `<section class="rt-cs-lorebook-bar" data-cs-character-cards-bar="1">
+        <div class="rt-cs-lorebook-bar-head">
+            <div class="rt-cs-lorebook-bar-summary">
+                <strong>🪪 Character Card Injection:</strong>
+                <span class="rt-cs-status-badge ${badgeClass}">${escapeHtml(summary.label)}</span>
+                ${selectedPreview}
+            </div>
+            <button type="button" class="rt-cs-btn rt-cs-btn-secondary" data-cs-action="toggle-character-cards-panel">${isOpen ? 'Hide Cards' : 'Select Cards'}</button>
         </div>
         ${pickerHtml}
     </section>`;
@@ -1999,6 +2082,7 @@ export function buildClassCodexMarkup(state, registry, settings = {}, options = 
             ${mainTabsBar}
             ${companionBar}
             ${renderCodexLorebooksBar(settings, safeOptions)}
+            ${renderCodexCharacterCardsBar(settings, safeOptions)}
             ${tabBodyHtml}
         </div>
     </div>`;
@@ -2382,6 +2466,20 @@ function formatFallbackReason(warnings) {
     return last ? ` (${last})` : '';
 }
 
+function formatCompileSourcesNote(res) {
+    const parts = [];
+    if (Array.isArray(res?.campaignSourcesUsed) && res.campaignSourcesUsed.length) {
+        parts.push(`records: ${res.campaignSourcesUsed.join(', ')}`);
+    }
+    if (Array.isArray(res?.lorebookBooksUsed) && res.lorebookBooksUsed.length) {
+        parts.push(`lorebooks: ${res.lorebookBooksUsed.join(', ')}`);
+    }
+    if (Array.isArray(res?.characterCardsUsed) && res.characterCardsUsed.length) {
+        parts.push(`cards: ${res.characterCardsUsed.join(', ')}`);
+    }
+    return parts.length ? ` (${parts.join('; ')})` : '';
+}
+
 function dispatchClassSystemChanged() {
     try {
         if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
@@ -2423,6 +2521,7 @@ export function closeClassCodexModal() {
  *   renderTracker?: () => any,
  *   mirrorSkillRegistryToLorebook?: (settings: object, options?: object) => Promise<any>|any,
  *   getAvailableLorebookNames?: () => Promise<string[]>|string[],
+ *   getAvailableCharacterCards?: () => Promise<Array<object>>|Array<object>,
  * }} [deps]
  * @returns {HTMLElement|null}
  */
@@ -2451,6 +2550,9 @@ export function openClassCodexModal(deps = {}) {
     const listLorebooksFn = typeof safeDeps.getAvailableLorebookNames === 'function'
         ? safeDeps.getAvailableLorebookNames
         : () => getAvailableLorebookNames();
+    const listCharacterCardsFn = typeof safeDeps.getAvailableCharacterCards === 'function'
+        ? safeDeps.getAvailableCharacterCards
+        : () => getAvailableCharacterCards();
 
     let overlay = document.getElementById(CODEX_OVERLAY_ID);
     if (!overlay) {
@@ -2477,6 +2579,9 @@ export function openClassCodexModal(deps = {}) {
         lorebooksOpen: false,
         lorebooksLoading: false,
         availableLorebooks: [],
+        characterCardsOpen: false,
+        characterCardsLoading: false,
+        availableCharacterCards: [],
     };
 
     const readWorkingContext = () => {
@@ -2533,6 +2638,9 @@ export function openClassCodexModal(deps = {}) {
             lorebooksOpen: uiState.lorebooksOpen,
             lorebooksLoading: uiState.lorebooksLoading,
             availableLorebooks: uiState.availableLorebooks,
+            characterCardsOpen: uiState.characterCardsOpen,
+            characterCardsLoading: uiState.characterCardsLoading,
+            availableCharacterCards: uiState.availableCharacterCards,
         });
     };
 
@@ -2546,6 +2654,22 @@ export function openClassCodexModal(deps = {}) {
             uiState.availableLorebooks = [];
         } finally {
             uiState.lorebooksLoading = false;
+            renderModal();
+        }
+    };
+
+    const refreshModalCharacterCards = async () => {
+        uiState.characterCardsLoading = true;
+        renderModal();
+        try {
+            const cards = await listCharacterCardsFn();
+            uiState.availableCharacterCards = Array.isArray(cards)
+                ? cards.filter(c => c && typeof c === 'object' && c.key && c.name)
+                : [];
+        } catch (_) {
+            uiState.availableCharacterCards = [];
+        } finally {
+            uiState.characterCardsLoading = false;
             renderModal();
         }
     };
@@ -2678,6 +2802,31 @@ export function openClassCodexModal(deps = {}) {
             if (settings && typeof settings === 'object') {
                 settings.classSystemLorebookFilter = [];
                 persistLorebookSettingChange('clear_lorebook_filter');
+            }
+            renderModal();
+            return;
+        }
+
+        if (action === 'toggle-character-cards-panel') {
+            uiState.characterCardsOpen = !uiState.characterCardsOpen;
+            if (uiState.characterCardsOpen) {
+                await refreshModalCharacterCards();
+            } else {
+                renderModal();
+            }
+            return;
+        }
+
+        if (action === 'refresh-character-cards') {
+            await refreshModalCharacterCards();
+            return;
+        }
+
+        if (action === 'clear-character-card-filter') {
+            const settings = getSettingsFn();
+            if (settings && typeof settings === 'object') {
+                settings.classSystemCharacterCardFilter = [];
+                persistLorebookSettingChange('clear_character_card_filter');
             }
             renderModal();
             return;
@@ -2891,15 +3040,13 @@ export function openClassCodexModal(deps = {}) {
                 mergeCandidates(res?.discoverables, activeSubject.roster.discoverables, false);
                 mergeCandidates(res?.hybrids, activeSubject.roster.hybrids, true);
 
-                const loreNote = Array.isArray(res?.lorebookBooksUsed) && res.lorebookBooksUsed.length
-                    ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
-                    : '';
+                const sourceNote = formatCompileSourcesNote(res);
                 if (addedCount > 0) {
                     const fallbackNote = res?.fallback ? ' using local fallback' : '';
-                    uiState.statusMessage = `Discovered ${addedCount} new class option${addedCount === 1 ? '' : 's'}${fallbackNote}${loreNote}.`;
+                    uiState.statusMessage = `Discovered ${addedCount} new class option${addedCount === 1 ? '' : 's'}${fallbackNote}${sourceNote}.`;
                     commitMutation(state, settings, chatId, 'discover_classes', { companion: selectedComp });
                 } else {
-                    uiState.statusMessage = `No new class options found right now${loreNote}.`;
+                    uiState.statusMessage = `No new class options found right now${sourceNote}.`;
                 }
             } catch (_) {
                 uiState.statusMessage = 'Could not scan for class options right now.';
@@ -3036,12 +3183,10 @@ export function openClassCodexModal(deps = {}) {
                     if (slugifySkill(res.classCard.id || res.classCard.name, '') === activeSubject.activeClassId) {
                         seedPromotionsFromCard(activeSubject, res.classCard);
                     }
-                    const loreNote = res.lorebookBooksUsed?.length
-                        ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
-                        : '';
+                    const sourceNote = formatCompileSourcesNote(res);
                     uiState.statusMessage = res.fallback
                         ? `Compiled ${targetName} using local fallback.`
-                        : `Compiled Class Card for ${targetName}${loreNote}.`;
+                        : `Compiled Class Card for ${targetName}${sourceNote}.`;
                     commitMutation(state, settings, chatId, 'compile_class_card', { mirrorLorebook: true, companion: selectedComp });
                 } else {
                     uiState.statusMessage = `Could not compile Class Card for ${targetName}.`;
@@ -3089,12 +3234,10 @@ export function openClassCodexModal(deps = {}) {
                     { force: false },
                 );
                 if (res.ok && res.classCard) {
-                    const loreNote = res.lorebookBooksUsed?.length
-                        ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
-                        : '';
+                    const sourceNote = formatCompileSourcesNote(res);
                     uiState.statusMessage = res.fallback
                         ? `Compiled ${res.classCard.name} (local fallback).`
-                        : `Compiled Class Card for ${res.classCard.name}${loreNote}.`;
+                        : `Compiled Class Card for ${res.classCard.name}${sourceNote}.`;
                     try { saveSettingsFn(); } catch (_) { /* non-fatal */ }
                     if (mirrorLorebookFn) {
                         try {
@@ -3402,12 +3545,14 @@ export function openClassCodexModal(deps = {}) {
                 const res = await compileRaceCardWithAgent(
                     targetName,
                     {
+                        chatId,
                         kind: existing?.kind || 'base',
                         owners,
+                        includePlayerCard: isCompilingActiveRace && !isCompanion,
                         recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
                     },
                     settings,
-                    { force: true },
+                    { force: true, chatId, includePlayerCard: isCompilingActiveRace && !isCompanion },
                 );
                 if (res.ok && res.raceCard) {
                     upsertSkillRace(settings, res.raceCard, { force: true });
@@ -3416,12 +3561,10 @@ export function openClassCodexModal(deps = {}) {
                         && (activeSubject.raceId === res.raceCard.id || areClassNamesEquivalent(activeSubject.raceName, res.raceCard.name))) {
                         seedEvolutionsFromRaceCard(activeSubject, res.raceCard);
                     }
-                    const loreNote = res.lorebookBooksUsed?.length
-                        ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
-                        : '';
+                    const sourceNote = formatCompileSourcesNote(res);
                     uiState.statusMessage = res.fallback
                         ? `Compiled ${res.raceCard.name} using local fallback${formatFallbackReason(res.warnings)}.`
-                        : `Compiled Race Card for ${res.raceCard.name}${loreNote}.`;
+                        : `Compiled Race Card for ${res.raceCard.name}${sourceNote}.`;
                     commitMutation(state, settings, chatId, 'compile_race_card', {
                         skipRegistrySync: action === 'encyc-compile-race' && !isCompilingActiveRace,
                         mirrorLorebook: true,
@@ -3564,19 +3707,18 @@ export function openClassCodexModal(deps = {}) {
                 const res = await compileRaceCardWithAgent(
                     targetName || targetId,
                     {
+                        chatId,
                         kind: 'evolution',
                         recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
                     },
                     settings,
-                    { force: false },
+                    { force: false, chatId },
                 );
                 if (res.ok && res.raceCard) {
-                    const loreNote = res.lorebookBooksUsed?.length
-                        ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
-                        : '';
+                    const sourceNote = formatCompileSourcesNote(res);
                     uiState.statusMessage = res.fallback
                         ? `Compiled ${res.raceCard.name} (local fallback)${formatFallbackReason(res.warnings)}.`
-                        : `Compiled Race Card for ${res.raceCard.name}${loreNote}.`;
+                        : `Compiled Race Card for ${res.raceCard.name}${sourceNote}.`;
                     try { saveSettingsFn(); } catch (_) { /* non-fatal */ }
                     if (mirrorLorebookFn) {
                         try {
@@ -3697,10 +3839,14 @@ export function openClassCodexModal(deps = {}) {
                 const res = await discoverRaceOptionsWithAgent(
                     activeSubject,
                     {
+                        chatId,
+                        includePlayerCard: !isCompanion,
                         recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
                     },
                     settings,
                     {
+                        chatId,
+                        includePlayerCard: !isCompanion,
                         evolutionsEnabled: settings.classSystemRaceEvolutionsEnabled === true,
                         transformationsEnabled: settings.classSystemTransformationsEnabled === true,
                     },
@@ -3732,15 +3878,13 @@ export function openClassCodexModal(deps = {}) {
                         if (upserted && !existing) addedCount += 1;
                     }
                 }
-                const loreNote = Array.isArray(res?.lorebookBooksUsed) && res.lorebookBooksUsed.length
-                    ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
-                    : '';
+                const sourceNote = formatCompileSourcesNote(res);
                 if (addedCount > 0) {
                     const fallbackNote = res?.fallback ? ` using local fallback${formatFallbackReason(res.warnings)}` : '';
-                    uiState.statusMessage = `Discovered ${addedCount} new lineage/form option${addedCount === 1 ? '' : 's'}${fallbackNote}${loreNote}.`;
+                    uiState.statusMessage = `Discovered ${addedCount} new lineage/form option${addedCount === 1 ? '' : 's'}${fallbackNote}${sourceNote}.`;
                     commitMutation(state, settings, chatId, 'discover_race_options', { companion: selectedComp });
                 } else {
-                    uiState.statusMessage = `No new evolutions or transformation forms found right now${loreNote}.`;
+                    uiState.statusMessage = `No new evolutions or transformation forms found right now${sourceNote}.`;
                 }
             } catch (_) {
                 uiState.statusMessage = 'Could not scan for evolutions or transformation forms right now.';
@@ -3825,14 +3969,18 @@ export function openClassCodexModal(deps = {}) {
             renderModal();
             try {
                 if (!findSkillRace(registry, targetId)?.compiled && !findSkillRace(registry, targetName)?.compiled) {
+                    const activeOwnerName = isCompanion ? selectedComp.name : (pcName || ownerName || 'Player');
                     await compileRaceCardWithAgent(
                         targetName,
                         {
+                            chatId,
                             kind: raceTransitionKind === 'reclaim_race' ? 'base' : 'evolution',
+                            owners: activeOwnerName ? [{ type: 'character', name: activeOwnerName }] : [],
+                            includePlayerCard: !isCompanion,
                             recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
                         },
                         settings,
-                        { force: false },
+                        { force: false, chatId, includePlayerCard: !isCompanion },
                     ).catch(() => {});
                 }
                 const res = raceTransitionKind === 'reclaim_race'
@@ -3901,23 +4049,24 @@ export function openClassCodexModal(deps = {}) {
             uiState.busyMessage = `Compiling Transformation Form for ${targetName}…`;
             renderModal();
             try {
+                const includePcForForm = !isCompanion && action !== 'encyc-compile-form';
                 const res = await compileTransformationFormWithAgent(
                     targetName,
                     {
+                        chatId,
+                        includePlayerCard: includePcForForm,
                         recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
                     },
                     settings,
-                    { force: true },
+                    { force: true, chatId, includePlayerCard: includePcForForm },
                 );
                 if (res.ok && res.form) {
                     upsertSkillForm(settings, res.form, { force: true });
                     uiState.inspectedFormId = res.form.id || slugifySkill(res.form.name, 'form');
-                    const loreNote = res.lorebookBooksUsed?.length
-                        ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
-                        : '';
+                    const sourceNote = formatCompileSourcesNote(res);
                     uiState.statusMessage = res.fallback
                         ? `Compiled ${res.form.name} using local fallback${formatFallbackReason(res.warnings)}.`
-                        : `Compiled Transformation Form for ${res.form.name}${loreNote}.`;
+                        : `Compiled Transformation Form for ${res.form.name}${sourceNote}.`;
                     commitMutation(state, settings, chatId, 'compile_transformation_form', {
                         skipRegistrySync: action === 'encyc-compile-form',
                         mirrorLorebook: true,
@@ -3965,10 +4114,12 @@ export function openClassCodexModal(deps = {}) {
                     const compiledRes = await compileTransformationFormWithAgent(
                         formName,
                         {
+                            chatId,
+                            includePlayerCard: !isCompanion,
                             recentNarrative: typeof safeDeps.getRecentChatText === 'function' ? safeDeps.getRecentChatText() : '',
                         },
                         settings,
-                        { force: false },
+                        { force: false, chatId, includePlayerCard: !isCompanion },
                     ).catch(() => null);
                     if (compiledRes?.ok && compiledRes.form) {
                         upsertSkillForm(settings, compiledRes.form, { force: false });
@@ -4126,6 +4277,32 @@ export function openClassCodexModal(deps = {}) {
             }
             persistLorebookSettingChange('toggle_lorebook_filter');
             renderModal();
+            return;
+        }
+
+        if (kind === 'toggle-inject-character-cards') {
+            settings.classSystemInjectCharacterCards = !!changeEl.checked;
+            persistLorebookSettingChange('toggle_inject_character_cards');
+            if (settings.classSystemInjectCharacterCards && !uiState.availableCharacterCards.length) {
+                void refreshModalCharacterCards();
+            } else {
+                renderModal();
+            }
+            return;
+        }
+
+        if (kind === 'toggle-character-card') {
+            const cardKey = String(changeEl.dataset.cardKey || '').trim();
+            if (!cardKey) return;
+            const current = normalizeCharacterCardFilterList(settings.classSystemCharacterCardFilter);
+            if (changeEl.checked) {
+                if (!current.includes(cardKey)) current.push(cardKey);
+                settings.classSystemCharacterCardFilter = current;
+            } else {
+                settings.classSystemCharacterCardFilter = current.filter(k => k !== cardKey);
+            }
+            persistLorebookSettingChange('toggle_character_card_filter');
+            renderModal();
         }
     };
 
@@ -4232,6 +4409,94 @@ export async function refreshClassSystemLorebookList(deps = {}) {
     }
 
     return worldNames;
+}
+
+/**
+ * Populate the multi-select Class Codex character card checklist inside
+ * Extension Settings, mirroring `refreshClassSystemLorebookList`.
+ *
+ * @param {object} [deps]
+ * @returns {Promise<Array<{ key: string, name: string, avatar: string, isActive: boolean }>>}
+ */
+export async function refreshClassSystemCharacterCardList(deps = {}) {
+    if (typeof document === 'undefined') return [];
+    const listEl = document.getElementById('rpg_class_system_character_card_list');
+    if (!listEl) return [];
+
+    const safeDeps = deps && typeof deps === 'object' ? deps : {};
+    const getSettingsFn = typeof safeDeps.getSettings === 'function'
+        ? safeDeps.getSettings
+        : () => resolveSettingsFromArg(safeDeps);
+    const saveSettingsFn = typeof safeDeps.saveSettings === 'function' ? safeDeps.saveSettings : () => {};
+    const onStateChangedFn = typeof safeDeps.onStateChanged === 'function' ? safeDeps.onStateChanged : () => {};
+    const listCardsFn = typeof safeDeps.getAvailableCharacterCards === 'function'
+        ? safeDeps.getAvailableCharacterCards
+        : () => getAvailableCharacterCards();
+
+    const settings = getSettingsFn() || {};
+    const selectedKeys = normalizeCharacterCardFilterList(settings.classSystemCharacterCardFilter);
+    const selectedSet = new Set(selectedKeys);
+
+    let availableCards = [];
+    try {
+        const raw = await listCardsFn();
+        availableCards = Array.isArray(raw)
+            ? raw.filter(c => c && typeof c === 'object' && c.key && c.name)
+            : [];
+    } catch (_) {
+        availableCards = [];
+    }
+
+    const availableByKey = new Map(availableCards.map(card => [card.key, card]));
+    const allDisplayCards = [
+        ...availableCards,
+        ...selectedKeys
+            .filter(key => !availableByKey.has(key))
+            .map(key => ({ key, name: key.replace(/\.png$/i, ''), avatar: '', isActive: false, missing: true })),
+    ];
+
+    listEl.innerHTML = '';
+
+    if (!allDisplayCards.length) {
+        listEl.innerHTML = '<i style="opacity:0.6;">No character cards found.</i>';
+        return [];
+    }
+
+    for (const card of allDisplayCards) {
+        const label = document.createElement('label');
+        label.className = 'checkbox_label';
+        const input = document.createElement('input');
+        input.type = 'checkbox';
+        input.dataset.cardKey = card.key;
+        input.checked = selectedSet.has(card.key);
+
+        const span = document.createElement('span');
+        const suffix = card.missing
+            ? ' (not found)'
+            : (card.isActive ? ' (active)' : '');
+        span.textContent = `${card.name}${suffix}`;
+
+        input.addEventListener('change', () => {
+            const liveSettings = getSettingsFn();
+            if (!liveSettings || typeof liveSettings !== 'object') return;
+            const current = normalizeCharacterCardFilterList(liveSettings.classSystemCharacterCardFilter);
+            if (input.checked) {
+                if (!current.includes(card.key)) current.push(card.key);
+                liveSettings.classSystemCharacterCardFilter = current;
+            } else {
+                liveSettings.classSystemCharacterCardFilter = current.filter(k => k !== card.key);
+            }
+            try { saveSettingsFn(); } catch (_) { /* non-fatal */ }
+            try { onStateChangedFn({ settings: liveSettings, reason: 'toggle_character_card_filter' }); } catch (_) { /* non-fatal */ }
+            dispatchClassSystemChanged();
+        });
+
+        label.appendChild(input);
+        label.appendChild(span);
+        listEl.appendChild(label);
+    }
+
+    return availableCards;
 }
 
 // ── Standalone Draggable Floating Class Mini-Widget ──────────────────────────
@@ -4705,6 +4970,28 @@ export function syncClassSystemSettingsUi(deps = {}) {
         }
     }
 
+    const injectCardsEl = document.getElementById('rpg_class_system_inject_character_cards');
+    if (injectCardsEl) injectCardsEl.checked = settings.classSystemInjectCharacterCards === true;
+
+    const cardsGroupEl = document.getElementById('rpg_class_system_character_card_filter_group');
+    if (cardsGroupEl) {
+        cardsGroupEl.style.display = settings.classSystemInjectCharacterCards === true ? '' : 'none';
+    }
+    if (settings.classSystemInjectCharacterCards === true) {
+        const listEl = document.getElementById('rpg_class_system_character_card_list');
+        if (listEl) {
+            const existingInputs = listEl.querySelectorAll('input[type="checkbox"][data-card-key]');
+            if (existingInputs.length > 0) {
+                const selectedSet = new Set(normalizeCharacterCardFilterList(settings.classSystemCharacterCardFilter));
+                existingInputs.forEach(inp => {
+                    inp.checked = selectedSet.has(String(inp.dataset.cardKey || ''));
+                });
+            } else {
+                void refreshClassSystemCharacterCardList(deps);
+            }
+        }
+    }
+
     const promptEl = document.getElementById('rpg_class_system_gm_prompt');
     if (promptEl) {
         if ('placeholder' in promptEl) {
@@ -4888,6 +5175,31 @@ export function bindClassSystemSettings(deps = {}) {
         refreshLoreBtn.addEventListener('click', async (event) => {
             event.preventDefault();
             await refreshClassSystemLorebookList(safeDeps);
+        });
+    }
+
+    const injectCardsEl = document.getElementById('rpg_class_system_inject_character_cards');
+    if (injectCardsEl && !injectCardsEl._csBound) {
+        injectCardsEl._csBound = true;
+        injectCardsEl.addEventListener('change', async () => {
+            const settings = getSettingsFn();
+            if (!settings) return;
+            settings.classSystemInjectCharacterCards = !!injectCardsEl.checked;
+            const cardsGroupEl = document.getElementById('rpg_class_system_character_card_filter_group');
+            if (cardsGroupEl) cardsGroupEl.style.display = settings.classSystemInjectCharacterCards ? '' : 'none';
+            if (settings.classSystemInjectCharacterCards) {
+                await refreshClassSystemCharacterCardList(safeDeps);
+            }
+            notify('toggle_inject_character_cards');
+        });
+    }
+
+    const refreshCardsBtn = document.getElementById('rpg_class_system_character_card_refresh');
+    if (refreshCardsBtn && !refreshCardsBtn._csBound) {
+        refreshCardsBtn._csBound = true;
+        refreshCardsBtn.addEventListener('click', async (event) => {
+            event.preventDefault();
+            await refreshClassSystemCharacterCardList(safeDeps);
         });
     }
 

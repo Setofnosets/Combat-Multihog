@@ -35,7 +35,11 @@ import {
     upsertSkillForm,
     upsertSkillRace,
 } from '../skill-registry/skill-registry.js';
-import { loadClassCodexLorebooks } from './class-system-lorebooks.js';
+import {
+    loadCampaignRecordsForRaceCompiler,
+    loadClassCodexCharacterCards,
+    loadClassCodexLorebooks,
+} from './class-system-lorebooks.js';
 
 const MAX_COMPILER_RETRIES = 1;
 const VALID_RACE_KINDS = new Set(Array.isArray(RACE_KINDS) && RACE_KINDS.length ? RACE_KINDS : ['base', 'evolution', 'forced', 'hybrid']);
@@ -3360,11 +3364,11 @@ export function buildFallbackTransformationForm(formName, options = {}) {
     return normalized;
 }
 
-export const DEFAULT_RACE_COMPILER_PROMPT = `You are the Dynamic Race & Bloodline Card Compiler. Given a species/race name, campaign setting, active lorebooks, and recent narrative context, compile ONE balanced, world-grounded Race Card as a single strict JSON object.
+export const DEFAULT_RACE_COMPILER_PROMPT = `You are the Dynamic Race & Bloodline Card Compiler. Given a species/race name, campaign setting, \`campaignRecords\` (Player Character Card and matching Campaign Records NPCs/lore), \`activeLorebooks\`, \`characterCards\` (selected SillyTavern character cards), and recent narrative context, compile ONE balanced, world-grounded Race Card as a single strict JSON object.
 
 Rules:
 - Return ONLY a single valid JSON object. No prose, no markdown fences, no commentary.
-- Ground traits, racial skills, bloodline awakening, and evolution paths in the provided world setting and any injected \`activeLorebooks\` entries whenever canon lore defines this species.
+- **Grounding & Anti-Contamination:** Ground physiology, physical traits, senses, affinities, weaknesses, and racial abilities primarily in \`campaignRecords\`, \`activeLorebooks\`, and \`characterCards\` entries describing \`raceName\` (or characters belonging to \`raceName\`). Do NOT borrow physical traits or racial lore from unrelated species/characters that happen to appear in \`recentNarrative\`.
 - Include ALL required top-level fields: \`name\`, \`brief\`, \`innateSkills\`, and \`awakened\` (plus \`kind\`, \`tags\`, \`traits\`, \`bonus\`, \`evolutionSeeds\`).
 - \`innateSkills\`: provide 2–3 innate racial skills (1–2 passive traits + 1 active or utility skill), each as an object with \`name\`, \`type\`, \`brief\`, and \`mechanics\`. Prefix passive briefs with \`Passive:\`, battlefield utility briefs with \`Utility:\`, and social/exploration briefs with \`Noncombat:\`.
 - \`bonus\`: include at most ONE bounded bonus object with \`"value": 1\` (NEVER above 1) targeting a saving throw (\`"fort"\`, \`"ref"\`, \`"will"\`) OR a skill name, or omit / set \`null\`.
@@ -3443,10 +3447,11 @@ export const RACE_CARD_JSON_SCHEMA = Object.freeze({
     required: ['name', 'brief', 'innateSkills', 'awakened'],
 });
 
-export const DEFAULT_FORM_COMPILER_PROMPT = `You are the Transformation Form Compiler. Given a transformation form name, campaign setting, active lorebooks, and recent narrative context, compile ONE balanced Transformation Form as a single strict JSON object.
+export const DEFAULT_FORM_COMPILER_PROMPT = `You are the Transformation Form Compiler. Given a transformation form name, campaign setting, \`campaignRecords\` (Player Character Card and matching Campaign Records), \`activeLorebooks\`, \`characterCards\` (selected SillyTavern character cards), and recent narrative context, compile ONE balanced Transformation Form as a single strict JSON object.
 
 Rules:
 - Return ONLY a single valid JSON object. No prose, no markdown fences, no commentary.
+- **Grounding & Anti-Contamination:** Ground the form's appearance, mechanics, and abilities primarily in \`campaignRecords\`, \`activeLorebooks\`, and \`characterCards\` entries describing \`formName\` (or characters using it); do NOT borrow traits from unrelated species/characters appearing only in \`recentNarrative\`.
 - Set \`"replaceSkills": false\` for partial aspects/auras/stances/blessings, or \`"replaceSkills": true\` for full-body transformations (werewolf, dragon, beast, slime, true form).
 - Provide 2 balanced form abilities in \`skills\` (each an object with \`name\`, \`type\`, \`brief\`, \`mechanics\`).
 - Keep dice expressions (\`"1d8+2"\`) and combat bonuses modest for d20 progression.
@@ -3494,11 +3499,11 @@ export const TRANSFORMATION_FORM_JSON_SCHEMA = Object.freeze({
     required: ['name', 'replaceSkills', 'skills'],
 });
 
-export const DEFAULT_RACE_DISCOVERY_PROMPT = `You are the Lineage & Transformation Discovery Scanner. Given a character's active race, bloodline state, race history, existing roster, setting, active lorebooks, and recent narrative, suggest fitting racial evolutions (if \`evolutionsEnabled\`) and transformation forms (if \`transformationsEnabled\`) as a single strict JSON object.
+export const DEFAULT_RACE_DISCOVERY_PROMPT = `You are the Lineage & Transformation Discovery Scanner. Given a character's active race, bloodline state, race history, existing roster, setting, \`campaignRecords\` (Player Character Card and Campaign Records), \`activeLorebooks\`, \`characterCards\` (selected SillyTavern character cards), and recent narrative, suggest fitting racial evolutions (if \`evolutionsEnabled\`) and transformation forms (if \`transformationsEnabled\`) as a single strict JSON object.
 
 Rules:
 - Return ONLY a single valid JSON object with \`"evolutions"\` and \`"transformations"\` arrays. No prose, no markdown fences, no commentary.
-- Return 0–4 grounded evolutions (when \`evolutionsEnabled\`) and 0–4 transformation forms (when \`transformationsEnabled\`).
+- Return 0–4 grounded evolutions (when \`evolutionsEnabled\`) and 0–4 transformation forms (when \`transformationsEnabled\`), preferring paths consistent with \`campaignRecords\`, \`activeLorebooks\`, \`characterCards\`, and \`activeRace\`.
 - Never duplicate \`activeRace\`, existing roster items, or lost options.
 - Strictly honor \`allowLewdClasses\`: if \`false\`, do NOT include adult, lewd, seduction, or servitude concepts.
 
@@ -3829,21 +3834,21 @@ function validateCompiledTransformationForm(raw, expectedName, options = {}) {
  * checks `lewdCombatEnabled`).
  *
  * @param {string} raceName
- * @param {{ setting?: string, lorebooks?: string, activeLorebooks?: string, recentNarrative?: string, kind?: string, owners?: object[] }} [context]
+ * @param {{ chatId?: string, setting?: string, campaignRecords?: string, lorebooks?: string, activeLorebooks?: string, recentNarrative?: string, kind?: string, owners?: object[], includePlayerCard?: boolean }} [context]
  * @param {Record<string, any>} [settings]
- * @param {{ force?: boolean, cache?: boolean, signal?: AbortSignal, skipLorebooks?: boolean, stCtx?: object, loadWorldInfo?: Function, getWorldInfoNames?: Function }} [options]
- * @returns {Promise<{ ok: boolean, raceCard: object|null, fromCache: boolean, fallback: boolean, lorebookBooksUsed?: string[], warnings: string[] }>}
+ * @param {{ chatId?: string, includePlayerCard?: boolean, force?: boolean, cache?: boolean, signal?: AbortSignal, skipLorebooks?: boolean, skipCampaignRecords?: boolean, skipCharacterCards?: boolean, stCtx?: object, loadWorldInfo?: Function, getWorldInfoNames?: Function, characters?: Array<object>, hydrateCharacterCards?: Function }} [options]
+ * @returns {Promise<{ ok: boolean, raceCard: object|null, fromCache: boolean, fallback: boolean, lorebookBooksUsed?: string[], campaignSourcesUsed?: string[], characterCardsUsed?: string[], warnings: string[] }>}
  */
 export async function compileRaceCardWithAgent(raceName, context = {}, settings = {}, options = {}) {
     const cleanName = cleanStr(raceName, 80);
     if (!cleanName) {
-        return { ok: false, raceCard: null, fromCache: false, fallback: true, warnings: ['Race name is required.'] };
+        return { ok: false, raceCard: null, fromCache: false, fallback: true, campaignSourcesUsed: [], characterCardsUsed: [], warnings: ['Race name is required.'] };
     }
 
     if (options.force !== true) {
         const cached = findSkillRace(settings, cleanName);
         if (cached?.compiled === true) {
-            return { ok: true, raceCard: cached, fromCache: true, fallback: false, warnings: [] };
+            return { ok: true, raceCard: cached, fromCache: true, fallback: false, campaignSourcesUsed: [], characterCardsUsed: [], warnings: [] };
         }
     }
 
@@ -3867,12 +3872,62 @@ export async function compileRaceCardWithAgent(raceName, context = {}, settings 
         }
     }
 
+    const explicitCampaignRecords = cleanMultilineStr(context?.campaignRecords, 3600);
+    const ownerNames = (Array.isArray(context?.owners) ? context.owners : [])
+        .filter(o => o && (!o.type || o.type === 'character') && o.name)
+        .map(o => o.name);
+    let campaignSourcesUsed = [];
+    let combinedCampaignRecords = explicitCampaignRecords;
+    if (options.skipCampaignRecords !== true) {
+        const campaignLoaded = await loadCampaignRecordsForRaceCompiler(settings, {
+            chatId: options.chatId || context?.chatId || '',
+            targetName: cleanName,
+            ownerNames,
+            includePlayerCard: options.includePlayerCard === true || context?.includePlayerCard === true,
+            mode: 'compile',
+            maxChars: 3600,
+            stCtx: options.stCtx,
+            loadWorldInfo: options.loadWorldInfo,
+            getWorldInfoNames: options.getWorldInfoNames,
+        });
+        if (campaignLoaded.sourcesUsed?.length) {
+            campaignSourcesUsed = campaignLoaded.sourcesUsed;
+        }
+        if (campaignLoaded.text) {
+            combinedCampaignRecords = explicitCampaignRecords
+                ? `${explicitCampaignRecords}\n\n${campaignLoaded.text}`
+                : campaignLoaded.text;
+        }
+    }
+
+    const explicitCharacterCards = cleanMultilineStr(context?.characterCards, 4500);
+    let characterCardsUsed = [];
+    let combinedCharacterCards = explicitCharacterCards;
+    if (settings?.classSystemInjectCharacterCards === true && options.skipCharacterCards !== true) {
+        const loadedCards = await loadClassCodexCharacterCards(settings, {
+            maxChars: 4500,
+            stCtx: options.stCtx,
+            characters: options.characters,
+            hydrateCharacterCards: options.hydrateCharacterCards,
+        });
+        if (loadedCards.loadedCards?.length) {
+            characterCardsUsed = loadedCards.loadedCards;
+        }
+        if (loadedCards.text) {
+            combinedCharacterCards = explicitCharacterCards
+                ? `${explicitCharacterCards}\n\n${loadedCards.text}`
+                : loadedCards.text;
+        }
+    }
+
     const basePayload = {
         raceName: cleanName,
         kind: context?.kind || 'base',
         allowLewdClasses,
         setting: cleanStr(context?.setting, 1200),
+        campaignRecords: cleanMultilineStr(combinedCampaignRecords, 4000),
         activeLorebooks: cleanMultilineStr(combinedLorebooks, 6500),
+        ...(combinedCharacterCards ? { characterCards: cleanMultilineStr(combinedCharacterCards, 5000) } : {}),
         recentNarrative: cleanStr(context?.recentNarrative, 1500),
     };
 
@@ -3914,6 +3969,8 @@ export async function compileRaceCardWithAgent(raceName, context = {}, settings 
                 fromCache: false,
                 fallback: false,
                 lorebookBooksUsed,
+                campaignSourcesUsed,
+                characterCardsUsed,
                 warnings,
             };
         } catch (err) {
@@ -3941,6 +3998,8 @@ export async function compileRaceCardWithAgent(raceName, context = {}, settings 
         fromCache: false,
         fallback: true,
         lorebookBooksUsed,
+        campaignSourcesUsed,
+        characterCardsUsed,
         warnings,
     };
 }
@@ -3950,21 +4009,21 @@ export async function compileRaceCardWithAgent(raceName, context = {}, settings 
  * retry, and deterministic local fallback), caching via `upsertSkillForm`.
  *
  * @param {string} formName
- * @param {{ setting?: string, lorebooks?: string, activeLorebooks?: string, recentNarrative?: string, owners?: object[] }} [context]
+ * @param {{ chatId?: string, setting?: string, campaignRecords?: string, lorebooks?: string, activeLorebooks?: string, characterCards?: string, recentNarrative?: string, owners?: object[], includePlayerCard?: boolean }} [context]
  * @param {Record<string, any>} [settings]
- * @param {{ force?: boolean, cache?: boolean, signal?: AbortSignal, skipLorebooks?: boolean, stCtx?: object, loadWorldInfo?: Function, getWorldInfoNames?: Function }} [options]
- * @returns {Promise<{ ok: boolean, form: object|null, fromCache: boolean, fallback: boolean, lorebookBooksUsed?: string[], warnings: string[] }>}
+ * @param {{ chatId?: string, includePlayerCard?: boolean, force?: boolean, cache?: boolean, signal?: AbortSignal, skipLorebooks?: boolean, skipCampaignRecords?: boolean, skipCharacterCards?: boolean, stCtx?: object, loadWorldInfo?: Function, getWorldInfoNames?: Function, characters?: Array<object>, hydrateCharacterCards?: Function }} [options]
+ * @returns {Promise<{ ok: boolean, form: object|null, fromCache: boolean, fallback: boolean, lorebookBooksUsed?: string[], campaignSourcesUsed?: string[], characterCardsUsed?: string[], warnings: string[] }>}
  */
 export async function compileTransformationFormWithAgent(formName, context = {}, settings = {}, options = {}) {
     const cleanName = cleanStr(formName, 80);
     if (!cleanName) {
-        return { ok: false, form: null, fromCache: false, fallback: true, warnings: ['Form name is required.'] };
+        return { ok: false, form: null, fromCache: false, fallback: true, campaignSourcesUsed: [], characterCardsUsed: [], warnings: ['Form name is required.'] };
     }
 
     if (options.force !== true) {
         const cached = findSkillForm(settings, cleanName);
         if (cached?.compiled === true && Array.isArray(cached.skills) && cached.skills.length) {
-            return { ok: true, form: cached, fromCache: true, fallback: false, warnings: [] };
+            return { ok: true, form: cached, fromCache: true, fallback: false, campaignSourcesUsed: [], characterCardsUsed: [], warnings: [] };
         }
     }
 
@@ -3988,11 +4047,61 @@ export async function compileTransformationFormWithAgent(formName, context = {},
         }
     }
 
+    const explicitCampaignRecords = cleanMultilineStr(context?.campaignRecords, 3600);
+    const ownerNames = (Array.isArray(context?.owners) ? context.owners : [])
+        .filter(o => o && (!o.type || o.type === 'character') && o.name)
+        .map(o => o.name);
+    let campaignSourcesUsed = [];
+    let combinedCampaignRecords = explicitCampaignRecords;
+    if (options.skipCampaignRecords !== true) {
+        const campaignLoaded = await loadCampaignRecordsForRaceCompiler(settings, {
+            chatId: options.chatId || context?.chatId || '',
+            targetName: cleanName,
+            ownerNames,
+            includePlayerCard: options.includePlayerCard === true || context?.includePlayerCard === true,
+            mode: 'compile',
+            maxChars: 3600,
+            stCtx: options.stCtx,
+            loadWorldInfo: options.loadWorldInfo,
+            getWorldInfoNames: options.getWorldInfoNames,
+        });
+        if (campaignLoaded.sourcesUsed?.length) {
+            campaignSourcesUsed = campaignLoaded.sourcesUsed;
+        }
+        if (campaignLoaded.text) {
+            combinedCampaignRecords = explicitCampaignRecords
+                ? `${explicitCampaignRecords}\n\n${campaignLoaded.text}`
+                : campaignLoaded.text;
+        }
+    }
+
+    const explicitCharacterCards = cleanMultilineStr(context?.characterCards, 4500);
+    let characterCardsUsed = [];
+    let combinedCharacterCards = explicitCharacterCards;
+    if (settings?.classSystemInjectCharacterCards === true && options.skipCharacterCards !== true) {
+        const loadedCards = await loadClassCodexCharacterCards(settings, {
+            maxChars: 4500,
+            stCtx: options.stCtx,
+            characters: options.characters,
+            hydrateCharacterCards: options.hydrateCharacterCards,
+        });
+        if (loadedCards.loadedCards?.length) {
+            characterCardsUsed = loadedCards.loadedCards;
+        }
+        if (loadedCards.text) {
+            combinedCharacterCards = explicitCharacterCards
+                ? `${explicitCharacterCards}\n\n${loadedCards.text}`
+                : loadedCards.text;
+        }
+    }
+
     const basePayload = {
         formName: cleanName,
         allowLewdClasses,
         setting: cleanStr(context?.setting, 1200),
+        campaignRecords: cleanMultilineStr(combinedCampaignRecords, 4000),
         activeLorebooks: cleanMultilineStr(combinedLorebooks, 5500),
+        ...(combinedCharacterCards ? { characterCards: cleanMultilineStr(combinedCharacterCards, 5000) } : {}),
         recentNarrative: cleanStr(context?.recentNarrative, 1500),
     };
 
@@ -4033,6 +4142,8 @@ export async function compileTransformationFormWithAgent(formName, context = {},
                 fromCache: false,
                 fallback: false,
                 lorebookBooksUsed,
+                campaignSourcesUsed,
+                characterCardsUsed,
                 warnings,
             };
         } catch (err) {
@@ -4059,6 +4170,8 @@ export async function compileTransformationFormWithAgent(formName, context = {},
         fromCache: false,
         fallback: true,
         lorebookBooksUsed,
+        campaignSourcesUsed,
+        characterCardsUsed,
         warnings,
     };
 }
@@ -4319,10 +4432,10 @@ function validateRaceDiscoveryOutput(raw, subject, context, { allowLewdClasses =
  * with deterministic local fallback.
  *
  * @param {object|null} subject
- * @param {{ setting?: string, lorebooks?: string, activeLorebooks?: string, lorebookEntries?: Array<object>, recentNarrative?: string, existingRaces?: string[], lostRaces?: string[] }} [context]
+ * @param {{ chatId?: string, setting?: string, campaignRecords?: string, lorebooks?: string, activeLorebooks?: string, characterCards?: string, lorebookEntries?: Array<object>, recentNarrative?: string, existingRaces?: string[], lostRaces?: string[], owners?: object[], includePlayerCard?: boolean }} [context]
  * @param {Record<string, any>} [settings]
- * @param {{ signal?: AbortSignal, skipLorebooks?: boolean, evolutionsEnabled?: boolean, transformationsEnabled?: boolean, stCtx?: object, loadWorldInfo?: Function, getWorldInfoNames?: Function }} [options]
- * @returns {Promise<{ ok: boolean, evolutions: Array<object>, transformations: Array<object>, fallback: boolean, lorebookBooksUsed: string[], warnings: string[] }>}
+ * @param {{ chatId?: string, includePlayerCard?: boolean, signal?: AbortSignal, skipLorebooks?: boolean, skipCampaignRecords?: boolean, skipCharacterCards?: boolean, evolutionsEnabled?: boolean, transformationsEnabled?: boolean, stCtx?: object, loadWorldInfo?: Function, getWorldInfoNames?: Function, characters?: Array<object>, hydrateCharacterCards?: Function }} [options]
+ * @returns {Promise<{ ok: boolean, evolutions: Array<object>, transformations: Array<object>, fallback: boolean, lorebookBooksUsed: string[], campaignSourcesUsed: string[], characterCardsUsed: string[], warnings: string[] }>}
  */
 export async function discoverRaceOptionsWithAgent(subject, context = {}, settings = {}, options = {}) {
     const evolutionsEnabled = options.evolutionsEnabled !== undefined
@@ -4339,6 +4452,8 @@ export async function discoverRaceOptionsWithAgent(subject, context = {}, settin
             transformations: [],
             fallback: false,
             lorebookBooksUsed: [],
+            campaignSourcesUsed: [],
+            characterCardsUsed: [],
             warnings: [],
         };
     }
@@ -4349,7 +4464,7 @@ export async function discoverRaceOptionsWithAgent(subject, context = {}, settin
 
     const explicitLore = cleanMultilineStr(context?.lorebooks || context?.activeLorebooks, 6000);
     let lorebookBooksUsed = [];
-    let loadedEntries = Array.isArray(context?.lorebookEntries) ? context.lorebookEntries : [];
+    let loadedEntries = Array.isArray(context?.lorebookEntries) ? [...context.lorebookEntries] : [];
     let combinedLorebooks = explicitLore;
 
     if (settings?.classSystemInjectLorebooks === true && options.skipLorebooks !== true) {
@@ -4364,10 +4479,72 @@ export async function discoverRaceOptionsWithAgent(subject, context = {}, settin
             lorebookBooksUsed = loaded.loadedBooks;
         }
         if (Array.isArray(loaded.entries) && loaded.entries.length) {
-            loadedEntries = loaded.entries;
+            loadedEntries = [...loadedEntries, ...loaded.entries];
         }
         if (loaded.text) {
             combinedLorebooks = explicitLore ? `${explicitLore}\n\n${loaded.text}` : loaded.text;
+        }
+    }
+
+    const explicitCampaignRecords = cleanMultilineStr(context?.campaignRecords, 3600);
+    const ownerNames = [
+        ...(Array.isArray(context?.owners) ? context.owners : [])
+            .filter(o => o && (!o.type || o.type === 'character') && o.name)
+            .map(o => o.name),
+        ...(subject?.name ? [subject.name] : []),
+    ];
+    let campaignSourcesUsed = [];
+    let combinedCampaignRecords = explicitCampaignRecords;
+    if (options.skipCampaignRecords !== true) {
+        const campaignLoaded = await loadCampaignRecordsForRaceCompiler(settings, {
+            chatId: options.chatId || context?.chatId || '',
+            targetName: cleanStr(subject?.raceName, 80),
+            ownerNames,
+            includePlayerCard: options.includePlayerCard === true || context?.includePlayerCard === true,
+            mode: 'discovery',
+            maxChars: 3600,
+            stCtx: options.stCtx,
+            loadWorldInfo: options.loadWorldInfo,
+            getWorldInfoNames: options.getWorldInfoNames,
+        });
+        if (campaignLoaded.sourcesUsed?.length) {
+            campaignSourcesUsed = campaignLoaded.sourcesUsed;
+        }
+        if (Array.isArray(campaignLoaded.entries) && campaignLoaded.entries.length) {
+            const seenEntryKeys = new Set(
+                loadedEntries.map(e => `${String(e?.bookName || '').toLowerCase()}::${String(e?.title || '').toLowerCase()}`),
+            );
+            for (const entry of campaignLoaded.entries) {
+                const key = `${String(entry?.bookName || '').toLowerCase()}::${String(entry?.title || '').toLowerCase()}`;
+                if (seenEntryKeys.has(key)) continue;
+                seenEntryKeys.add(key);
+                loadedEntries.push(entry);
+            }
+        }
+        if (campaignLoaded.text) {
+            combinedCampaignRecords = explicitCampaignRecords
+                ? `${explicitCampaignRecords}\n\n${campaignLoaded.text}`
+                : campaignLoaded.text;
+        }
+    }
+
+    const explicitCharacterCards = cleanMultilineStr(context?.characterCards, 4500);
+    let characterCardsUsed = [];
+    let combinedCharacterCards = explicitCharacterCards;
+    if (settings?.classSystemInjectCharacterCards === true && options.skipCharacterCards !== true) {
+        const loadedCards = await loadClassCodexCharacterCards(settings, {
+            maxChars: 4500,
+            stCtx: options.stCtx,
+            characters: options.characters,
+            hydrateCharacterCards: options.hydrateCharacterCards,
+        });
+        if (loadedCards.loadedCards?.length) {
+            characterCardsUsed = loadedCards.loadedCards;
+        }
+        if (loadedCards.text) {
+            combinedCharacterCards = explicitCharacterCards
+                ? `${explicitCharacterCards}\n\n${loadedCards.text}`
+                : loadedCards.text;
         }
     }
 
@@ -4383,7 +4560,9 @@ export async function discoverRaceOptionsWithAgent(subject, context = {}, settin
         },
         allowLewdClasses,
         setting: cleanStr(context?.setting, 1200),
+        campaignRecords: cleanMultilineStr(combinedCampaignRecords, 4000),
         activeLorebooks: cleanMultilineStr(combinedLorebooks, 8500),
+        ...(combinedCharacterCards ? { characterCards: cleanMultilineStr(combinedCharacterCards, 5000) } : {}),
         recentNarrative: cleanStr(context?.recentNarrative, 1500),
     };
 
@@ -4422,6 +4601,8 @@ export async function discoverRaceOptionsWithAgent(subject, context = {}, settin
                 transformations: validated.transformations,
                 fallback: false,
                 lorebookBooksUsed,
+                campaignSourcesUsed,
+                characterCardsUsed,
                 warnings,
             };
         } catch (err) {
@@ -4454,6 +4635,8 @@ export async function discoverRaceOptionsWithAgent(subject, context = {}, settin
         transformations: fallback.transformations,
         fallback: true,
         lorebookBooksUsed,
+        campaignSourcesUsed,
+        characterCardsUsed,
         warnings,
     };
 }
