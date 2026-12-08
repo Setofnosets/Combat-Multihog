@@ -49,10 +49,21 @@ import {
     upsertTransformationOption,
 } from '../src/features/class-system/class-system-races.js';
 import {
+    compileAmbitionChecklistWithAgent,
+    compileClassCardWithAgent,
+    discoverClassOptionsWithAgent,
+} from '../src/features/class-system/class-system-compiler.js';
+import {
     buildClassCodexMarkup,
     closeClassCodexModal,
     openClassCodexModal,
 } from '../src/features/class-system/class-system-ui.js';
+import {
+    getAvailableCharacterCards,
+    loadCampaignRecordsForRaceCompiler,
+    loadClassCodexCharacterCards,
+    summarizeClassCharacterCardSelection,
+} from '../src/features/class-system/class-system-lorebooks.js';
 import { buildModulesInstructionText } from '../memo-processor.js';
 import { DEFAULT_STOCK_PROMPTS } from '../constants.js';
 import {
@@ -1701,4 +1712,568 @@ describe('10. Race Compiler Prompt Contract, Resilient Validation & Diagnostics'
         }
     });
 });
+
+// ---------------------------------------------------------------------------
+// 11. Campaign Records Grounding & Anti-Contamination
+// ---------------------------------------------------------------------------
+
+describe('11. Campaign Records Grounding & Anti-Contamination', () => {
+    beforeEach(() => {
+        sendStateRequest.mockReset();
+    });
+
+    it('grounds non-standard race compilation from Player Character Card even when classSystemInjectLorebooks is false', async () => {
+        const settings = makeSettings({
+            classSystemInjectLorebooks: false,
+            chatStates: {
+                'chat-aether': {
+                    playerCharacter: {
+                        name: 'Nyxa',
+                        bio: 'Species: Starweaver Mothkin\nPhysical Traits: Four gossamer bioluminescent wings, feathery antennae, velvet chitin, and nectar sensitivity.',
+                    },
+                },
+            },
+        });
+
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            name: 'Starweaver Mothkin',
+            brief: 'Bioluminescent mothfolk with four gossamer wings and feathery antennae.',
+            traits: {
+                summary: 'Four gossamer wings, antennae tremorsense, night vision.',
+                affinities: ['moonlight', 'flight'],
+                weaknesses: ['open-flame'],
+            },
+            innateSkills: [
+                { name: 'Gossamer Wings', type: 'trait', brief: 'Passive: fluttering glide and luminous scales.', passive: true },
+            ],
+            awakened: {
+                minLevel: 5,
+                skill: { name: 'Astral Dust', type: 'trait', brief: 'Passive: radiant moth-scale shroud.', passive: true },
+            },
+            evolutionSeeds: [],
+        }));
+
+        const res = await compileRaceCardWithAgent(
+            'Starweaver Mothkin',
+            {
+                recentNarrative: 'A Dark Elf assassin with obsidian skin and pointed ears ambushed the carriage.',
+                owners: [{ type: 'character', name: 'Nyxa' }],
+            },
+            settings,
+            {
+                chatId: 'chat-aether',
+                includePlayerCard: true,
+                skipLorebooks: true,
+            },
+        );
+
+        expect(res.ok).toBe(true);
+        expect(res.fallback).toBe(false);
+        expect(res.campaignSourcesUsed).toEqual(['Player Card']);
+        const sysPrompt = sendStateRequest.mock.calls[0]?.[1] || '';
+        const userPrompt = sendStateRequest.mock.calls[0]?.[2] || '';
+        expect(sysPrompt).toContain('Grounding & Anti-Contamination');
+        expect(sysPrompt).toContain('Do NOT borrow physical traits');
+        expect(userPrompt).toContain('### [Player Character Card] Nyxa');
+        expect(userPrompt).toContain('Four gossamer bioluminescent wings');
+    });
+
+    it('loads prefix-scoped campaign NPCs while strictly excluding unrelated species, wrong-prefix books, and _Skills/_Skeleton', async () => {
+        const worldBooks = {
+            Eldoria_NPCs: {
+                entries: {
+                    0: {
+                        comment: 'Lyra',
+                        key: ['Lyra', 'Aetherborn'],
+                        content: 'Aetherborn mystic with glowing crystal ribs and weightless hover stride.',
+                    },
+                    1: {
+                        comment: 'Drizzt',
+                        key: ['Drizzt', 'Dark Elf'],
+                        content: 'Dark Elf ranger with obsidian skin, white hair, and surface light sensitivity.',
+                    },
+                },
+            },
+            Eldoria_Skills: {
+                entries: {
+                    0: {
+                        comment: 'Race: Dark Foxkin',
+                        key: ['Dark Foxkin'],
+                        content: 'Mirrored skill book entry that must be excluded.',
+                    },
+                },
+            },
+            OtherChat_NPCs: {
+                entries: {
+                    0: {
+                        comment: 'Kitsune',
+                        key: ['Dark Foxkin'],
+                        content: 'Wrong campaign book that must be excluded.',
+                    },
+                },
+            },
+        };
+
+        const settings = makeSettings({
+            chatStates: {
+                'chat-eldoria': {
+                    renamedCampaignPrefix: 'Eldoria',
+                    campaignBooks: ['Eldoria_NPCs', 'Eldoria_Skills'],
+                },
+            },
+        });
+
+        const getWorldInfoNames = async () => Object.keys(worldBooks);
+        const loadWorldInfo = async (name) => worldBooks[name] || null;
+
+        const aether = await loadCampaignRecordsForRaceCompiler(settings, {
+            chatId: 'chat-eldoria',
+            targetName: 'Aetherborn',
+            getWorldInfoNames,
+            loadWorldInfo,
+        });
+        expect(aether.sourcesUsed).toEqual(['Eldoria_NPCs']);
+        expect(aether.text).toContain('Lyra');
+        expect(aether.text).toContain('crystal ribs');
+        expect(aether.text).not.toContain('Drizzt');
+        expect(aether.text).not.toContain('Dark Elf');
+        expect(aether.text).not.toContain('Eldoria_Skills');
+        expect(aether.text).not.toContain('OtherChat_NPCs');
+
+        // Stop-word protection: "Dark Foxkin" must NOT match "Dark Elf" on generic token "Dark"
+        const foxkin = await loadCampaignRecordsForRaceCompiler(settings, {
+            chatId: 'chat-eldoria',
+            targetName: 'Dark Foxkin',
+            getWorldInfoNames,
+            loadWorldInfo,
+        });
+        expect(foxkin.text).toBe('');
+        expect(foxkin.sourcesUsed).toEqual([]);
+    });
+
+    it('never injects an unrelated Player Character Card when compiling a different species', async () => {
+        const settings = makeSettings({
+            classSystemByChat: {
+                'chat-human-pc': { raceId: 'human', raceName: 'Human' },
+            },
+            chatStates: {
+                'chat-human-pc': {
+                    playerCharacter: {
+                        name: 'Roland',
+                        bio: 'Species: Human\nTall weathered swordsman from the northern frontier.',
+                    },
+                },
+            },
+        });
+
+        const res = await loadCampaignRecordsForRaceCompiler(settings, {
+            chatId: 'chat-human-pc',
+            targetName: 'Goblin',
+            includePlayerCard: false,
+            getWorldInfoNames: async () => [],
+            loadWorldInfo: async () => null,
+        });
+        expect(res.includedPlayerCard).toBe(false);
+        expect(res.text).toBe('');
+        expect(res.sourcesUsed).toEqual([]);
+    });
+
+    it('matches campaign NPC entries by owner name even when the entry describes traits without repeating the race name', async () => {
+        const worldBooks = {
+            Eldoria_NPCs: {
+                entries: {
+                    0: {
+                        comment: 'Seraphina',
+                        key: ['Seraphina'],
+                        content: 'Seraphina bears radiant crystalline wings, four pupils, and resonates with leyline harmonics.',
+                    },
+                },
+            },
+        };
+        const settings = makeSettings({
+            chatStates: {
+                'chat-owner-match': {
+                    renamedCampaignPrefix: 'Eldoria',
+                    campaignBooks: ['Eldoria_NPCs'],
+                },
+            },
+        });
+
+        const res = await loadCampaignRecordsForRaceCompiler(settings, {
+            chatId: 'chat-owner-match',
+            targetName: 'Aetherborn',
+            ownerNames: ['Seraphina'],
+            getWorldInfoNames: async () => ['Eldoria_NPCs'],
+            loadWorldInfo: async (name) => worldBooks[name] || null,
+        });
+        expect(res.sourcesUsed).toEqual(['Eldoria_NPCs']);
+        expect(res.text).toContain('crystalline wings');
+    });
+
+    it('grounds Form and Discovery compilers with Campaign Records and shows records badge in Codex status', async () => {
+        const worldBooks = {
+            Eldoria_NPCs: {
+                entries: {
+                    0: {
+                        comment: 'Moon Aspect Tome',
+                        key: ['Moon Aspect'],
+                        content: 'Channeling Moon Aspect covers the user in silver lunar silk without losing swordplay.',
+                    },
+                    1: {
+                        comment: 'Celestial Highborn',
+                        key: ['Aetherborn', 'evolution'],
+                        content: 'Aetherborn evolution path triggered beneath an eclipse leyline.',
+                    },
+                },
+            },
+        };
+        const settings = makeSettings({
+            classSystemInjectLorebooks: false,
+            currentMemo: '[CHARACTER]\nNyxa (Mystic): 20/20 HP\nSpecies: Aetherborn\n[/CHARACTER]',
+            chatStates: {
+                'chat-ui-records': {
+                    renamedCampaignPrefix: 'Eldoria',
+                    campaignBooks: ['Eldoria_NPCs'],
+                    playerCharacter: {
+                        name: 'Nyxa',
+                        bio: 'Species: Aetherborn\nCrystalline filigree along her collarbones.',
+                    },
+                },
+            },
+        });
+        const stOptions = {
+            chatId: 'chat-ui-records',
+            includePlayerCard: true,
+            skipLorebooks: true,
+            getWorldInfoNames: async () => ['Eldoria_NPCs'],
+            loadWorldInfo: async (name) => worldBooks[name] || null,
+        };
+
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            name: 'Moon Aspect',
+            notes: 'Silver lunar cloak aspect.',
+            replaceSkills: false,
+            skills: [{ name: 'Lunar Veil', type: 'trait', brief: 'Passive: silver glow.', passive: true }],
+        }));
+        const formRes = await compileTransformationFormWithAgent('Moon Aspect', {}, settings, stOptions);
+        expect(formRes.fallback).toBe(false);
+        expect(formRes.campaignSourcesUsed).toEqual(['Player Card', 'Eldoria_NPCs']);
+        expect(sendStateRequest.mock.calls[0]?.[2]).toContain('silver lunar silk');
+
+        sendStateRequest.mockReset();
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            evolutions: [{ name: 'Celestial Highborn', condition: 'Stand under an eclipse leyline.', brief: 'Ascended Aetherborn.' }],
+            transformations: [{ name: 'Moon Aspect', condition: 'Attune lunar silk.', brief: 'Silver aspect.', replaceSkills: false }],
+        }));
+        const discRes = await discoverRaceOptionsWithAgent(
+            { raceId: 'aetherborn', raceName: 'Aetherborn', raceRoster: { evolutions: [], transformations: [] } },
+            {},
+            settings,
+            stOptions,
+        );
+        expect(discRes.fallback).toBe(false);
+        expect(discRes.campaignSourcesUsed).toEqual(['Player Card', 'Eldoria_NPCs']);
+        expect(sendStateRequest.mock.calls[0]?.[2]).toContain('Crystalline filigree');
+
+        // Codex UI compile-race shows (records: Player Card)
+        const prevDoc = globalThis.document;
+        const { mockDocument, click } = createCodexDomHarness();
+        globalThis.document = mockDocument;
+        try {
+            sendStateRequest.mockReset();
+            sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+                name: 'Aetherborn',
+                brief: 'Crystal-filigree skyborne folk.',
+                innateSkills: [{ name: 'Filigree Sense', brief: 'Passive: leyline perception.', passive: true }],
+                awakened: { minLevel: 5, skill: { name: 'Star Chorus', brief: 'Passive: radiant harmony.', passive: true } },
+            }));
+            const overlay = openClassCodexModal({
+                getSettings: () => settings,
+                saveSettings: vi.fn(),
+                getChatId: () => 'chat-ui-records',
+                getCurrentMemo: () => settings.currentMemo,
+                setCurrentMemo: (m) => { settings.currentMemo = m; },
+            });
+            await click(overlay.querySelector('[data-cs-action="select-main-tab"][data-tab="lineage"]'));
+            await click(overlay.querySelector('[data-cs-action="compile-race"]'));
+            expect(overlay.innerHTML).toContain('Compiled Race Card for Aetherborn (records: Player Card).');
+        } finally {
+            closeClassCodexModal();
+            if (prevDoc === undefined) delete globalThis.document;
+            else globalThis.document = prevDoc;
+        }
+    });
+});
+
+describe('12. Selectable Character Card Injection', () => {
+    beforeEach(() => {
+        sendStateRequest.mockReset();
+    });
+
+    it('loads nothing when disabled, loads ONLY active chat card when filter is empty, and hydrates selected cards when filtered', async () => {
+        const characters = [
+            {
+                name: 'Lyra',
+                avatar: 'lyra.png',
+                description: 'Chronomancer apprentice of the Clockwork Spire.',
+                personality: 'Methodical, curious',
+            },
+            {
+                name: 'Kael',
+                avatar: 'kael.png',
+                description: '',
+                shallow: true,
+            },
+            {
+                name: 'Unrelated Stranger',
+                avatar: 'stranger.png',
+                description: 'Should never be dumped when filter is empty.',
+            },
+        ];
+        const stCtx = { characterId: 0, characters };
+
+        // 1. Disabled => empty
+        const disabled = await loadClassCodexCharacterCards(
+            { classSystemInjectCharacterCards: false, classSystemCharacterCardFilter: ['lyra.png'] },
+            { stCtx },
+        );
+        expect(disabled.enabled).toBe(false);
+        expect(disabled.text).toBe('');
+        expect(disabled.loadedCards).toEqual([]);
+
+        // 2. Enabled with empty filter => ONLY active chat card (Lyra), never all library cards
+        const activeOnly = await loadClassCodexCharacterCards(
+            { classSystemInjectCharacterCards: true, classSystemCharacterCardFilter: [] },
+            { stCtx },
+        );
+        expect(activeOnly.enabled).toBe(true);
+        expect(activeOnly.loadedCards).toEqual(['Lyra']);
+        expect(activeOnly.text).toContain('Clockwork Spire');
+        expect(activeOnly.text).not.toContain('Unrelated Stranger');
+
+        // 3. Enabled with explicit filter => loads selected card and hydrates shallow cards
+        const hydrator = vi.fn(async (cards) => cards.map(c => (
+            c.avatar === 'kael.png'
+                ? { ...c, description: 'Cinderblade knight wielding Ash-Forged arts from the Ember Citadel.' }
+                : c
+        )));
+        const filtered = await loadClassCodexCharacterCards(
+            { classSystemInjectCharacterCards: true, classSystemCharacterCardFilter: ['kael.png'] },
+            { stCtx, hydrateCharacterCards: hydrator },
+        );
+        expect(hydrator).toHaveBeenCalledTimes(1);
+        expect(filtered.loadedCards).toEqual(['Kael']);
+        expect(filtered.text).toContain('### [Character Card] Kael');
+        expect(filtered.text).toContain('Ash-Forged arts');
+        expect(filtered.text).not.toContain('Clockwork Spire');
+
+        // 4. Discovery & summary helpers sort active card first and format human labels
+        const available = await getAvailableCharacterCards(stCtx);
+        expect(available[0]).toMatchObject({ key: 'lyra.png', name: 'Lyra', isActive: true });
+        expect(summarizeClassCharacterCardSelection({ classSystemInjectCharacterCards: false }, available).label).toBe('Off');
+        expect(summarizeClassCharacterCardSelection({ classSystemInjectCharacterCards: true, classSystemCharacterCardFilter: [] }, available).label).toBe('Active card');
+        expect(summarizeClassCharacterCardSelection({ classSystemInjectCharacterCards: true, classSystemCharacterCardFilter: ['kael.png'] }, available).label).toBe('Kael');
+        expect(summarizeClassCharacterCardSelection({ classSystemInjectCharacterCards: true, classSystemCharacterCardFilter: ['lyra.png', 'kael.png'] }, available).label).toBe('2 selected');
+    });
+
+    it('injects selected characterCards into Class, Ambition, Class Discovery, Race, Form, and Race Discovery compilers', async () => {
+        const characters = [
+            {
+                name: 'Seraphina',
+                avatar: 'seraphina.png',
+                description: 'Valkyrie of the Obsidian Choir who channels Solar Lance and Aegis Wing arts.',
+                scenario: 'High-fantasy empire of Aurelia where Valkyrie knights swear oaths at the Sun Forge.',
+            },
+        ];
+        const stCtx = { characterId: 0, characters };
+        const settings = makeSettings({
+            classSystemInjectLorebooks: false,
+            classSystemInjectCharacterCards: true,
+            classSystemCharacterCardFilter: ['seraphina.png'],
+        });
+
+        // Class Card compiler
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            name: 'Valkyrie',
+            brief: 'Radiant sky-knight of the Obsidian Choir.',
+            progression: { combatTier: 'high', hitDie: 'd10', favoredSaves: ['fort', 'will'], preferredRow: 'front', primaryStats: ['STR', 'CHA'] },
+            unlocks: {
+                novice: { skill: { name: 'Solar Lance', type: 'ability', brief: 'Radiant spear thrust.', mechanics: { kind: 'attack', range: 2, damage: '1d8+2', maxUses: 3 } } },
+                apprentice: { skill: { name: 'Aegis Wing', type: 'ability', brief: 'Shielding wing ward.', mechanics: { kind: 'buff', target: 'self', acBonus: 2, rounds: 2, maxUses: 2 } }, bonus: { type: 'save', target: 'will', value: 1 } },
+                adept: { skill: { name: 'Choir Dive', type: 'ability', brief: 'Aerial strike.', mechanics: { kind: 'attack', range: 2, damage: '1d10+2', maxUses: 2 } } },
+                expert: { skill: { name: 'Sun Forge Oath', type: 'trait', brief: 'Passive: radiant resolve.', passive: true, intent: 'passive', mechanics: { kind: 'special', passive: true, unlimited: true } }, bonus: { type: 'skill', target: 'Athletics', value: 1 } },
+                mastered: { skill: { name: 'Apex Valkyrie', type: 'trait', brief: 'Passive: golden aura.', passive: true, intent: 'passive', mechanics: { kind: 'special', passive: true, unlimited: true } }, capstoneTrial: 'Forge a solar oath at the Sun Forge.' },
+            },
+            promotionSeeds: [{ name: 'Seraph', condition: 'Master Valkyrie', brief: 'Ascended choir champion.' }],
+        }));
+        const classRes = await compileClassCardWithAgent('Valkyrie', {}, settings, { force: true, stCtx, skipLorebooks: true });
+        expect(classRes.fallback).toBe(false);
+        expect(classRes.characterCardsUsed).toEqual(['Seraphina']);
+        expect(sendStateRequest.mock.calls[0]?.[2]).toContain('Obsidian Choir');
+        expect(sendStateRequest.mock.calls[0]?.[2]).toContain('"characterCards"');
+
+        // Ambition checklist compiler
+        sendStateRequest.mockReset();
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            steps: [
+                { id: 'master-valkyrie', label: 'Master Valkyrie (100/100)', type: 'mechanical', rule: { kind: 'mastery', min: 100 } },
+                { id: 'sun-forge-oath', label: 'Swear the Oath at the Sun Forge', type: 'narrative' },
+            ],
+        }));
+        const ambRes = await compileAmbitionChecklistWithAgent(
+            { name: 'Seraph', kind: 'promotion', condition: 'Swear an oath at the Sun Forge' },
+            { currentClass: 'Valkyrie', history: {} },
+            settings,
+            { stCtx, skipLorebooks: true },
+        );
+        expect(ambRes.fallback).toBe(false);
+        expect(ambRes.characterCardsUsed).toEqual(['Seraphina']);
+        expect(sendStateRequest.mock.calls[0]?.[2]).toContain('Sun Forge');
+
+        // Class Discovery compiler
+        sendStateRequest.mockReset();
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            discoverables: [{ name: 'Choir Cantrix', condition: 'Train with the Obsidian Choir', brief: 'Hymn-channeling knight.' }],
+            hybrids: [],
+        }));
+        const classDiscRes = await discoverClassOptionsWithAgent(
+            { activeClassName: 'Valkyrie', history: {}, roster: { promotions: [], hybrids: [], discoverables: [] } },
+            {},
+            settings,
+            { stCtx, skipLorebooks: true },
+        );
+        expect(classDiscRes.fallback).toBe(false);
+        expect(classDiscRes.characterCardsUsed).toEqual(['Seraphina']);
+        expect(sendStateRequest.mock.calls[0]?.[2]).toContain('Obsidian Choir');
+
+        // Race Card compiler
+        sendStateRequest.mockReset();
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            name: 'Valkyr',
+            brief: 'Winged solar-forged lineage.',
+            innateSkills: [{ name: 'Aegis Wings', type: 'trait', brief: 'Passive: radiant pinions.', passive: true }],
+            awakened: { minLevel: 5, skill: { name: 'Solar Ascension', type: 'trait', brief: 'Passive: blazing feathers.', passive: true } },
+        }));
+        const raceRes = await compileRaceCardWithAgent('Valkyr', {}, settings, { force: true, stCtx, skipLorebooks: true, skipCampaignRecords: true });
+        expect(raceRes.fallback).toBe(false);
+        expect(raceRes.characterCardsUsed).toEqual(['Seraphina']);
+        expect(sendStateRequest.mock.calls[0]?.[2]).toContain('Obsidian Choir');
+
+        // Transformation Form compiler
+        sendStateRequest.mockReset();
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            name: 'Solar Aspect',
+            notes: 'Radiant wing flare.',
+            replaceSkills: false,
+            skills: [{ name: 'Sun Flare', type: 'ability', brief: 'Radiant burst.', mechanics: { kind: 'attack', range: 2, damage: '1d8+2', maxUses: 2 } }],
+        }));
+        const formRes = await compileTransformationFormWithAgent('Solar Aspect', {}, settings, { force: true, stCtx, skipLorebooks: true, skipCampaignRecords: true });
+        expect(formRes.fallback).toBe(false);
+        expect(formRes.characterCardsUsed).toEqual(['Seraphina']);
+        expect(sendStateRequest.mock.calls[0]?.[2]).toContain('Obsidian Choir');
+
+        // Race Discovery compiler
+        sendStateRequest.mockReset();
+        sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+            evolutions: [{ name: 'High Valkyr', condition: 'Awaken at the Sun Forge.', brief: 'Radiant lineage upgrade.' }],
+            transformations: [{ name: 'Solar Aspect', condition: 'Invoke the Sun Forge.', brief: 'Blazing wing aura.', replaceSkills: false }],
+        }));
+        const raceDiscRes = await discoverRaceOptionsWithAgent(
+            { raceId: 'valkyr', raceName: 'Valkyr', raceRoster: { evolutions: [], transformations: [] } },
+            {},
+            settings,
+            { stCtx, skipLorebooks: true, skipCampaignRecords: true },
+        );
+        expect(raceDiscRes.fallback).toBe(false);
+        expect(raceDiscRes.characterCardsUsed).toEqual(['Seraphina']);
+        expect(sendStateRequest.mock.calls[0]?.[2]).toContain('Obsidian Choir');
+    });
+
+    it('lets users toggle, select, and reset Character Cards in the Codex modal and surfaces cards in compile status', async () => {
+        const prevDoc = globalThis.document;
+        const prevST = globalThis.SillyTavern;
+        const { mockDocument, click } = createCodexDomHarness();
+        globalThis.document = mockDocument;
+        globalThis.SillyTavern = {
+            getContext: () => ({
+                characterId: 0,
+                characters: [
+                    { name: 'Seraphina', avatar: 'seraphina.png', description: 'Valkyrie of the Obsidian Choir.' },
+                    { name: 'Kael', avatar: 'kael.png', description: 'Ember Citadel knight.' },
+                ],
+            }),
+        };
+
+        const dispatchChange = async (el, checked) => {
+            expect(el).toBeTruthy();
+            el.checked = checked;
+            el.dispatchEvent({ type: 'change', target: el, preventDefault() {}, stopPropagation() {} });
+            await new Promise(resolve => setTimeout(resolve, 0));
+        };
+
+        try {
+            const settings = makeSettings({
+                classSystemInjectLorebooks: false,
+                classSystemInjectCharacterCards: false,
+                classSystemCharacterCardFilter: [],
+                currentMemo: '[CHARACTER]\nNyxa (Valkyrie): 20/20 HP\n[/CHARACTER]',
+            });
+
+            const overlay = openClassCodexModal({
+                getSettings: () => settings,
+                saveSettings: vi.fn(),
+                getChatId: () => 'chat-cc-ui',
+                getCurrentMemo: () => settings.currentMemo,
+                setCurrentMemo: (m) => { settings.currentMemo = m; },
+            });
+
+            // Open Character Card Injection panel
+            expect(overlay.innerHTML).toContain('Character Card Injection:');
+            await click(overlay.querySelector('[data-cs-action="toggle-character-cards-panel"]'));
+            expect(overlay.innerHTML).toContain('Inject Character Cards into Class Codex');
+
+            // Enable injection => badge changes to Active card and lists Seraphina (active) & Kael
+            await dispatchChange(overlay.querySelector('[data-cs-change="toggle-inject-character-cards"]'), true);
+            expect(settings.classSystemInjectCharacterCards).toBe(true);
+            expect(overlay.innerHTML).toContain('Active card');
+            expect(overlay.innerHTML).toContain('Seraphina');
+            expect(overlay.innerHTML).toContain('(active)');
+
+            // Select Kael explicitly
+            await dispatchChange(overlay.querySelector('[data-cs-change="toggle-character-card"][data-card-key="kael.png"]'), true);
+            expect(settings.classSystemCharacterCardFilter).toEqual(['kael.png']);
+            expect(overlay.innerHTML).toContain('Active Only');
+
+            // Compile active class and verify status note displays (cards: Kael)
+            sendStateRequest.mockResolvedValueOnce(JSON.stringify({
+                name: 'Valkyrie',
+                brief: 'Ember Citadel valkyrie.',
+                progression: { combatTier: 'high', hitDie: 'd10', favoredSaves: ['fort', 'will'], preferredRow: 'front', primaryStats: ['STR', 'CHA'] },
+                unlocks: {
+                    novice: { skill: { name: 'Ember Spear', type: 'ability', brief: 'Fiery thrust.', mechanics: { kind: 'attack', range: 2, damage: '1d8+1', maxUses: 3 } } },
+                    apprentice: { skill: { name: 'Ash Ward', type: 'ability', brief: 'Defensive stance.', mechanics: { kind: 'buff', target: 'self', acBonus: 2, rounds: 2, maxUses: 2 } }, bonus: { type: 'save', target: 'fort', value: 1 } },
+                    adept: { skill: { name: 'Cinder Leap', type: 'ability', brief: 'Vaulting strike.', mechanics: { kind: 'attack', range: 2, damage: '1d10+1', maxUses: 2 } } },
+                    expert: { skill: { name: 'Citadel Vow', type: 'trait', brief: 'Passive: iron will.', passive: true, intent: 'passive', mechanics: { kind: 'special', passive: true, unlimited: true } }, bonus: { type: 'skill', target: 'Athletics', value: 1 } },
+                    mastered: { skill: { name: 'Flame Sovereign', type: 'trait', brief: 'Passive: ember mastery.', passive: true, intent: 'passive', mechanics: { kind: 'special', passive: true, unlimited: true } }, capstoneTrial: 'Best the Citadel champion.' },
+                },
+                promotionSeeds: [{ name: 'Ashen Seraph', condition: 'Master Valkyrie', brief: 'Ascended Ember Citadel champion.' }],
+            }));
+            await click(overlay.querySelector('[data-cs-action="compile-class"]'));
+            expect(overlay.innerHTML).toContain('Compiled Class Card for Valkyrie (cards: Kael).');
+
+            // Click Active Only => clears filter back to []
+            await click(overlay.querySelector('[data-cs-action="clear-character-card-filter"]'));
+            expect(settings.classSystemCharacterCardFilter).toEqual([]);
+            expect(overlay.innerHTML).toContain('Active card');
+        } finally {
+            closeClassCodexModal();
+            if (prevDoc === undefined) delete globalThis.document;
+            else globalThis.document = prevDoc;
+            if (prevST === undefined) delete globalThis.SillyTavern;
+            else globalThis.SillyTavern = prevST;
+        }
+    });
+});
+
+
 

@@ -3221,9 +3221,25 @@
                                 <i class="fa-solid fa-rotate"></i> Refresh
                             </button>
                         </div>
-                        <div class="rt-tc-settings-note">Feeds selected lorebooks into the Class Codex and its Class Card &amp; Ambition compilers so classes, skills, promotion paths, and unlock trials stay grounded in your world's lore. With none checked, all available lorebooks are included.</div>
+                        <div class="rt-tc-settings-note">Feeds selected lorebooks into the Class Codex and its Class, Ambition, Race, and Form compilers so classes, skills, traits, and progression paths stay grounded in your world's lore. With none checked, all available lorebooks are included.</div>
                         <div id="rpg_class_system_lorebook_filter_group" class="rt-cs-lorebook-filter-group" style="display: none;">
                             <div id="rpg_class_system_lorebook_list" class="rt-cs-lorebook-list"></div>
+                        </div>
+                    </div>
+
+                    <div class="rt-tc-field">
+                        <div class="rt-cs-lorebook-head-row">
+                            <label class="checkbox_label" for="rpg_class_system_inject_character_cards" style="margin: 0;">
+                                <input type="checkbox" id="rpg_class_system_inject_character_cards" />
+                                <span>Inject Character Cards into Class Codex</span>
+                            </label>
+                            <button type="button" id="rpg_class_system_character_card_refresh" class="menu_button interactable rt-cs-lorebook-refresh-btn" title="Refresh available character cards">
+                                <i class="fa-solid fa-rotate"></i> Refresh
+                            </button>
+                        </div>
+                        <div class="rt-tc-settings-note">Feeds selected SillyTavern character cards into Class Card, Ambition, Race Card, Form, and Discovery compilation so setting-specific class skills, lore, and traits stay accurate. With none checked, only the active chat's character card is included.</div>
+                        <div id="rpg_class_system_character_card_filter_group" class="rt-cs-lorebook-filter-group" style="display: none;">
+                            <div id="rpg_class_system_character_card_list" class="rt-cs-lorebook-list"></div>
                         </div>
                     </div>
 

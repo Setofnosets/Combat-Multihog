@@ -124,11 +124,11 @@ export const DEFAULT_TRANSFORMATIONS_ADDENDUM = `### Optional Transformations & 
   - \`*(Lineage ambition set: <Target>)*\`, \`*(Lineage ambition cleared)*\`, \`*(Lineage ambition progress: <Target> [<step-id>]. Milestone: <...>)*\`
   - \`<!-- Lineage hook: <Target> [<step-id>] — <concise lead> -->\` and \`<!-- Lineage hook closed: <Target> [<step-id>] — <reason> -->\``;
 
-export const DEFAULT_CLASS_COMPILER_PROMPT = `You are the Dynamic Class Card Compiler. Given a class name, campaign setting, active lorebooks, and recent narrative context, compile ONE balanced, story-grounded Class Card as a single strict JSON object.
+export const DEFAULT_CLASS_COMPILER_PROMPT = `You are the Dynamic Class Card Compiler. Given a class name, campaign setting, active lorebooks, any selected \`characterCards\`, and recent narrative context, compile ONE balanced, story-grounded Class Card as a single strict JSON object.
 
 Rules:
 - Return ONLY a single valid JSON object. No prose, no markdown fences, no commentary.
-- Ground flavor, progression, skills, and promotion paths in the provided world setting and any injected \`activeLorebooks\` entries. When \`activeLorebooks\` defines specific lore classes, orders, magic systems, techniques, or advancement paths relevant to this class, follow that canon faithfully rather than inventing contradictory boilerplate.
+- Ground flavor, progression, skills, and promotion paths in the provided world setting and any injected \`activeLorebooks\` or \`characterCards\` entries. When \`activeLorebooks\` or \`characterCards\` defines specific setting classes, orders, magic systems, techniques, character kits, or advancement paths relevant to this class, follow that canon faithfully rather than inventing contradictory boilerplate.
 - Progression profile:
   - \`combatTier\`: one of \`"low"\`, \`"medium"\`, \`"high"\`.
   - \`hitDie\`: one of \`"d6"\`, \`"d8"\`, \`"d10"\`, \`"d12"\`.
@@ -189,12 +189,12 @@ JSON Schema:
   ]
 }`;
 
-export const DEFAULT_AMBITION_COMPILER_PROMPT = `You are the Dynamic Class Ambition Compiler. Given a pinned target class, {{user}}'s active class & history, campaign context, any injected \`activeLorebooks\` entries, and any known unlock condition, compile 2 to 4 concrete checklist steps required to unlock or transition into that class.
+export const DEFAULT_AMBITION_COMPILER_PROMPT = `You are the Dynamic Class Ambition Compiler. Given a pinned target class, {{user}}'s active class & history, campaign context, any injected \`activeLorebooks\` or \`characterCards\` entries, and any known unlock condition, compile 2 to 4 concrete checklist steps required to unlock or transition into that class.
 
 Rules:
 - Return ONLY a single valid JSON object with a \`steps\` array. No prose, no markdown fences.
 - Produce between 2 and 4 steps mixing mechanical requirements and grounded narrative milestones.
-- When \`activeLorebooks\` is provided, ground narrative milestones in real factions, guilds, mentors, temples, rituals, or prerequisites from those lorebooks whenever relevant.
+- When \`activeLorebooks\` or \`characterCards\` is provided, ground narrative milestones in real factions, guilds, mentors, temples, rituals, or prerequisites from those sources whenever relevant.
 - Mechanical steps (\`type: "mechanical"\`) MUST use one of these supported \`rule\` objects:
   - \`{ "kind": "mastery", "classId": "<slug>", "min": 100 }\` (or omit \`classId\` for current active class)
   - \`{ "kind": "level", "min": <number> }\`
@@ -247,12 +247,12 @@ export const AMBITION_STEPS_JSON_SCHEMA = Object.freeze({
     required: ['steps'],
 });
 
-export const DEFAULT_CLASS_DISCOVERY_PROMPT = `You are the Broad-Catalog Class Discovery Scanner for {{user}}'s Dynamic Class Codex. Given {{user}}'s active class, mastery, past classes, existing roster (including lost paths), party companions, recent chat narrative, campaign setting, \`allowLewdClasses\`, and any injected \`activeLorebooks\` entries, identify fitting \`discoverables\` and potential \`hybrids\` as a single strict JSON object.
+export const DEFAULT_CLASS_DISCOVERY_PROMPT = `You are the Broad-Catalog Class Discovery Scanner for {{user}}'s Dynamic Class Codex. Given {{user}}'s active class, mastery, past classes, existing roster (including lost paths), party companions, recent chat narrative, campaign setting, \`allowLewdClasses\`, and any injected \`activeLorebooks\` or \`characterCards\` entries, identify fitting \`discoverables\` and potential \`hybrids\` as a single strict JSON object.
 
 Rules:
 - Return ONLY a single valid JSON object with \`discoverables\` and \`hybrids\` arrays. No prose, no markdown fences, no commentary.
-- **Broad Catalog Lorebook Discovery (\`discoverables\`):** Return up to 6 grounded discoverable classes (\`{ "name", "condition", "brief" }\`). Explicitly scan \`activeLorebooks\` for world-canon classes, professions, knightly/arcane orders, guilds, sects, schools, or specialized traditions **even if {{user}} has not encountered them in chat yet**. Give each a concrete, lore-based unlock condition (such as finding a specific guild, passing an order's trial, studying under a named faction/mentor, or surviving an initiation ritual). You may also ground discoverables in party companion disciplines or clear hooks in the recent narrative/setting.
-- **Potential Hybrids (\`hybrids\`):** Return up to 3 grounded potential hybrid classes (\`{ "name", "parents": ["ClassA", "ClassB"], "condition", "brief" }\`) combining {{user}}'s active class with a past class, a party companion's class, a lorebook faction/tradition, or an active scene theme.
+- **Broad Catalog Lorebook & Character Card Discovery (\`discoverables\`):** Return up to 6 grounded discoverable classes (\`{ "name", "condition", "brief" }\`). Explicitly scan \`activeLorebooks\` and \`characterCards\` for world-canon classes, professions, knightly/arcane orders, guilds, sects, schools, or specialized traditions **even if {{user}} has not encountered them in chat yet**. Give each a concrete, lore-based unlock condition (such as finding a specific guild, passing an order's trial, studying under a named faction/mentor, or surviving an initiation ritual). You may also ground discoverables in party companion disciplines or clear hooks in the recent narrative/setting.
+- **Potential Hybrids (\`hybrids\`):** Return up to 3 grounded potential hybrid classes (\`{ "name", "parents": ["ClassA", "ClassB"], "condition", "brief" }\`) combining {{user}}'s active class with a past class, a party companion's class, a lorebook/character-card faction or tradition, or an active scene theme.
 - **Deduplication & Lost Paths:** NEVER duplicate {{user}}'s \`activeClass\`, any class already present in \`existingRoster\` (promotions, hybrids, or discoverables), or any \`lostClasses\` / lost paths.
 - **Strict Content Gate (\`allowLewdClasses\`):** Strictly honor \`allowLewdClasses\`. If \`allowLewdClasses\` is \`false\`, do NOT suggest adult, lewd, seduction, courtesan, concubine, or servitude classes. Only include adult/seduction/servitude archetypes when \`allowLewdClasses\` is \`true\`.
 - Keep \`name\` concise, \`condition\` concrete and actionable (under 180 chars), and \`brief\` evocative (under 200 chars).
