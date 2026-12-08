@@ -2965,46 +2965,83 @@ function extractCompilerJson(raw) {
     const text = String(raw ?? '').trim();
     if (!text) return { value: null, error: 'Empty compiler response.' };
 
-    const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    const source = fenced ? fenced[1].trim() : text;
+    const stripped = text.replace(/<(?:think|reasoning)>[\s\S]*?<\/(?:think|reasoning)>/gi, '').trim();
+    const candidateText = stripped || text;
+    let lastError = '';
+
+    for (const match of candidateText.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+        const block = String(match[1] || '').trim();
+        if (!block) continue;
+        try {
+            const parsed = JSON.parse(block);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                return { value: parsed, error: null };
+            }
+        } catch (err) {
+            lastError = `Invalid JSON: ${err.message}`;
+        }
+    }
+
     try {
-        const direct = JSON.parse(source);
+        const direct = JSON.parse(candidateText);
         if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
             return { value: direct, error: null };
         }
     } catch (_) { /* scan balanced braces below */ }
 
-    const start = source.indexOf('{');
-    if (start < 0) return { value: null, error: 'No JSON object found in compiler response.' };
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    for (let i = start; i < source.length; i += 1) {
-        const ch = source[i];
-        if (inString) {
-            if (escaped) escaped = false;
-            else if (ch === '\\') escaped = true;
-            else if (ch === '"') inString = false;
-            continue;
-        }
-        if (ch === '"') { inString = true; continue; }
-        if (ch === '{') depth += 1;
-        else if (ch === '}') {
-            depth -= 1;
-            if (depth === 0) {
-                try {
-                    const parsed = JSON.parse(source.slice(start, i + 1));
-                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                        return { value: parsed, error: null };
+    const scanSources = [candidateText];
+    if (stripped && stripped !== text) scanSources.push(text);
+
+    for (const source of scanSources) {
+        let cursor = 0;
+        let sawOpenBrace = false;
+        while (cursor < source.length) {
+            const start = source.indexOf('{', cursor);
+            if (start < 0) break;
+            sawOpenBrace = true;
+            let depth = 0;
+            let inString = false;
+            let escaped = false;
+            let closed = false;
+            for (let i = start; i < source.length; i += 1) {
+                const ch = source[i];
+                if (inString) {
+                    if (escaped) escaped = false;
+                    else if (ch === '\\') escaped = true;
+                    else if (ch === '"') inString = false;
+                    continue;
+                }
+                if (ch === '"') { inString = true; continue; }
+                if (ch === '{') depth += 1;
+                else if (ch === '}') {
+                    depth -= 1;
+                    if (depth === 0) {
+                        closed = true;
+                        try {
+                            const parsed = JSON.parse(source.slice(start, i + 1));
+                            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                                return { value: parsed, error: null };
+                            }
+                            lastError = 'Parsed JSON is not an object.';
+                        } catch (err) {
+                            lastError = `Invalid JSON: ${err.message}`;
+                        }
+                        cursor = i + 1;
+                        break;
                     }
-                    return { value: null, error: 'Parsed JSON is not an object.' };
-                } catch (err) {
-                    return { value: null, error: `Invalid JSON: ${err.message}` };
                 }
             }
+            if (!closed) {
+                if (!lastError) lastError = 'Unbalanced JSON object in compiler response.';
+                cursor = start + 1;
+            }
+        }
+        if (sawOpenBrace && lastError) {
+            return { value: null, error: lastError };
         }
     }
-    return { value: null, error: 'Unbalanced JSON object in compiler response.' };
+
+    return { value: null, error: lastError || 'No JSON object found in compiler response.' };
 }
 
 function inferRaceArchetype(raceName, allowLewdClasses = false) {
@@ -3323,51 +3360,133 @@ export function buildFallbackTransformationForm(formName, options = {}) {
     return normalized;
 }
 
-const DEFAULT_RACE_COMPILER_PROMPT = `You are the Dynamic Race & Bloodline Card Compiler. Given a species/race name, campaign setting, active lorebooks, and recent narrative context, compile ONE balanced, world-grounded Race Card as a single strict JSON object.
+export const DEFAULT_RACE_COMPILER_PROMPT = `You are the Dynamic Race & Bloodline Card Compiler. Given a species/race name, campaign setting, active lorebooks, and recent narrative context, compile ONE balanced, world-grounded Race Card as a single strict JSON object.
 
 Rules:
 - Return ONLY a single valid JSON object. No prose, no markdown fences, no commentary.
-- Include 1-2 innate passive traits and 1 active/utility racial skill in "innateSkills".
-- Include at most ONE bounded "bonus" object with "value": 1 (NEVER above 1) targeting a saving throw ("fort", "ref", "will") or a skill name.
-- Include "awakened": { "minLevel": 5, "skill": { ... } } representing the character's latent bloodline awakening.
-- Include 1-2 grounded "evolutionSeeds": [{ "name", "condition", "brief" }].
-- Strictly honor "allowLewdClasses": if false, keep "lewdCompatible": false and avoid adult/seduction themes.`;
+- Ground traits, racial skills, bloodline awakening, and evolution paths in the provided world setting and any injected \`activeLorebooks\` entries whenever canon lore defines this species.
+- Include ALL required top-level fields: \`name\`, \`brief\`, \`innateSkills\`, and \`awakened\` (plus \`kind\`, \`tags\`, \`traits\`, \`bonus\`, \`evolutionSeeds\`).
+- \`innateSkills\`: provide 2–3 innate racial skills (1–2 passive traits + 1 active or utility skill), each as an object with \`name\`, \`type\`, \`brief\`, and \`mechanics\`. Prefix passive briefs with \`Passive:\`, battlefield utility briefs with \`Utility:\`, and social/exploration briefs with \`Noncombat:\`.
+- \`bonus\`: include at most ONE bounded bonus object with \`"value": 1\` (NEVER above 1) targeting a saving throw (\`"fort"\`, \`"ref"\`, \`"will"\`) OR a skill name, or omit / set \`null\`.
+- \`awakened\`: include \`{ "minLevel": 5, "awakeningTrigger": "<1 sentence trigger>", "skill": { "name", "type", "brief", "passive": true, "intent": "passive", "mechanics": { "kind": "special", "passive": true, "unlimited": true } } }\`.
+- \`evolutionSeeds\`: provide 1–2 grounded future evolution paths \`[{ "name", "condition", "brief" }]\` (or \`[]\` for an apex race).
+- Strictly honor \`allowLewdClasses\`: if \`false\`, keep \`"lewdCompatible": false\` and avoid adult/seduction themes; if \`true\`, seductive/alluring abilities may use \`"resource": "willpower"\`, \`"willpowerDamage"\`, and \`"willpowerOutcome"\` (\`"surrender"\` | \`"switch_side"\` | \`"incapacitate"\`).
 
-const RACE_CARD_JSON_SCHEMA = Object.freeze({
+JSON Schema:
+{
+  "name": "High Elf",
+  "brief": "One or two concise sentences describing the species' physiology, heritage, and role in this setting.",
+  "kind": "base",
+  "parents": [],
+  "lewdCompatible": false,
+  "tags": ["fey", "arcane", "keen-senses"],
+  "traits": {
+    "summary": "Darkvision 60ft, agile poise, and natural resistance to charm magic.",
+    "affinities": ["arcane", "nature"],
+    "weaknesses": ["cold-iron", "low-fortitude"]
+  },
+  "innateSkills": [
+    {
+      "name": "Fey Ancestry",
+      "type": "trait",
+      "brief": "Passive: sharpened senses and advantage against charm and magical sleep.",
+      "passive": true,
+      "intent": "passive",
+      "mechanics": { "kind": "special", "passive": true, "unlimited": true }
+    },
+    {
+      "name": "Starlight Step",
+      "type": "ability",
+      "brief": "Utility: slip smoothly across short distances in a shimmer of astral mist.",
+      "utility": true,
+      "intent": "utility",
+      "mechanics": { "kind": "special", "utility": true, "bonusAction": true, "maxUses": 2 }
+    }
+  ],
+  "bonus": { "type": "skill", "target": "Perception", "value": 1 },
+  "awakened": {
+    "minLevel": 5,
+    "awakeningTrigger": "Channel ancestral starlight at a leyline or moments of extreme peril.",
+    "skill": {
+      "name": "Highblood Resonance",
+      "type": "trait",
+      "brief": "Passive: awakened elder bloodline heightens arcane focus and reflexes.",
+      "passive": true,
+      "intent": "passive",
+      "mechanics": { "kind": "special", "passive": true, "unlimited": true }
+    }
+  },
+  "evolutionSeeds": [
+    {
+      "name": "Star Elf",
+      "condition": "Awaken your High Elf bloodline and attune to a celestial sanctum.",
+      "brief": "A luminous astral evolution of the High Elf lineage."
+    }
+  ]
+}`;
+
+export const RACE_CARD_JSON_SCHEMA = Object.freeze({
     type: 'object',
     properties: {
         name: { type: 'string' },
         brief: { type: 'string' },
         kind: { type: 'string' },
+        parents: { type: 'array', items: { type: 'string' } },
         lewdCompatible: { type: 'boolean' },
         tags: { type: 'array', items: { type: 'string' } },
         traits: { type: 'object' },
         innateSkills: { type: 'array', items: { type: 'object' } },
-        bonus: { type: ['object', 'null'] },
+        bonus: { type: 'object' },
         awakened: { type: 'object' },
         evolutionSeeds: { type: 'array', items: { type: 'object' } },
     },
-    required: ['name', 'brief', 'innateSkills', 'awakened', 'evolutionSeeds'],
+    required: ['name', 'brief', 'innateSkills', 'awakened'],
 });
 
-const DEFAULT_FORM_COMPILER_PROMPT = `You are the Transformation Form Compiler. Given a transformation form name, campaign setting, active lorebooks, and recent narrative context, compile ONE balanced Transformation Form as a single strict JSON object.
+export const DEFAULT_FORM_COMPILER_PROMPT = `You are the Transformation Form Compiler. Given a transformation form name, campaign setting, active lorebooks, and recent narrative context, compile ONE balanced Transformation Form as a single strict JSON object.
 
 Rules:
 - Return ONLY a single valid JSON object. No prose, no markdown fences, no commentary.
-- Set "replaceSkills": false for partial aspects/auras/stances/blessings, or true for full-body transformations (werewolf, dragon, beast, slime, true form).
-- Provide 2 balanced form abilities in "skills" (each with name, type, brief, mechanics).
-- Keep dice expressions and stat bonuses modest for d20 progression.
-- Strictly honor "allowLewdClasses": if false, avoid adult/seduction themes.`;
+- Set \`"replaceSkills": false\` for partial aspects/auras/stances/blessings, or \`"replaceSkills": true\` for full-body transformations (werewolf, dragon, beast, slime, true form).
+- Provide 2 balanced form abilities in \`skills\` (each an object with \`name\`, \`type\`, \`brief\`, \`mechanics\`).
+- Keep dice expressions (\`"1d8+2"\`) and combat bonuses modest for d20 progression.
+- Strictly honor \`allowLewdClasses\`: if \`false\`, avoid adult/seduction themes.
 
-const TRANSFORMATION_FORM_JSON_SCHEMA = Object.freeze({
+JSON Schema:
+{
+  "name": "Werewolf Form",
+  "notes": "Savage lupine transformation enhancing speed, claws, and ferocity.",
+  "replaceSkills": true,
+  "ac": 15,
+  "attackBonus": 2,
+  "speed": 7,
+  "damage": "1d8+2",
+  "duration": { "rounds": 5, "permanent": false },
+  "skills": [
+    {
+      "name": "Rending Claws",
+      "type": "ability",
+      "brief": "Fierce lunging slash with natural fangs and claws.",
+      "mechanics": { "kind": "attack", "resource": "hp", "target": "enemy", "range": 1, "damage": "1d8+2", "maxUses": 3 }
+    },
+    {
+      "name": "Predator's Howl",
+      "type": "ability",
+      "brief": "Bolster resolve and reflexes for 2 rounds.",
+      "mechanics": { "kind": "buff", "target": "self", "acBonus": 2, "attackBonus": 1, "rounds": 2, "bonusAction": true, "maxUses": 2 }
+    }
+  ]
+}`;
+
+export const TRANSFORMATION_FORM_JSON_SCHEMA = Object.freeze({
     type: 'object',
     properties: {
         name: { type: 'string' },
         notes: { type: 'string' },
         replaceSkills: { type: 'boolean' },
-        ac: { type: ['integer', 'null'] },
-        attackBonus: { type: ['integer', 'null'] },
-        speed: { type: ['integer', 'null'] },
+        ac: { type: 'integer' },
+        attackBonus: { type: 'integer' },
+        speed: { type: 'integer' },
         damage: { type: 'string' },
         skills: { type: 'array', items: { type: 'object' } },
         duration: { type: 'object' },
@@ -3375,14 +3494,34 @@ const TRANSFORMATION_FORM_JSON_SCHEMA = Object.freeze({
     required: ['name', 'replaceSkills', 'skills'],
 });
 
-const DEFAULT_RACE_DISCOVERY_PROMPT = `You are the Lineage & Transformation Discovery Scanner. Given a character's active race, bloodline state, race history, existing roster, setting, active lorebooks, and recent narrative, suggest fitting racial evolutions (if evolutionsEnabled) and transformation forms (if transformationsEnabled) as a single strict JSON object.
+export const DEFAULT_RACE_DISCOVERY_PROMPT = `You are the Lineage & Transformation Discovery Scanner. Given a character's active race, bloodline state, race history, existing roster, setting, active lorebooks, and recent narrative, suggest fitting racial evolutions (if \`evolutionsEnabled\`) and transformation forms (if \`transformationsEnabled\`) as a single strict JSON object.
 
 Rules:
-- Return ONLY a single valid JSON object with "evolutions" and "transformations" arrays.
-- Never duplicate the active race, existing roster items, or lost options.
-- Strictly honor "allowLewdClasses": if false, do NOT include adult, lewd, seduction, or servitude concepts.`;
+- Return ONLY a single valid JSON object with \`"evolutions"\` and \`"transformations"\` arrays. No prose, no markdown fences, no commentary.
+- Return 0–4 grounded evolutions (when \`evolutionsEnabled\`) and 0–4 transformation forms (when \`transformationsEnabled\`).
+- Never duplicate \`activeRace\`, existing roster items, or lost options.
+- Strictly honor \`allowLewdClasses\`: if \`false\`, do NOT include adult, lewd, seduction, or servitude concepts.
 
-const RACE_DISCOVERY_JSON_SCHEMA = Object.freeze({
+JSON Schema:
+{
+  "evolutions": [
+    {
+      "name": "Star Elf",
+      "condition": "Awaken your High Elf bloodline beneath an astral leyline convergence.",
+      "brief": "Radiant celestial evolution of High Elf heritage."
+    }
+  ],
+  "transformations": [
+    {
+      "name": "Astral Aspect",
+      "condition": "Channel starlight resonance under the open night sky.",
+      "brief": "Luminous temporary aspect layering astral grace over existing skills.",
+      "replaceSkills": false
+    }
+  ]
+}`;
+
+export const RACE_DISCOVERY_JSON_SCHEMA = Object.freeze({
     type: 'object',
     properties: {
         evolutions: {
@@ -3414,35 +3553,164 @@ const RACE_DISCOVERY_JSON_SCHEMA = Object.freeze({
     required: ['evolutions', 'transformations'],
 });
 
+function isPlainObj(v) {
+    return Boolean(v && typeof v === 'object' && !Array.isArray(v));
+}
+
+function coerceCompilerSkill(item, { defaultPassive = false } = {}) {
+    if (typeof item === 'string') {
+        const text = cleanStr(item.replace(/^\s*[-*+•]\s*/, ''), 360);
+        if (!text) return null;
+        const match = text.match(/^([^:—–\n-]+?)\s*(?::|—|–|\s+-\s+)\s*([\s\S]+)$/);
+        const name = cleanStr(match ? match[1] : text, 80);
+        if (!name) return null;
+        const brief = cleanStr(match ? match[2] : '', 300);
+        return {
+            name,
+            type: defaultPassive ? 'trait' : 'ability',
+            brief,
+            ...(defaultPassive ? { passive: true, intent: 'passive' } : {}),
+        };
+    }
+    if (!isPlainObj(item)) return null;
+    const name = cleanStr(item.name || item.title || item.skillName || item.skill_name || item.label, 80);
+    if (!name) return null;
+    const brief = cleanStr(item.brief || item.description || item.effect || item.summary, 300);
+    const isPassive = item.passive === true
+        || item.mechanics?.passive === true
+        || String(item.intent || '').toLowerCase() === 'passive'
+        || (defaultPassive && item.passive !== false && !item.mechanics?.damage && !item.mechanics?.heal);
+    return {
+        ...item,
+        name,
+        ...(brief ? { brief } : {}),
+        type: cleanStr(item.type, 24) || (isPassive ? 'trait' : 'ability'),
+        ...(isPassive ? { passive: true, intent: item.intent || 'passive' } : {}),
+    };
+}
+
 function validateCompiledRaceCard(raw, expectedName, options = {}) {
     const errors = [];
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (!isPlainObj(raw)) {
         return { ok: false, raceCard: null, errors: ['Response must be a JSON object.'] };
     }
-    const allowLewd = options?.allowLewdClasses === true;
-    const name = cleanStr(raw.name || expectedName, 80);
-    if (!name) errors.push('Missing race name.');
-    if (!cleanStr(raw.brief || raw.description, 400)) errors.push('Missing brief description.');
-    if (!Array.isArray(raw.innateSkills) || raw.innateSkills.length < 1 || !raw.innateSkills.some(s => s?.name)) {
-        errors.push('Expected at least 1 valid skill in innateSkills.');
+
+    let doc = raw;
+    if (!doc.innateSkills && !doc.innate_skills && !doc.racialSkills && !doc.racial_skills && !doc.skills && !doc.awakened) {
+        const wrapped = doc.raceCard || doc.race_card || doc.race;
+        if (isPlainObj(wrapped)) doc = wrapped;
     }
-    if (!raw.awakened || typeof raw.awakened !== 'object' || !raw.awakened.skill?.name) {
-        errors.push('Missing awakened.skill.');
+
+    const allowLewd = options?.allowLewdClasses === true;
+    const name = cleanStr(doc.name || expectedName, 80);
+
+    const rawTraits = doc.traits ?? doc.racialTraits ?? doc.racial_traits;
+    const coercedTraits = {
+        summary: '',
+        affinities: Array.isArray(doc.affinities) ? doc.affinities : [],
+        weaknesses: Array.isArray(doc.weaknesses) ? doc.weaknesses : [],
+    };
+    if (typeof rawTraits === 'string') {
+        coercedTraits.summary = cleanStr(rawTraits, 240);
+    } else if (Array.isArray(rawTraits)) {
+        const traitBits = rawTraits
+            .map(item => (typeof item === 'string'
+                ? cleanStr(item, 80)
+                : cleanStr(item?.summary || item?.brief || item?.description || item?.name, 80)))
+            .filter(Boolean);
+        coercedTraits.summary = cleanStr(traitBits.join('; '), 240);
+    } else if (isPlainObj(rawTraits)) {
+        coercedTraits.summary = cleanStr(
+            rawTraits.summary || rawTraits.description || rawTraits.overview || doc.traitSummary,
+            240,
+        );
+        if (Array.isArray(rawTraits.affinities)) coercedTraits.affinities = rawTraits.affinities;
+        if (Array.isArray(rawTraits.weaknesses)) coercedTraits.weaknesses = rawTraits.weaknesses;
+    }
+
+    const brief = cleanStr(
+        doc.brief || doc.description || doc.summary || doc.overview || doc.lore || doc.flavor || coercedTraits.summary,
+        400,
+    );
+
+    const rawInnateSource = doc.innateSkills ?? doc.innate_skills ?? doc.racialSkills ?? doc.racial_skills ?? doc.skills;
+    const coercedInnate = (Array.isArray(rawInnateSource) ? rawInnateSource : [])
+        .map(sk => coerceCompilerSkill(sk, { defaultPassive: false }))
+        .filter(Boolean);
+
+    const rawAwakened = doc.awakened
+        ?? doc.bloodlineAwakening
+        ?? doc.bloodline_awakening
+        ?? doc.awakenedBloodline
+        ?? doc.awakenedSkill
+        ?? doc.awakened_skill;
+    let coercedAwakened = null;
+    const fallbackAwakenLevel = Number(CLASS_RACE_DEFAULT_AWAKEN_LEVEL) || 5;
+    if (isPlainObj(rawAwakened)) {
+        const nestedSkill = coerceCompilerSkill(rawAwakened.skill, { defaultPassive: true });
+        const flatSkill = !nestedSkill
+            ? coerceCompilerSkill(rawAwakened, { defaultPassive: true })
+            : null;
+        const skill = nestedSkill || flatSkill;
+        if (skill?.name) {
+            coercedAwakened = {
+                minLevel: Number(rawAwakened.minLevel ?? rawAwakened.min_level ?? rawAwakened.level) || fallbackAwakenLevel,
+                skill,
+                awakeningTrigger: cleanStr(
+                    rawAwakened.awakeningTrigger || rawAwakened.awakening_trigger || rawAwakened.trigger || doc.awakeningTrigger,
+                    240,
+                ),
+            };
+        }
+    } else if (typeof rawAwakened === 'string') {
+        const skill = coerceCompilerSkill(rawAwakened, { defaultPassive: true });
+        if (skill?.name) {
+            coercedAwakened = {
+                minLevel: fallbackAwakenLevel,
+                skill,
+                awakeningTrigger: cleanStr(doc.awakeningTrigger, 240),
+            };
+        }
+    }
+
+    if (!name) errors.push('Missing required top-level string field "name".');
+    if (!brief) errors.push('Missing required top-level string field "brief".');
+    if (!coercedInnate.length) {
+        errors.push('Missing required array "innateSkills" with at least 1 valid skill object.');
+    }
+    if (!coercedAwakened?.skill?.name) {
+        errors.push('Missing required object "awakened" containing "skill": { "name", "brief", ... }.');
     }
     if (errors.length) {
         return { ok: false, raceCard: null, errors };
     }
 
     let sanitizedBonus = null;
-    if (raw.bonus && typeof raw.bonus === 'object' && !Array.isArray(raw.bonus) && raw.bonus.target) {
-        sanitizedBonus = {
-            ...raw.bonus,
-            value: 1,
-        };
+    if (isPlainObj(doc.bonus)) {
+        let bonusType = cleanStr(doc.bonus.type, 20).toLowerCase();
+        let bonusTarget = cleanStr(doc.bonus.target, 60);
+        if (!bonusTarget && doc.bonus.save) {
+            bonusType = 'save';
+            bonusTarget = cleanStr(doc.bonus.save, 60);
+        } else if (!bonusTarget && doc.bonus.skill) {
+            bonusType = 'skill';
+            bonusTarget = cleanStr(doc.bonus.skill, 60);
+        }
+        if (bonusTarget) {
+            if (!bonusType) {
+                bonusType = /^(?:fort|fortitude|con|ref|reflex|dex|will|willpower|wis)$/i.test(bonusTarget)
+                    ? 'save'
+                    : 'skill';
+            }
+            sanitizedBonus = {
+                type: bonusType,
+                target: bonusTarget,
+                value: 1,
+            };
+        }
     }
 
-    const sanitizedInnate = (raw.innateSkills || [])
-        .filter(sk => sk && typeof sk === 'object' && sk.name)
+    const sanitizedInnate = coercedInnate
         .filter(sk => allowLewd || !LEWD_RACE_DISCOVERY_RE.test(`${sk.name} ${sk.brief || ''}`))
         .slice(0, 4);
 
@@ -3450,27 +3718,43 @@ function validateCompiledRaceCard(raw, expectedName, options = {}) {
         return { ok: false, raceCard: null, errors: ['No valid innateSkills remained after content filtering.'] };
     }
 
-    const sanitizedSeeds = (Array.isArray(raw.evolutionSeeds) ? raw.evolutionSeeds : [])
-        .filter(s => s && typeof s === 'object' && s.name)
+    const rawSeedsSource = doc.evolutionSeeds ?? doc.evolution_seeds ?? doc.evolutions;
+    const coercedSeeds = (Array.isArray(rawSeedsSource) ? rawSeedsSource : [])
+        .map(s => {
+            if (typeof s === 'string') {
+                const seedName = cleanStr(s, 80);
+                return seedName ? { name: seedName, condition: '', brief: '' } : null;
+            }
+            if (!isPlainObj(s)) return null;
+            const seedName = cleanStr(s.name || s.title, 80);
+            if (!seedName) return null;
+            return {
+                name: seedName,
+                condition: cleanStr(s.condition || s.unlockCondition || s.unlock_condition || s.requirement || s.trigger, 240),
+                brief: cleanStr(s.brief || s.description || s.summary, 240),
+            };
+        })
+        .filter(Boolean);
+
+    const sanitizedSeeds = coercedSeeds
         .filter(s => allowLewd || !LEWD_RACE_DISCOVERY_RE.test(`${s.name} ${s.condition || ''} ${s.brief || ''}`))
         .slice(0, 2);
 
     const normalized = normalizeSkillRace({
-        ...raw,
-        id: slugifySkill(raw.id || expectedName || name, 'race'),
+        ...doc,
+        id: slugifySkill(doc.id || expectedName || name, 'race'),
         name: expectedName ? cleanStr(expectedName, 80) : name,
-        kind: options?.kind && !raw.kind ? options.kind : raw.kind,
-        lewdCompatible: allowLewd ? raw.lewdCompatible === true : false,
+        brief,
+        traits: coercedTraits,
+        kind: options?.kind && !doc.kind ? options.kind : doc.kind,
+        lewdCompatible: allowLewd ? doc.lewdCompatible === true : false,
         innateSkills: sanitizedInnate,
         bonus: sanitizedBonus,
-        awakened: {
-            minLevel: Number(raw.awakened?.minLevel) || Number(CLASS_RACE_DEFAULT_AWAKEN_LEVEL) || 5,
-            skill: raw.awakened.skill,
-        },
+        awakened: coercedAwakened,
         evolutionSeeds: sanitizedSeeds,
         compiled: true,
         source: 'compiler',
-        owners: Array.isArray(options?.owners) ? options.owners : (raw.owners || []),
+        owners: Array.isArray(options?.owners) ? options.owners : (doc.owners || []),
         updatedAt: Date.now(),
     });
 
@@ -3482,34 +3766,48 @@ function validateCompiledRaceCard(raw, expectedName, options = {}) {
 
 function validateCompiledTransformationForm(raw, expectedName, options = {}) {
     const errors = [];
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (!isPlainObj(raw)) {
         return { ok: false, form: null, errors: ['Response must be a JSON object.'] };
     }
+    let doc = raw;
+    if (!doc.skills && !doc.abilities && !doc.formSkills && !doc.form_skills) {
+        const wrapped = doc.form || doc.transformationForm || doc.transformation_form || doc.transformation;
+        if (isPlainObj(wrapped)) doc = wrapped;
+    }
+
     const allowLewd = options?.allowLewdClasses === true;
-    const name = cleanStr(raw.name || expectedName, 80);
-    if (!name) errors.push('Missing form name.');
-    const rawSkills = Array.isArray(raw.skills)
-        ? raw.skills.filter(sk => sk && typeof sk === 'object' && sk.name)
-            .filter(sk => allowLewd || !LEWD_RACE_DISCOVERY_RE.test(`${sk.name} ${sk.brief || ''}`))
-        : [];
+    const name = cleanStr(doc.name || expectedName, 80);
+    if (!name) errors.push('Missing required top-level string field "name".');
+    const rawSkillList = doc.skills ?? doc.abilities ?? doc.formSkills ?? doc.form_skills;
+    const rawSkills = (Array.isArray(rawSkillList) ? rawSkillList : [])
+        .map(sk => coerceCompilerSkill(sk, { defaultPassive: false }))
+        .filter(Boolean)
+        .filter(sk => allowLewd || !LEWD_RACE_DISCOVERY_RE.test(`${sk.name} ${sk.brief || ''}`));
     if (!rawSkills.length) {
-        errors.push('Expected at least 1 valid skill in skills.');
+        errors.push('Missing required array "skills" with at least 1 valid ability object.');
     }
     if (errors.length) {
         return { ok: false, form: null, errors };
     }
 
-    const replaceSkills = typeof raw.replaceSkills === 'boolean' ? raw.replaceSkills : true;
+    const replaceSkills = typeof doc.replaceSkills === 'boolean'
+        ? doc.replaceSkills
+        : (typeof doc.replace_skills === 'boolean' ? doc.replace_skills : true);
+    const notes = cleanStr(doc.notes || doc.brief || doc.description || doc.summary, 500);
+    const attackBonus = doc.attackBonus ?? doc.attack_bonus;
     const normalized = normalizeSkillForm({
-        ...raw,
-        id: slugifySkill(raw.id || expectedName || name, 'form'),
+        ...doc,
+        id: slugifySkill(doc.id || expectedName || name, 'form'),
         name: expectedName ? cleanStr(expectedName, 80) : name,
+        notes,
+        brief: cleanStr(doc.brief || doc.description || doc.summary || notes, 400),
+        attackBonus,
         replaceSkills,
         skills: rawSkills.slice(0, 6),
         compiled: true,
         source: 'compiler',
         status: 'resolved',
-        owners: Array.isArray(options?.owners) ? options.owners : (raw.owners || []),
+        owners: Array.isArray(options?.owners) ? options.owners : (doc.owners || []),
         updatedAt: Date.now(),
     });
 
@@ -3625,6 +3923,10 @@ export async function compileRaceCardWithAgent(raceName, context = {}, settings 
         }
     }
 
+    if (warnings.length) {
+        console.warn('[RPG Tracker] Race Compiler fell back to local template for', cleanName, warnings);
+    }
+
     const fallbackCard = buildFallbackRaceCard(cleanName, {
         kind: basePayload.kind,
         allowLewdClasses,
@@ -3738,6 +4040,10 @@ export async function compileTransformationFormWithAgent(formName, context = {},
             warnings.push(`Attempt ${attempt + 1} failed: ${lastError}`);
             break;
         }
+    }
+
+    if (warnings.length) {
+        console.warn('[RPG Tracker] Transformation Form Compiler fell back to local template for', cleanName, warnings);
     }
 
     const fallbackForm = buildFallbackTransformationForm(cleanName, {
@@ -3932,11 +4238,16 @@ export function buildFallbackRaceDiscoveries(subject = null, context = {}, optio
 }
 
 function validateRaceDiscoveryOutput(raw, subject, context, { allowLewdClasses = false, evolutionsEnabled = true, transformationsEnabled = true } = {}) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (!isPlainObj(raw)) {
         return { ok: false, evolutions: [], transformations: [], errors: ['Discovery response must be a JSON object.'] };
     }
-    if (!Array.isArray(raw.evolutions) && !Array.isArray(raw.transformations)) {
-        return { ok: false, evolutions: [], transformations: [], errors: ['Missing evolutions and transformations arrays.'] };
+    let doc = raw;
+    if (!Array.isArray(doc.evolutions) && !Array.isArray(doc.transformations)) {
+        const wrapped = doc.discoveries || doc.discovery;
+        if (isPlainObj(wrapped)) doc = wrapped;
+    }
+    if (!Array.isArray(doc.evolutions) && !Array.isArray(doc.transformations)) {
+        return { ok: false, evolutions: [], transformations: [], errors: ['Missing "evolutions" and "transformations" arrays.'] };
     }
 
     const excluded = collectLineageDiscoveryExcludedSet(subject, context);
@@ -3944,12 +4255,12 @@ function validateRaceDiscoveryOutput(raw, subject, context, { allowLewdClasses =
     const transformations = [];
 
     if (evolutionsEnabled) {
-        for (const item of Array.isArray(raw.evolutions) ? raw.evolutions : []) {
+        for (const item of Array.isArray(doc.evolutions) ? doc.evolutions : []) {
             if (evolutions.length >= 4) break;
-            if (!item || typeof item !== 'object') continue;
-            const name = sanitizeClassDisplayName(item.name, 80) || cleanStr(item.name, 80);
-            const condition = cleanStr(item.condition, 200);
-            const brief = cleanStr(item.brief, 200);
+            if (!isPlainObj(item)) continue;
+            const name = sanitizeClassDisplayName(item.name || item.title, 80) || cleanStr(item.name || item.title, 80);
+            const condition = cleanStr(item.condition || item.unlockCondition || item.unlock_condition || item.requirement || item.trigger, 200);
+            const brief = cleanStr(item.brief || item.description || item.summary, 200);
             if (!name || !condition) continue;
             if (isExcludedLineageName(excluded, name)) continue;
             if (!allowLewdClasses && LEWD_RACE_DISCOVERY_RE.test(`${name} ${condition} ${brief}`)) continue;
@@ -3963,12 +4274,12 @@ function validateRaceDiscoveryOutput(raw, subject, context, { allowLewdClasses =
     }
 
     if (transformationsEnabled) {
-        for (const item of Array.isArray(raw.transformations) ? raw.transformations : []) {
+        for (const item of Array.isArray(doc.transformations) ? doc.transformations : []) {
             if (transformations.length >= 4) break;
-            if (!item || typeof item !== 'object') continue;
-            const name = sanitizeClassDisplayName(item.name, 80) || cleanStr(item.name, 80);
-            const condition = cleanStr(item.condition, 200);
-            const brief = cleanStr(item.brief, 200);
+            if (!isPlainObj(item)) continue;
+            const name = sanitizeClassDisplayName(item.name || item.title, 80) || cleanStr(item.name || item.title, 80);
+            const condition = cleanStr(item.condition || item.unlockCondition || item.unlock_condition || item.requirement || item.trigger, 200);
+            const brief = cleanStr(item.brief || item.description || item.summary, 200);
             if (!name || !condition) continue;
             if (isExcludedLineageName(excluded, name)) continue;
             if (!allowLewdClasses && LEWD_RACE_DISCOVERY_RE.test(`${name} ${condition} ${brief}`)) continue;
@@ -3977,7 +4288,9 @@ function validateRaceDiscoveryOutput(raw, subject, context, { allowLewdClasses =
                 name,
                 condition,
                 brief: brief || `Transformative ${name} state.`,
-                replaceSkills: typeof item.replaceSkills === 'boolean' ? item.replaceSkills : true,
+                replaceSkills: typeof item.replaceSkills === 'boolean'
+                    ? item.replaceSkills
+                    : (typeof item.replace_skills === 'boolean' ? item.replace_skills : true),
             });
         }
     }
@@ -4116,6 +4429,10 @@ export async function discoverRaceOptionsWithAgent(subject, context = {}, settin
             warnings.push(`Attempt ${attempt + 1} failed: ${lastError}`);
             break;
         }
+    }
+
+    if (warnings.length) {
+        console.warn('[RPG Tracker] Race Discovery fell back to local template:', warnings);
     }
 
     const fallback = buildFallbackRaceDiscoveries(

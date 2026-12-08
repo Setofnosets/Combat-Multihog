@@ -72,46 +72,83 @@ export function extractCompilerJson(raw) {
     const text = String(raw ?? '').trim();
     if (!text) return { value: null, error: 'Empty compiler response.' };
 
-    const fenced = text.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    const source = fenced ? fenced[1].trim() : text;
+    const stripped = text.replace(/<(?:think|reasoning)>[\s\S]*?<\/(?:think|reasoning)>/gi, '').trim();
+    const candidateText = stripped || text;
+    let lastError = '';
+
+    for (const match of candidateText.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
+        const block = String(match[1] || '').trim();
+        if (!block) continue;
+        try {
+            const parsed = JSON.parse(block);
+            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                return { value: parsed, error: null };
+            }
+        } catch (err) {
+            lastError = `Invalid JSON: ${err.message}`;
+        }
+    }
+
     try {
-        const direct = JSON.parse(source);
+        const direct = JSON.parse(candidateText);
         if (direct && typeof direct === 'object' && !Array.isArray(direct)) {
             return { value: direct, error: null };
         }
     } catch (_) { /* scan balanced braces below */ }
 
-    const start = source.indexOf('{');
-    if (start < 0) return { value: null, error: 'No JSON object found in compiler response.' };
-    let depth = 0;
-    let inString = false;
-    let escaped = false;
-    for (let i = start; i < source.length; i += 1) {
-        const ch = source[i];
-        if (inString) {
-            if (escaped) escaped = false;
-            else if (ch === '\\') escaped = true;
-            else if (ch === '"') inString = false;
-            continue;
-        }
-        if (ch === '"') { inString = true; continue; }
-        if (ch === '{') depth += 1;
-        else if (ch === '}') {
-            depth -= 1;
-            if (depth === 0) {
-                try {
-                    const parsed = JSON.parse(source.slice(start, i + 1));
-                    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-                        return { value: parsed, error: null };
+    const scanSources = [candidateText];
+    if (stripped && stripped !== text) scanSources.push(text);
+
+    for (const source of scanSources) {
+        let cursor = 0;
+        let sawOpenBrace = false;
+        while (cursor < source.length) {
+            const start = source.indexOf('{', cursor);
+            if (start < 0) break;
+            sawOpenBrace = true;
+            let depth = 0;
+            let inString = false;
+            let escaped = false;
+            let closed = false;
+            for (let i = start; i < source.length; i += 1) {
+                const ch = source[i];
+                if (inString) {
+                    if (escaped) escaped = false;
+                    else if (ch === '\\') escaped = true;
+                    else if (ch === '"') inString = false;
+                    continue;
+                }
+                if (ch === '"') { inString = true; continue; }
+                if (ch === '{') depth += 1;
+                else if (ch === '}') {
+                    depth -= 1;
+                    if (depth === 0) {
+                        closed = true;
+                        try {
+                            const parsed = JSON.parse(source.slice(start, i + 1));
+                            if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+                                return { value: parsed, error: null };
+                            }
+                            lastError = 'Parsed JSON is not an object.';
+                        } catch (err) {
+                            lastError = `Invalid JSON: ${err.message}`;
+                        }
+                        cursor = i + 1;
+                        break;
                     }
-                    return { value: null, error: 'Parsed JSON is not an object.' };
-                } catch (err) {
-                    return { value: null, error: `Invalid JSON: ${err.message}` };
                 }
             }
+            if (!closed) {
+                if (!lastError) lastError = 'Unbalanced JSON object in compiler response.';
+                cursor = start + 1;
+            }
+        }
+        if (sawOpenBrace && lastError) {
+            return { value: null, error: lastError };
         }
     }
-    return { value: null, error: 'Unbalanced JSON object in compiler response.' };
+
+    return { value: null, error: lastError || 'No JSON object found in compiler response.' };
 }
 
 function inferFallbackArchetype(className, allowLewdClasses = false) {

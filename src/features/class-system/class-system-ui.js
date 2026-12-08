@@ -2376,6 +2376,12 @@ function seedEvolutionsFromRaceCard(subject, raceCard) {
     }
 }
 
+function formatFallbackReason(warnings) {
+    if (!Array.isArray(warnings) || !warnings.length) return '';
+    const last = cleanStr(warnings[warnings.length - 1], 140);
+    return last ? ` (${last})` : '';
+}
+
 function dispatchClassSystemChanged() {
     try {
         if (typeof document !== 'undefined' && typeof CustomEvent === 'function') {
@@ -3414,7 +3420,7 @@ export function openClassCodexModal(deps = {}) {
                         ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
                         : '';
                     uiState.statusMessage = res.fallback
-                        ? `Compiled ${res.raceCard.name} using local fallback.`
+                        ? `Compiled ${res.raceCard.name} using local fallback${formatFallbackReason(res.warnings)}.`
                         : `Compiled Race Card for ${res.raceCard.name}${loreNote}.`;
                     commitMutation(state, settings, chatId, 'compile_race_card', {
                         skipRegistrySync: action === 'encyc-compile-race' && !isCompilingActiveRace,
@@ -3569,7 +3575,7 @@ export function openClassCodexModal(deps = {}) {
                         ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
                         : '';
                     uiState.statusMessage = res.fallback
-                        ? `Compiled ${res.raceCard.name} (local fallback).`
+                        ? `Compiled ${res.raceCard.name} (local fallback)${formatFallbackReason(res.warnings)}.`
                         : `Compiled Race Card for ${res.raceCard.name}${loreNote}.`;
                     try { saveSettingsFn(); } catch (_) { /* non-fatal */ }
                     if (mirrorLorebookFn) {
@@ -3730,7 +3736,7 @@ export function openClassCodexModal(deps = {}) {
                     ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
                     : '';
                 if (addedCount > 0) {
-                    const fallbackNote = res?.fallback ? ' using local fallback' : '';
+                    const fallbackNote = res?.fallback ? ` using local fallback${formatFallbackReason(res.warnings)}` : '';
                     uiState.statusMessage = `Discovered ${addedCount} new lineage/form option${addedCount === 1 ? '' : 's'}${fallbackNote}${loreNote}.`;
                     commitMutation(state, settings, chatId, 'discover_race_options', { companion: selectedComp });
                 } else {
@@ -3910,7 +3916,7 @@ export function openClassCodexModal(deps = {}) {
                         ? ` (lorebooks: ${res.lorebookBooksUsed.join(', ')})`
                         : '';
                     uiState.statusMessage = res.fallback
-                        ? `Compiled ${res.form.name} using local fallback.`
+                        ? `Compiled ${res.form.name} using local fallback${formatFallbackReason(res.warnings)}.`
                         : `Compiled Transformation Form for ${res.form.name}${loreNote}.`;
                     commitMutation(state, settings, chatId, 'compile_transformation_form', {
                         skipRegistrySync: action === 'encyc-compile-form',
