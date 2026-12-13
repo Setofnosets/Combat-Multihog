@@ -34,6 +34,7 @@ export const PYTHON_HOOK_ALIASES = Object.freeze({
 
 export const PYTHON_RESULT_KEY_ALIASES = Object.freeze({
     memo_block: 'memoBlock',
+    memo_blocks: 'memoBlocks',
     prompt_injection: 'promptInjection',
     tool_result: 'toolResult',
     strip_command: 'stripCommand',

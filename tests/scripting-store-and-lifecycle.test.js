@@ -19,6 +19,7 @@ import {
     deleteScript,
     getChatScriptRecord,
     getChatScriptState,
+    getClaimedScriptTags,
     getScriptById,
     isScriptEnabledForChat,
     listScripts,
@@ -30,6 +31,7 @@ import {
     upsertScript,
 } from '../src/features/scripting/script-store.js';
 import {
+    applyScriptMemoPatches,
     handleHostScriptSwipeRollback,
     initScriptHostAdapter,
     runHostScriptsAfterGenerate,
@@ -872,6 +874,158 @@ describe('Game Scripts Store, Persistence & Integration', () => {
             expect(narrativeHooksSource).toContain('runHostScriptsBeforeGenerate');
             expect(narrativeHooksSource).toContain('runHostScriptsAfterGenerate');
             expect(narrativeHooksSource).toContain('syncScriptToolRegistrations');
+        });
+    });
+
+    describe('9. Multi-Tracker Lifecycle & Card Meta Isolation', () => {
+        it('collects primary + extra tags in getClaimedScriptTags and patches/clears multiple tags safely', () => {
+            const settings = getSettings();
+            const chatId = 'multi-tag-chat';
+            const script = upsertScript(settings, {
+                id: 'multi_hud',
+                name: 'Farm Hud',
+                icon: '🌾',
+                trackerTag: 'FARM_LEDGER',
+                trackerLabel: 'Farm Ledger',
+                extraTrackerTags: [
+                    { tag: 'FARM_RELATIONSHIPS', label: 'Farm Relationships', icon: '💞' },
+                ],
+                scope: 'global',
+                globalEnabled: true,
+                code: 'function initState() { return {}; }',
+            });
+
+            const claimed = getClaimedScriptTags(settings, chatId);
+            expect(claimed.has('FARM_LEDGER')).toBe(true);
+            expect(claimed.has('FARM_RELATIONSHIPS')).toBe(true);
+            expect(script.trackerLabel).toBe('Farm Ledger');
+
+            settings.currentMemo = '[OTHER]\nKeep: yes\n[/OTHER]';
+            const patched = applyScriptMemoPatches(settings, {
+                FARM_LEDGER: 'Funds: 120g',
+                FARM_RELATIONSHIPS: 'Mira: 35/100',
+            });
+            expect(patched.changed).toBe(true);
+            expect(patched.memo).toContain('[OTHER]\nKeep: yes\n[/OTHER]');
+            expect(patched.memo).toContain('[FARM_LEDGER]\nFunds: 120g\n[/FARM_LEDGER]');
+            expect(patched.memo).toContain('[FARM_RELATIONSHIPS]\nMira: 35/100\n[/FARM_RELATIONSHIPS]');
+
+            const clearedOne = applyScriptMemoPatches(settings, {
+                FARM_RELATIONSHIPS: '',
+            });
+            expect(clearedOne.memo).toContain('[FARM_LEDGER]\nFunds: 120g\n[/FARM_LEDGER]');
+            expect(clearedOne.memo).not.toContain('[FARM_RELATIONSHIPS]');
+        });
+
+        it('patches multiple tracker tags in host hooks and rolls back both cleanly on swipe', async () => {
+            const settings = getSettings();
+            const chatId = 'multi-swipe-chat';
+            const baseCtx = SillyTavern.getContext();
+            const fakeChat = [{ is_user: true, mes: 'Check farm.', swipe_id: 0 }];
+            SillyTavern.getContext = () => ({
+                ...baseCtx,
+                chatId,
+                chat: fakeChat,
+                getCurrentChatId: () => chatId,
+            });
+            settings.currentMemo = '';
+
+            const script = upsertScript(settings, {
+                id: 'multi_swipe',
+                name: 'Dual Card',
+                icon: '🌾',
+                trackerTag: 'DUAL_MAIN',
+                trackerLabel: 'Dual Main',
+                extraTrackerTags: [{ tag: 'DUAL_REL', label: 'Dual Rel', icon: '💞' }],
+                scope: 'global',
+                globalEnabled: true,
+                code: `
+                    function initState() { return { turn: 0 }; }
+                    function onBeforeGenerate(state) {
+                        return { state: { turn: (state.turn || 0) + 1 } };
+                    }
+                    function renderMemo(state) {
+                        return {
+                            DUAL_MAIN: 'Turn: ' + state.turn,
+                            DUAL_REL: 'Links: ' + state.turn,
+                        };
+                    }
+                `,
+            });
+
+            await runHostScriptsBeforeGenerate({
+                chat: fakeChat,
+                userMsg: fakeChat[0],
+                settings,
+                chatId,
+            });
+            const aiMsg = {
+                is_user: false,
+                mes: 'Morning passes.',
+                content: 'Morning passes.',
+                swipes: ['Morning passes.'],
+                swipe_id: 0,
+                extra: {},
+            };
+            fakeChat.push(aiMsg);
+            await runHostScriptsAfterGenerate({
+                chat: fakeChat,
+                lastAiMsg: aiMsg,
+                settings,
+                chatId,
+            });
+
+            expect(getChatScriptState(settings, chatId, script.id)).toEqual({ turn: 1 });
+            expect(settings.currentMemo).toContain('[DUAL_MAIN]\nTurn: 1\n[/DUAL_MAIN]');
+            expect(settings.currentMemo).toContain('[DUAL_REL]\nLinks: 1\n[/DUAL_REL]');
+
+            aiMsg.swipe_id = 1;
+            await handleHostScriptSwipeRollback(aiMsg, settings, chatId);
+
+            expect(getChatScriptState(settings, chatId, script.id)).toBeNull();
+            expect(settings.currentMemo).not.toContain('[DUAL_MAIN]');
+            expect(settings.currentMemo).not.toContain('[DUAL_REL]');
+        });
+
+        it('renders distinct icon/label per tag and keeps portraitUrl strictly on primary card', () => {
+            const settings = getSettings();
+            const chatId = 'multi-meta-chat';
+            const baseCtx = SillyTavern.getContext();
+            SillyTavern.getContext = () => ({
+                ...baseCtx,
+                chatId,
+                getCurrentChatId: () => chatId,
+            });
+
+            const script = upsertScript(settings, {
+                id: 'multi_meta',
+                name: 'My Farm Script',
+                icon: '🌾',
+                trackerTag: 'FARM_LEDGER',
+                trackerLabel: 'Farm Ledger',
+                extraTrackerTags: [
+                    { tag: 'FARM_RELATIONSHIPS', label: 'Farm Relationships', icon: '💞' },
+                ],
+                scope: 'global',
+                globalEnabled: true,
+                code: 'function initState() { return {}; }',
+            });
+            setChatScriptRecord(settings, chatId, script.id, {
+                state: { ready: true },
+                portraitUrl: '/characters/farm.png',
+            });
+
+            initScriptHostAdapter();
+            const html = renderMemoAsCards(
+                '[FARM_LEDGER]\nFunds: 120g\n[/FARM_LEDGER]\n[FARM_RELATIONSHIPS]\nMira: 35/100\n[/FARM_RELATIONSHIPS]',
+                null,
+                {},
+            );
+            expect(html).toContain('🌾 Farm Ledger');
+            expect(html).toContain('💞 Farm Relationships');
+            const portraitMatches = html.match(/class="rt-script-card-portrait"/g) || [];
+            expect(portraitMatches).toHaveLength(1);
+            expect(html).toContain('src="/characters/farm.png"');
         });
     });
 });

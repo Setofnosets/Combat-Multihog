@@ -7,6 +7,8 @@
 import {
     buildToolSchemaFromActions,
     deriveScriptToolName,
+    getScriptTrackerMeta,
+    getScriptTrackerTags,
     sanitizeTrackerTag,
 } from './core/script-schema.js';
 import {
@@ -204,7 +206,7 @@ function findScriptOwningTag(tag, settings = getSettings(), chatId = getActiveCh
     if (!cleanTag) return null;
     const scripts = getActiveChatScripts(settings, chatId);
     for (const script of scripts) {
-        if (sanitizeTrackerTag(script?.trackerTag) === cleanTag) {
+        if (getScriptTrackerTags(script).includes(cleanTag)) {
             return script;
         }
     }
@@ -267,8 +269,11 @@ async function handleToolInvocation(scriptId, rawArgs) {
     }
 
     const trackerTag = sanitizeTrackerTag(script.trackerTag);
-    if (trackerTag && res.memoBlock !== null && res.memoBlock !== undefined) {
-        applyScriptMemoPatches(settings, { [trackerTag]: res.memoBlock });
+    const patchMap = (res.memoBlocks && Object.keys(res.memoBlocks).length > 0)
+        ? res.memoBlocks
+        : (trackerTag && res.memoBlock !== null && res.memoBlock !== undefined ? { [trackerTag]: res.memoBlock } : null);
+    if (patchMap) {
+        applyScriptMemoPatches(settings, patchMap);
     }
 
     saveSettingsSafe();
@@ -545,13 +550,13 @@ export function syncScriptToolRegistrations(settings = getSettings(), chatId = g
  * @param {object} settings
  * @param {string} chatId
  * @param {string} scriptId
- * @returns {Promise<{ ok: boolean, state: any, initialized: boolean, memoBlock: string|null, error: string|null }>}
+ * @returns {Promise<{ ok: boolean, state: any, initialized: boolean, memoBlock: string|null, memoBlocks: Record<string, string>, error: string|null }>}
  */
 export async function seedInitialScriptStateForChat(settings, chatId, scriptId) {
     const cid = resolveChatId(chatId);
     const script = getScriptById(settings, scriptId);
     if (!settings || !cid || !script) {
-        return { ok: false, state: null, initialized: false, memoBlock: null, error: 'Invalid script or chat' };
+        return { ok: false, state: null, initialized: false, memoBlock: null, memoBlocks: {}, error: 'Invalid script or chat' };
     }
 
     const existingRecord = getChatScriptRecord(settings, cid, script.id);
@@ -564,19 +569,27 @@ export async function seedInitialScriptStateForChat(settings, chatId, scriptId) 
             ...(existingRecord ? { portraitUrl: existingRecord.portraitUrl } : {}),
             lastError: initRes.error || 'Failed to initialize script state',
         });
-        return { ok: false, state: existingRecord?.state ?? null, initialized: false, memoBlock: null, error: initRes.error };
+        return { ok: false, state: existingRecord?.state ?? null, initialized: false, memoBlock: null, memoBlocks: {}, error: initRes.error };
     }
 
     let memoBlock = null;
+    let memoBlocks = {};
     let renderError = null;
-    const trackerTag = sanitizeTrackerTag(script.trackerTag);
+    const ownedTags = getScriptTrackerTags(script);
 
-    if (trackerTag) {
+    if (ownedTags.length > 0) {
         const memoRes = await renderScriptMemo(script, initRes.state, baseCtx, runnerOpts);
         if (memoRes.ok) {
             memoBlock = memoRes.memoBlock;
-            if (memoBlock && memoBlock.trim()) {
-                applyScriptMemoPatches(settings, { [trackerTag]: memoBlock });
+            memoBlocks = memoRes.memoBlocks || {};
+            const nonEmptyPatches = {};
+            for (const [tag, body] of Object.entries(memoBlocks)) {
+                if (typeof body === 'string' && body.trim()) {
+                    nonEmptyPatches[tag] = body;
+                }
+            }
+            if (Object.keys(nonEmptyPatches).length > 0) {
+                applyScriptMemoPatches(settings, nonEmptyPatches);
             }
         } else {
             renderError = memoRes.error || 'Failed to render initial script memo';
@@ -594,6 +607,7 @@ export async function seedInitialScriptStateForChat(settings, chatId, scriptId) 
         state: initRes.state,
         initialized: initRes.initialized,
         memoBlock,
+        memoBlocks,
         error: renderError,
     };
 }
@@ -1015,16 +1029,18 @@ export async function handleHostScriptSwipeRollback(lastAiMsg, settings = getSet
     const memoPatches = {};
 
     for (const script of scripts) {
-        const trackerTag = sanitizeTrackerTag(script?.trackerTag);
-        if (!trackerTag) continue;
+        const ownedTags = getScriptTrackerTags(script);
+        if (ownedTags.length === 0) continue;
         const record = records[script.id];
         if (!record || record.state === null || record.state === undefined) {
-            memoPatches[trackerTag] = '';
+            for (const tag of ownedTags) {
+                memoPatches[tag] = '';
+            }
             continue;
         }
         const memoRes = await renderScriptMemo(script, record.state, baseCtx, runnerOpts);
-        if (memoRes.ok && memoRes.memoBlock !== null) {
-            memoPatches[trackerTag] = memoRes.memoBlock;
+        if (memoRes.ok && memoRes.memoBlocks) {
+            Object.assign(memoPatches, memoRes.memoBlocks);
         }
     }
 
@@ -1062,8 +1078,7 @@ export async function onScriptChatChanged() {
     let seededAny = false;
 
     for (const script of scripts) {
-        const trackerTag = sanitizeTrackerTag(script?.trackerTag);
-        if (!trackerTag) continue;
+        if (getScriptTrackerTags(script).length === 0) continue;
         if (Object.prototype.hasOwnProperty.call(existingRecords, script.id)) continue;
         try {
             const res = await seedInitialScriptStateForChat(settings, chatId, script.id);
@@ -1092,11 +1107,13 @@ export function initScriptHostAdapter() {
         const chatId = getActiveChatId();
         const script = findScriptOwningTag(tag, curSettings, chatId);
         if (!script) return null;
+        const meta = getScriptTrackerMeta(script, tag);
+        if (!meta) return null;
         const record = chatId ? getChatScriptRecord(curSettings, chatId, script.id) : null;
         return {
-            icon: script.icon || '',
-            label: script.name || '',
-            portraitUrl: record?.portraitUrl || '',
+            icon: meta.icon || '',
+            label: meta.label || '',
+            portraitUrl: meta.isPrimary ? (record?.portraitUrl || '') : '',
         };
     });
 

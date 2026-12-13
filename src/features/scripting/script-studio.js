@@ -8,6 +8,7 @@ import {
     SCRIPT_SCOPES,
     buildToolSchemaFromActions,
     deriveScriptToolName,
+    normalizeExtraTrackerTags,
     normalizeScriptDefinition,
     normalizeToolAction,
     normalizeToolParam,
@@ -129,6 +130,22 @@ function parseCommaList(text) {
     return out;
 }
 
+function formatExtraTrackerTags(extraTrackerTags) {
+    if (!Array.isArray(extraTrackerTags) || extraTrackerTags.length === 0) return '';
+    return extraTrackerTags
+        .map((entry) => {
+            const tag = sanitizeTrackerTag(entry?.tag);
+            if (!tag) return '';
+            const label = String(entry?.label ?? '').trim();
+            const icon = String(entry?.icon ?? '').trim();
+            if (icon) return `${tag}:${label || tag}:${icon}`;
+            if (label) return `${tag}:${label}`;
+            return tag;
+        })
+        .filter(Boolean)
+        .join(', ');
+}
+
 function buildDefaultArgsForAction(action) {
     if (!action || !Array.isArray(action.params)) return {};
     const out = {};
@@ -214,6 +231,22 @@ function renderPreviewHud(tag, memoBlock) {
     } catch (err) {
         return `<div class="rt-script-error-box">HUD render failed: ${escapeHtml(err?.message || String(err))}</div>`;
     }
+}
+
+function renderMultiPreviewHud(primaryTag, out) {
+    const blocks = (out && out.memoBlocks && typeof out.memoBlocks === 'object') ? out.memoBlocks : null;
+    const entries = blocks
+        ? Object.entries(blocks).filter(([, body]) => typeof body === 'string' && body.trim())
+        : [];
+    if (entries.length > 0) {
+        return entries
+            .map(([tag, body]) => renderPreviewHud(tag, body))
+            .join('<div style="height:8px;"></div>');
+    }
+    if (out?.memoBlock && String(out.memoBlock).trim()) {
+        return renderPreviewHud(primaryTag, out.memoBlock);
+    }
+    return renderPreviewHud(primaryTag, '');
 }
 
 /**
@@ -332,6 +365,8 @@ export function openScriptStudio(scriptOrNull, deps = {}) {
             draft.id = sanitizeScriptId(draft.id || draft.name);
         }
         draft.trackerTag = sanitizeTrackerTag(draft.trackerTag);
+        draft.trackerLabel = String(draft.trackerLabel ?? '').trim();
+        draft.extraTrackerTags = normalizeExtraTrackerTags(draft.extraTrackerTags, draft.trackerTag);
         draft.commandPrefix = sanitizeCommandPrefix(draft.commandPrefix);
     }
 
@@ -464,6 +499,17 @@ export function openScriptStudio(scriptOrNull, deps = {}) {
                     <label style="font-size:0.82em;font-weight:600;">!commandPrefix <span style="opacity:0.65;font-weight:400;">(optional)</span></label>
                     <input type="text" id="rt-ss-cmd-prefix" class="text_pole" value="${escapeHtml(draft.commandPrefix)}" placeholder="e.g. !meter" />
                     <small style="opacity:0.72;font-size:0.76em;">Normalized prefix: <code id="rt-ss-prefix-preview">${cleanPrefix ? escapeHtml(cleanPrefix) : '(none)'}</code></small>
+                </div>
+            </div>
+
+            <div style="display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:10px;">
+                <div style="display:flex;flex-direction:column;gap:4px;">
+                    <label style="font-size:0.82em;font-weight:600;">Primary Card Label <span style="opacity:0.65;font-weight:400;">(optional)</span></label>
+                    <input type="text" id="rt-ss-tracker-label" class="text_pole" value="${escapeHtml(draft.trackerLabel || '')}" placeholder="${escapeHtml(draft.name || 'Defaults to Script Name')}" />
+                </div>
+                <div style="display:flex;flex-direction:column;gap:4px;">
+                    <label style="font-size:0.82em;font-weight:600;">Extra Tracker Tags <span style="opacity:0.65;font-weight:400;">(comma-separated TAG[:Label[:Icon]])</span></label>
+                    <input type="text" id="rt-ss-extra-tags" class="text_pole" value="${escapeHtml(formatExtraTrackerTags(draft.extraTrackerTags))}" placeholder="e.g. FARM_RELATIONSHIPS:Farm Relationships:💞" />
                 </div>
             </div>
 
@@ -622,8 +668,9 @@ export function openScriptStudio(scriptOrNull, deps = {}) {
         const out = sandbox.lastOutput;
         const stateText = sandbox.hasInitialized ? prettyJson(sandbox.state) : '// Click "Init / Reset State" or any Run button to initialize sandbox state.';
 
-        const hudHtml = out?.memoBlock && String(out.memoBlock).trim()
-            ? renderPreviewHud(draft.trackerTag, out.memoBlock)
+        const renderedPreview = renderMultiPreviewHud(draft.trackerTag, out);
+        const hudHtml = renderedPreview
+            ? renderedPreview
             : '<div style="opacity:0.65;font-size:0.84em;font-style:italic;">Run Init or any hook with a Tracker [TAG] and renderMemo(state) to preview the rendered HUD card.</div>';
 
         const portraitUrl = sanitizePortraitUrl(out?.portraitUrl);
@@ -742,6 +789,8 @@ export function openScriptStudio(scriptOrNull, deps = {}) {
             const tagPreview = pane.querySelector('#rt-ss-tag-preview');
             const prefixInput = pane.querySelector('#rt-ss-cmd-prefix');
             const prefixPreview = pane.querySelector('#rt-ss-prefix-preview');
+            const trackerLabelInput = pane.querySelector('#rt-ss-tracker-label');
+            const extraTagsInput = pane.querySelector('#rt-ss-extra-tags');
             const stripChk = pane.querySelector('#rt-ss-strip-cmd');
             const toolEnabledChk = pane.querySelector('#rt-ss-tool-enabled');
             const toolMeta = pane.querySelector('#rt-ss-tool-meta');
@@ -832,6 +881,14 @@ export function openScriptStudio(scriptOrNull, deps = {}) {
                 if (prefixPreview) {
                     prefixPreview.textContent = clean || '(none)';
                 }
+            });
+
+            trackerLabelInput?.addEventListener('input', () => {
+                draft.trackerLabel = trackerLabelInput.value;
+            });
+
+            extraTagsInput?.addEventListener('input', () => {
+                draft.extraTrackerTags = normalizeExtraTrackerTags(extraTagsInput.value, draft.trackerTag);
             });
 
             stripChk?.addEventListener('change', () => {
@@ -998,6 +1055,8 @@ export function openScriptStudio(scriptOrNull, deps = {}) {
                 if (tpl.icon) draft.icon = tpl.icon;
                 if (tpl.description && !draft.description) draft.description = tpl.description;
                 draft.trackerTag = sanitizeTrackerTag(tpl.trackerTag);
+                draft.trackerLabel = String(tpl.trackerLabel || '').trim();
+                draft.extraTrackerTags = normalizeExtraTrackerTags(tpl.extraTrackerTags, draft.trackerTag);
                 draft.commandPrefix = sanitizeCommandPrefix(tpl.commandPrefix);
                 draft.stripCommandFromPrompt = Boolean(tpl.stripCommandFromPrompt);
                 draft.toolEnabled = Boolean(tpl.toolEnabled);

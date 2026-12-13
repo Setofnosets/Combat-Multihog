@@ -6,6 +6,7 @@
  */
 
 import {
+    getScriptTrackerTags,
     normalizeScriptResult,
     parseUserCommand,
     sanitizeTrackerTag,
@@ -394,15 +395,84 @@ export async function ensureScriptState(script, existingState, ctx = {}, runnerO
     };
 }
 
+function collectAllowedMemoBlocks(script, rawResult) {
+    const primaryTag = sanitizeTrackerTag(script?.trackerTag);
+    const allowedTags = new Set(getScriptTrackerTags(script));
+    const blocks = {};
+    if (allowedTags.size === 0) return blocks;
+
+    if (typeof rawResult === 'string') {
+        if (primaryTag) {
+            blocks[primaryTag] = rawResult.trim();
+        }
+        return blocks;
+    }
+
+    if (!isPlainObject(rawResult)) {
+        return blocks;
+    }
+
+    const rawSingle = Object.prototype.hasOwnProperty.call(rawResult, 'memoBlock') && rawResult.memoBlock !== undefined
+        ? rawResult.memoBlock
+        : (Object.prototype.hasOwnProperty.call(rawResult, 'memo_block') && rawResult.memo_block !== undefined
+            ? rawResult.memo_block
+            : undefined);
+    const rawMulti = Object.prototype.hasOwnProperty.call(rawResult, 'memoBlocks') && rawResult.memoBlocks !== undefined
+        ? rawResult.memoBlocks
+        : (Object.prototype.hasOwnProperty.call(rawResult, 'memo_blocks') && rawResult.memo_blocks !== undefined
+            ? rawResult.memo_blocks
+            : undefined);
+
+    if (typeof rawSingle === 'string' && primaryTag) {
+        blocks[primaryTag] = rawSingle.trim();
+    }
+
+    if (isPlainObject(rawMulti)) {
+        for (const [rawKey, rawVal] of Object.entries(rawMulti)) {
+            const cleanTag = sanitizeTrackerTag(rawKey);
+            if (!cleanTag || !allowedTags.has(cleanTag) || typeof rawVal !== 'string') continue;
+            blocks[cleanTag] = rawVal.trim();
+        }
+    }
+
+    if (rawSingle === undefined && rawMulti === undefined) {
+        for (const [rawKey, rawVal] of Object.entries(rawResult)) {
+            const cleanTag = sanitizeTrackerTag(rawKey);
+            if (!cleanTag || !allowedTags.has(cleanTag) || typeof rawVal !== 'string') continue;
+            blocks[cleanTag] = rawVal.trim();
+        }
+    }
+
+    return blocks;
+}
+
+function collectNormalizedOverrideMemoBlocks(script, norm) {
+    const primaryTag = sanitizeTrackerTag(script?.trackerTag);
+    const allowedTags = new Set(getScriptTrackerTags(script));
+    const blocks = {};
+    const hasOverride = Boolean(norm?.hasMemoBlock || norm?.hasMemoBlocks);
+
+    if (norm?.hasMemoBlock && primaryTag && norm.memoBlock !== null) {
+        blocks[primaryTag] = norm.memoBlock;
+    }
+    if (norm?.hasMemoBlocks && isPlainObject(norm.memoBlocks)) {
+        for (const [rawKey, rawVal] of Object.entries(norm.memoBlocks)) {
+            if (!rawKey || !allowedTags.has(rawKey) || rawVal === null) continue;
+            blocks[rawKey] = rawVal;
+        }
+    }
+    return { hasOverride, blocks };
+}
+
 /**
- * Executes a script's `renderMemo(state, ctx)` hook and normalizes either a
- * string return value or `{ memoBlock: string }`.
+ * Executes a script's `renderMemo(state, ctx)` hook and normalizes a string,
+ * `{ memoBlock }`, `{ memoBlocks }`, or direct tag-keyed map `{ [TAG]: string }`.
  *
  * @param {object} script
  * @param {any} state
  * @param {object} [ctx={}]
  * @param {object} [runnerOpts={}]
- * @returns {Promise<{ ok: boolean, memoBlock: string|null, logs: string[], error: string|null }>}
+ * @returns {Promise<{ ok: boolean, memoBlock: string|null, memoBlocks: Record<string, string>, logs: string[], error: string|null }>}
  */
 export async function renderScriptMemo(script, state, ctx = {}, runnerOpts = {}) {
     let res;
@@ -417,6 +487,7 @@ export async function renderScriptMemo(script, state, ctx = {}, runnerOpts = {})
         return {
             ok: false,
             memoBlock: null,
+            memoBlocks: {},
             logs: [],
             error: err?.message || String(err),
         };
@@ -428,6 +499,7 @@ export async function renderScriptMemo(script, state, ctx = {}, runnerOpts = {})
         return {
             ok: true,
             memoBlock: null,
+            memoBlocks: {},
             logs,
             error: null,
         };
@@ -437,21 +509,22 @@ export async function renderScriptMemo(script, state, ctx = {}, runnerOpts = {})
         return {
             ok: false,
             memoBlock: null,
+            memoBlocks: {},
             logs,
             error: res?.error || 'Script renderMemo hook failed',
         };
     }
 
-    let text = null;
-    if (typeof res.result === 'string') {
-        text = res.result;
-    } else if (isPlainObject(res.result) && typeof res.result.memoBlock === 'string') {
-        text = res.result.memoBlock;
-    }
+    const memoBlocks = collectAllowedMemoBlocks(script, res.result);
+    const primaryTag = sanitizeTrackerTag(script?.trackerTag);
+    const memoBlock = primaryTag && Object.prototype.hasOwnProperty.call(memoBlocks, primaryTag)
+        ? memoBlocks[primaryTag]
+        : null;
 
     return {
         ok: true,
-        memoBlock: typeof text === 'string' ? text.trim() : null,
+        memoBlock,
+        memoBlocks,
         logs,
         error: null,
     };
@@ -509,7 +582,7 @@ export async function runScriptsBeforeGenerate(
     for (const script of orderedScripts) {
         const scriptId = String(script.id ?? '').trim();
         const scriptName = String(script.name || scriptId);
-        const trackerTag = sanitizeTrackerTag(script.trackerTag);
+        const ownedTags = getScriptTrackerTags(script);
         const scriptLogs = [];
 
         const command = parseUserCommand(currentUserMessage, script.commandPrefix);
@@ -605,10 +678,10 @@ export async function runScriptsBeforeGenerate(
             currentUserMessage = command.strippedMessage;
         }
 
-        let memoBlock = null;
-        if (norm.hasMemoBlock) {
-            memoBlock = norm.memoBlock;
-        } else if (trackerTag) {
+        const override = collectNormalizedOverrideMemoBlocks(script, norm);
+        if (override.hasOverride) {
+            Object.assign(memoPatches, override.blocks);
+        } else if (ownedTags.length > 0) {
             const renderCtx = {
                 ...ctx,
                 turnLedger: serializeTurnLedger(activeLedger),
@@ -626,12 +699,8 @@ export async function runScriptsBeforeGenerate(
                 errors.push(errEntry);
                 activeLedger.errors.push({ ...errEntry });
             } else {
-                memoBlock = memoRes.memoBlock;
+                Object.assign(memoPatches, memoRes.memoBlocks);
             }
-        }
-
-        if (memoBlock != null && trackerTag) {
-            memoPatches[trackerTag] = memoBlock;
         }
 
         if (norm.promptInjection && norm.promptInjection.trim()) {
@@ -689,6 +758,7 @@ export async function runScriptsBeforeGenerate(
  *   reason?: string|null,
  *   state: any,
  *   memoBlock: string|null,
+ *   memoBlocks: Record<string, string>,
  *   portraitUrl: string|null|undefined,
  *   hasPortraitUrl: boolean,
  *   appendMarkdown: string,
@@ -719,6 +789,7 @@ export async function runScriptToolAction(
             reason: null,
             state: currentState !== undefined ? cloneJson(currentState) : {},
             memoBlock: null,
+            memoBlocks: {},
             portraitUrl: undefined,
             hasPortraitUrl: false,
             appendMarkdown: '',
@@ -739,6 +810,7 @@ export async function runScriptToolAction(
             reason: 'max_calls_reached',
             state: cloneJson(currentState),
             memoBlock: null,
+            memoBlocks: {},
             portraitUrl: undefined,
             hasPortraitUrl: false,
             appendMarkdown: '',
@@ -773,6 +845,7 @@ export async function runScriptToolAction(
                 reason: 'already_handled_pre_turn',
                 state: cloneJson(currentState),
                 memoBlock: null,
+                memoBlocks: {},
                 portraitUrl: undefined,
                 hasPortraitUrl: false,
                 appendMarkdown: '',
@@ -802,6 +875,7 @@ export async function runScriptToolAction(
             reason: 'duplicate_tool_call',
             state: cloneJson(currentState),
             memoBlock: null,
+            memoBlocks: {},
             portraitUrl: undefined,
             hasPortraitUrl: false,
             appendMarkdown: '',
@@ -835,6 +909,7 @@ export async function runScriptToolAction(
             reason: null,
             state: currentState !== undefined && currentState !== null ? cloneJson(currentState) : {},
             memoBlock: null,
+            memoBlocks: {},
             portraitUrl: undefined,
             hasPortraitUrl: false,
             appendMarkdown: '',
@@ -880,6 +955,7 @@ export async function runScriptToolAction(
             reason: null,
             state: cloneJson(state),
             memoBlock: null,
+            memoBlocks: {},
             portraitUrl: undefined,
             hasPortraitUrl: false,
             appendMarkdown: '',
@@ -899,6 +975,7 @@ export async function runScriptToolAction(
             reason: null,
             state: cloneJson(state),
             memoBlock: null,
+            memoBlocks: {},
             portraitUrl: undefined,
             hasPortraitUrl: false,
             appendMarkdown: '',
@@ -926,11 +1003,13 @@ export async function runScriptToolAction(
         args: cloneJson(safeArgs),
     });
 
-    const trackerTag = sanitizeTrackerTag(script.trackerTag);
-    let memoBlock = null;
-    if (norm.hasMemoBlock) {
-        memoBlock = norm.memoBlock;
-    } else if (trackerTag) {
+    const primaryTag = sanitizeTrackerTag(script.trackerTag);
+    const ownedTags = getScriptTrackerTags(script);
+    const override = collectNormalizedOverrideMemoBlocks(script, norm);
+    let memoBlocks = {};
+    if (override.hasOverride) {
+        memoBlocks = override.blocks;
+    } else if (ownedTags.length > 0) {
         const renderCtx = {
             ...safeBaseCtx,
             turnLedger: serializeTurnLedger(activeLedger),
@@ -946,9 +1025,12 @@ export async function runScriptToolAction(
                 error: memoRes.error || 'Script renderMemo hook failed',
             });
         } else {
-            memoBlock = memoRes.memoBlock;
+            memoBlocks = memoRes.memoBlocks || {};
         }
     }
+    const memoBlock = primaryTag && Object.prototype.hasOwnProperty.call(memoBlocks, primaryTag)
+        ? memoBlocks[primaryTag]
+        : null;
 
     if (norm.appendMarkdown && norm.appendMarkdown.trim()) {
         activeLedger.pendingAppendMarkdown.push({
@@ -963,6 +1045,7 @@ export async function runScriptToolAction(
         reason: null,
         state: nextState,
         memoBlock,
+        memoBlocks,
         portraitUrl: norm.hasPortraitUrl ? norm.portraitUrl : undefined,
         hasPortraitUrl: norm.hasPortraitUrl,
         appendMarkdown: norm.appendMarkdown,
@@ -1018,7 +1101,7 @@ export async function runScriptsAfterGenerate(
 
     for (const script of orderedScripts) {
         const scriptId = String(script.id ?? '').trim();
-        const trackerTag = sanitizeTrackerTag(script.trackerTag);
+        const ownedTags = getScriptTrackerTags(script);
         const scriptLogs = [];
 
         const otherScripts = buildOtherScriptsSnapshot(workingStates, scriptId);
@@ -1095,10 +1178,10 @@ export async function runScriptsAfterGenerate(
         updatedStates[scriptId] = nextState;
         workingStates[scriptId] = cloneJson(nextState);
 
-        let memoBlock = null;
-        if (norm.hasMemoBlock) {
-            memoBlock = norm.memoBlock;
-        } else if (trackerTag) {
+        const override = collectNormalizedOverrideMemoBlocks(script, norm);
+        if (override.hasOverride) {
+            Object.assign(memoPatches, override.blocks);
+        } else if (ownedTags.length > 0) {
             const memoRes = await renderScriptMemo(script, nextState, ctx, safeRunnerOpts);
             if (memoRes.logs.length > 0) {
                 scriptLogs.push(...memoRes.logs);
@@ -1112,12 +1195,8 @@ export async function runScriptsAfterGenerate(
                 errors.push(errEntry);
                 activeLedger.errors.push({ ...errEntry });
             } else {
-                memoBlock = memoRes.memoBlock;
+                Object.assign(memoPatches, memoRes.memoBlocks);
             }
-        }
-
-        if (memoBlock != null && trackerTag) {
-            memoPatches[trackerTag] = memoBlock;
         }
 
         if (norm.hasPortraitUrl) {
@@ -1170,6 +1249,7 @@ export async function runScriptsAfterGenerate(
  *   ok: boolean,
  *   state: any,
  *   memoBlock: string|null,
+ *   memoBlocks: Record<string, string>,
  *   promptInjection: string,
  *   toolResult: any,
  *   portraitUrl: string|null|undefined,
@@ -1242,6 +1322,7 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
             ok: false,
             state: currentState !== undefined ? cloneJson(currentState) : {},
             memoBlock: null,
+            memoBlocks: {},
             promptInjection: '',
             toolResult: undefined,
             portraitUrl: undefined,
@@ -1261,6 +1342,7 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
         enabled: true,
     };
     const trackerTag = sanitizeTrackerTag(simScript.trackerTag);
+    const ownedTags = getScriptTrackerTags(simScript);
     const activeLedger = isPlainObject(ev.ledger) ? ensureLedgerShape(ev.ledger) : createTurnLedger();
     const otherScripts = isPlainObject(ev.otherScripts) ? cloneJson(ev.otherScripts) : {};
 
@@ -1278,6 +1360,7 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
                 ok: false,
                 state: currentState !== undefined && currentState !== null ? cloneJson(currentState) : {},
                 memoBlock: null,
+                memoBlocks: {},
                 promptInjection: '',
                 toolResult: undefined,
                 portraitUrl: undefined,
@@ -1291,7 +1374,8 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
         }
 
         let memoBlock = null;
-        if (trackerTag) {
+        let simMemoBlocks = {};
+        if (ownedTags.length > 0) {
             const memoRes = await renderScriptMemo(simScript, initRes.state, initCtx, safeRunnerOpts);
             if (memoRes.logs.length > 0) {
                 logs.push(...memoRes.logs);
@@ -1301,6 +1385,7 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
                     ok: false,
                     state: initRes.state,
                     memoBlock: null,
+                    memoBlocks: {},
                     promptInjection: '',
                     toolResult: undefined,
                     portraitUrl: undefined,
@@ -1313,12 +1398,14 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
                 };
             }
             memoBlock = memoRes.memoBlock;
+            simMemoBlocks = memoRes.memoBlocks || {};
         }
 
         return {
             ok: true,
             state: initRes.state,
             memoBlock,
+            memoBlocks: simMemoBlocks,
             promptInjection: '',
             toolResult: undefined,
             portraitUrl: undefined,
@@ -1351,8 +1438,14 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
         const state = hasState
             ? res.updatedStates[simId]
             : (currentState !== undefined && currentState !== null ? cloneJson(currentState) : {});
-        const memoBlock = trackerTag && Object.prototype.hasOwnProperty.call(res.memoPatches, trackerTag)
-            ? res.memoPatches[trackerTag]
+        const simMemoBlocks = {};
+        for (const tag of ownedTags) {
+            if (Object.prototype.hasOwnProperty.call(res.memoPatches, tag)) {
+                simMemoBlocks[tag] = res.memoPatches[tag];
+            }
+        }
+        const memoBlock = trackerTag && Object.prototype.hasOwnProperty.call(simMemoBlocks, trackerTag)
+            ? simMemoBlocks[trackerTag]
             : null;
         const portraitUrl = Object.prototype.hasOwnProperty.call(res.portraitUrls, simId)
             ? res.portraitUrls[simId]
@@ -1362,6 +1455,7 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
             ok: res.errors.length === 0,
             state,
             memoBlock,
+            memoBlocks: simMemoBlocks,
             promptInjection: res.promptInjections[0]?.text ?? '',
             toolResult: undefined,
             portraitUrl,
@@ -1395,6 +1489,7 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
             ok: res.ok,
             state: res.state,
             memoBlock: res.memoBlock ?? null,
+            memoBlocks: res.memoBlocks ?? {},
             promptInjection: res.promptInjection ?? '',
             toolResult: res.toolResult,
             portraitUrl: res.hasPortraitUrl ? res.portraitUrl : undefined,
@@ -1427,8 +1522,14 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
         const state = hasState
             ? res.updatedStates[simId]
             : (currentState !== undefined && currentState !== null ? cloneJson(currentState) : {});
-        const memoBlock = trackerTag && Object.prototype.hasOwnProperty.call(res.memoPatches, trackerTag)
-            ? res.memoPatches[trackerTag]
+        const simMemoBlocks = {};
+        for (const tag of ownedTags) {
+            if (Object.prototype.hasOwnProperty.call(res.memoPatches, tag)) {
+                simMemoBlocks[tag] = res.memoPatches[tag];
+            }
+        }
+        const memoBlock = trackerTag && Object.prototype.hasOwnProperty.call(simMemoBlocks, trackerTag)
+            ? simMemoBlocks[trackerTag]
             : null;
         const portraitUrl = Object.prototype.hasOwnProperty.call(res.portraitUrls, simId)
             ? res.portraitUrls[simId]
@@ -1438,6 +1539,7 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
             ok: res.errors.length === 0,
             state,
             memoBlock,
+            memoBlocks: simMemoBlocks,
             promptInjection: '',
             toolResult: undefined,
             portraitUrl,
@@ -1454,6 +1556,7 @@ export async function runSandboxSimulation(script, currentState, simEvent = {}, 
         ok: false,
         state: currentState !== undefined && currentState !== null ? cloneJson(currentState) : {},
         memoBlock: null,
+        memoBlocks: {},
         promptInjection: '',
         toolResult: undefined,
         portraitUrl: undefined,

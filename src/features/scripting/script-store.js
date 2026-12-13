@@ -4,6 +4,7 @@
  */
 
 import {
+    getScriptTrackerTags,
     normalizeScriptDefinition,
     sanitizePortraitUrl,
     sanitizeScriptId,
@@ -421,8 +422,7 @@ export function getClaimedScriptTags(settings, chatId, characterName = '') {
     const tags = new Set();
     const enabledScripts = resolveEnabledScriptsForChat(settings, chatId, characterName);
     for (const script of enabledScripts) {
-        const tag = sanitizeTrackerTag(script?.trackerTag);
-        if (tag) {
+        for (const tag of getScriptTrackerTags(script)) {
             tags.add(tag);
         }
     }

@@ -10,6 +10,7 @@
 import {
     SCRIPT_LANGUAGES,
     SCRIPT_SCOPES,
+    getScriptTrackerTags,
     sanitizeTrackerTag,
     validateScriptDefinition,
 } from './core/script-schema.js';
@@ -320,11 +321,14 @@ export async function verifyScriptDraftInSandbox(script) {
         statePreview = preRes.state ?? statePreview;
         if (preRes.memoBlock !== null && preRes.memoBlock !== undefined) {
             memoPreview = preRes.memoBlock;
+        } else if (preRes.memoBlocks && typeof preRes.memoBlocks === 'object') {
+            const firstBlock = Object.values(preRes.memoBlocks).find((v) => typeof v === 'string' && v.trim());
+            if (firstBlock !== undefined) memoPreview = firstBlock;
         }
     }
 
-    const trackerTag = sanitizeTrackerTag(script?.trackerTag);
-    if (trackerTag && preRes?.ok && memoPreview === null) {
+    const ownedTags = getScriptTrackerTags(script);
+    if (ownedTags.length > 0 && preRes?.ok && memoPreview === null) {
         try {
             const simScript = {
                 ...script,
@@ -335,6 +339,9 @@ export async function verifyScriptDraftInSandbox(script) {
                 sandboxErrors.push(memoRes?.error || 'renderMemo() execution failed in sandbox.');
             } else if (memoRes.memoBlock !== null && memoRes.memoBlock !== undefined) {
                 memoPreview = memoRes.memoBlock;
+            } else if (memoRes.memoBlocks && typeof memoRes.memoBlocks === 'object') {
+                const firstBlock = Object.values(memoRes.memoBlocks).find((v) => typeof v === 'string' && v.trim());
+                if (firstBlock !== undefined) memoPreview = firstBlock;
             }
         } catch (err) {
             sandboxErrors.push(err?.message || String(err));
