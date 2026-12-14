@@ -5,6 +5,9 @@ import {
     buildToolSchemaFromActions,
     deriveScriptToolName,
     detectScriptCollisions,
+    getScriptTrackerMeta,
+    getScriptTrackerTags,
+    normalizeExtraTrackerTags,
     normalizeScriptDefinition,
     normalizeScriptResult,
     parseScriptFromJson,
@@ -282,6 +285,8 @@ describe('script-schema.js', () => {
                     state: undefined,
                     hasMemoBlock: false,
                     memoBlock: null,
+                    hasMemoBlocks: false,
+                    memoBlocks: null,
                     promptInjection: '',
                     hasToolResult: false,
                     toolResult: undefined,
@@ -393,6 +398,77 @@ describe('script-schema.js', () => {
                 script: null,
                 errors: [expect.stringMatching(/Invalid script language/i)],
             });
+        });
+    });
+
+    describe('multi-tracker helpers & collisions', () => {
+        it('normalizes extraTrackerTags from objects and shorthand strings while deduplicating', () => {
+            expect(normalizeExtraTrackerTags([
+                'farm_rel:Farm Relationships:💞',
+                { tag: 'custom stats', label: 'Stats', icon: '📊' },
+                { tag: 'PRIMARY_TAG', label: 'Duplicate Primary' },
+                { tag: 'FARM_REL', label: 'Duplicate Extra' },
+                '   ',
+            ], 'primary_tag')).toEqual([
+                { tag: 'FARM_REL', label: 'Farm Relationships', icon: '💞' },
+                { tag: 'CUSTOM_STATS', label: 'Stats', icon: '📊' },
+            ]);
+        });
+
+        it('resolves getScriptTrackerTags and getScriptTrackerMeta across primary and extra tags', () => {
+            const script = normalizeScriptDefinition({
+                name: 'My Farm Script',
+                icon: '🌾',
+                trackerTag: 'FARM_LEDGER',
+                trackerLabel: 'Farm Ledger',
+                extraTrackerTags: ['FARM_RELATIONSHIPS:Farm Relationships:💞'],
+                code: 'function initState() { return {}; }',
+            });
+            expect(getScriptTrackerTags(script)).toEqual(['FARM_LEDGER', 'FARM_RELATIONSHIPS']);
+            expect(getScriptTrackerMeta(script, 'FARM_LEDGER')).toEqual({
+                tag: 'FARM_LEDGER',
+                label: 'Farm Ledger',
+                icon: '🌾',
+                isPrimary: true,
+            });
+            expect(getScriptTrackerMeta(script, 'farm_relationships')).toEqual({
+                tag: 'FARM_RELATIONSHIPS',
+                label: 'Farm Relationships',
+                icon: '💞',
+                isPrimary: false,
+            });
+            expect(getScriptTrackerMeta(script, 'UNKNOWN')).toBeNull();
+
+            const fallbackLabelScript = normalizeScriptDefinition({
+                name: 'Fallback Name',
+                trackerTag: 'MAIN_TAG',
+                code: 'function initState() { return {}; }',
+            });
+            expect(getScriptTrackerMeta(fallbackLabelScript, 'MAIN_TAG')?.label).toBe('Fallback Name');
+        });
+
+        it('detects collisions across primary and extraTrackerTags between scripts', () => {
+            const s1 = normalizeScriptDefinition({
+                id: 'alpha',
+                name: 'Alpha',
+                trackerTag: 'ALPHA_MAIN',
+                extraTrackerTags: ['SHARED_HUD:Shared:📌'],
+                commandPrefix: '!a',
+                toolEnabled: false,
+                code: 'function initState() { return {}; }',
+            });
+            const s2 = normalizeScriptDefinition({
+                id: 'beta',
+                name: 'Beta',
+                trackerTag: 'SHARED_HUD',
+                commandPrefix: '!b',
+                toolEnabled: false,
+                code: 'function initState() { return {}; }',
+            });
+
+            const collisions = detectScriptCollisions([s1, s2]);
+            expect(collisions.hasCollisions).toBe(true);
+            expect(collisions.trackerTagCollisions.some((c) => c.value === 'SHARED_HUD')).toBe(true);
         });
     });
 });
@@ -912,5 +988,137 @@ describe('script-engine.js', () => {
             expect(badSim.ok).toBe(false);
             expect(badSim.error).toMatch(/Unsupported simulation event type/i);
         });
+    });
+
+    describe('multi-tracker script execution (JS & Python)', () => {
+        const jsMultiScript = normalizeScriptDefinition({
+            id: 'js_multi',
+            name: 'JS Multi Tracker',
+            trackerTag: 'PRIMARY',
+            trackerLabel: 'Primary HUD',
+            extraTrackerTags: ['EXTRA:Extra HUD:✨'],
+            commandPrefix: '!jsm',
+            stripCommandFromPrompt: true,
+            toolEnabled: true,
+            toolActions: [{ name: 'bump', description: 'Bump', params: [] }],
+            code: `
+                function initState() { return { n: 1, mode: 'init' }; }
+                function onBeforeGenerate(state, ctx) {
+                    if (ctx.command) {
+                        return {
+                            state: { n: state.n + 1, mode: 'before' },
+                            memoBlocks: { PRIMARY: 'override-p', EXTRA: 'override-e', UNDECLARED: 'blocked' },
+                        };
+                    }
+                    return { state };
+                }
+                function onToolCall(state) {
+                    return {
+                        state: { n: state.n + 10, mode: 'tool' },
+                        toolResult: { ok: true },
+                    };
+                }
+                function onAfterGenerate(state) {
+                    return {
+                        state: { n: state.n + 100, mode: 'after' },
+                    };
+                }
+                function renderMemo(state) {
+                    return {
+                        PRIMARY: 'P=' + state.n + ' (' + state.mode + ')',
+                        EXTRA: 'E=' + state.n + ' (' + state.mode + ')',
+                        UNDECLARED: 'must-not-appear',
+                    };
+                }
+            `,
+        });
+
+        it('isolates declared multi-tracker tags in renderScriptMemo, before/tool/after hooks, and sandbox simulation', async () => {
+            const memoRes = await renderScriptMemo(jsMultiScript, { n: 1, mode: 'init' }, {});
+            expect(memoRes.ok).toBe(true);
+            expect(memoRes.memoBlocks).toEqual({ PRIMARY: 'P=1 (init)', EXTRA: 'E=1 (init)' });
+            expect(memoRes.memoBlock).toBe('P=1 (init)');
+
+            const beforeOverride = await runScriptsBeforeGenerate(
+                [jsMultiScript],
+                { js_multi: { n: 1, mode: 'init' } },
+                { userMessage: '!jsm ping' },
+            );
+            expect(beforeOverride.memoPatches).toEqual({ PRIMARY: 'override-p', EXTRA: 'override-e' });
+            expect(beforeOverride.memoPatches.UNDECLARED).toBeUndefined();
+
+            const toolRes = await runScriptToolAction(
+                jsMultiScript,
+                { n: 2, mode: 'before' },
+                'bump',
+                {},
+                {},
+                createTurnLedger(),
+            );
+            expect(toolRes.ok).toBe(true);
+            expect(toolRes.memoBlocks).toEqual({ PRIMARY: 'P=12 (tool)', EXTRA: 'E=12 (tool)' });
+
+            const afterRes = await runScriptsAfterGenerate(
+                [jsMultiScript],
+                { js_multi: { n: 12, mode: 'tool' } },
+                { assistantMessage: 'Done.' },
+                createTurnLedger(),
+            );
+            expect(afterRes.memoPatches).toEqual({ PRIMARY: 'P=112 (after)', EXTRA: 'E=112 (after)' });
+
+            const simRes = await runSandboxSimulation(jsMultiScript, null, { type: 'init' });
+            expect(simRes.ok).toBe(true);
+            expect(simRes.memoBlocks).toEqual({ PRIMARY: 'P=1 (init)', EXTRA: 'E=1 (init)' });
+            expect(simRes.memoBlock).toBe('P=1 (init)');
+
+            const simAfter = await runSandboxSimulation(jsMultiScript, { n: 5, mode: 'tool' }, { type: 'afterGenerate' });
+            expect(simAfter.ok).toBe(true);
+            expect(simAfter.memoBlocks).toEqual({ PRIMARY: 'P=105 (after)', EXTRA: 'E=105 (after)' });
+            expect(simAfter.memoBlock).toBe('P=105 (after)');
+        });
+
+        it('executes Python multi-tracker dicts and normalizes snake_case memo_blocks while dropping undeclared tags', async () => {
+            const pyMulti = normalizeScriptDefinition({
+                id: 'py_multi',
+                name: 'Python Multi Tracker',
+                lang: 'python',
+                trackerTag: 'PY_MAIN',
+                extraTrackerTags: ['PY_SIDE:Py Side:🐍'],
+                commandPrefix: '!pym',
+                stripCommandFromPrompt: true,
+                code: `
+def init_state(ctx):
+    return {"step": 1}
+
+def on_before_generate(state, ctx):
+    if ctx.get("command"):
+        return {
+            "state": {"step": state["step"] + 1},
+            "memo_blocks": {"PY_MAIN": "cmd-main", "PY_SIDE": "cmd-side", "ROGUE": "drop-me"},
+        }
+    return {"state": state}
+
+def render_memo(state):
+    return {
+        "PY_MAIN": f"main:{state['step']}",
+        "PY_SIDE": f"side:{state['step']}",
+        "ROGUE": "nope",
+    }
+                `,
+            });
+
+            const memoRes = await renderScriptMemo(pyMulti, { step: 3 }, {});
+            expect(memoRes.ok).toBe(true);
+            expect(memoRes.memoBlocks).toEqual({ PY_MAIN: 'main:3', PY_SIDE: 'side:3' });
+            expect(memoRes.memoBlock).toBe('main:3');
+
+            const beforeRes = await runScriptsBeforeGenerate(
+                [pyMulti],
+                { py_multi: { step: 1 } },
+                { userMessage: '!pym go' },
+            );
+            expect(beforeRes.memoPatches).toEqual({ PY_MAIN: 'cmd-main', PY_SIDE: 'cmd-side' });
+            expect(beforeRes.memoPatches.ROGUE).toBeUndefined();
+        }, 15000);
     });
 });

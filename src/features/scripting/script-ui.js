@@ -7,6 +7,7 @@
 import {
     deriveScriptToolName,
     detectScriptCollisions,
+    getScriptTrackerTags,
     normalizeScriptDefinition,
     parseScriptFromJson,
     sanitizeCommandPrefix,
@@ -172,17 +173,19 @@ async function seedInitialStateSafe(settings, chatId, scriptId) {
 }
 
 async function rerenderScriptMemoIntoChat(settings, chatId, script) {
-    const tag = sanitizeTrackerTag(script?.trackerTag);
-    if (!tag) return;
+    const ownedTags = getScriptTrackerTags(script);
+    if (ownedTags.length === 0) return;
     const record = chatId ? getChatScriptRecord(settings, chatId, script.id) : null;
     if (!record || record.state === null || record.state === undefined) {
-        applyScriptMemoPatches(settings, { [tag]: '' });
+        const clears = {};
+        for (const tag of ownedTags) clears[tag] = '';
+        applyScriptMemoPatches(settings, clears);
         updateMemoUiSafe(settings);
         return;
     }
     const memoRes = await renderScriptMemo(script, record.state, {});
-    if (memoRes.ok && memoRes.memoBlock != null) {
-        applyScriptMemoPatches(settings, { [tag]: memoRes.memoBlock });
+    if (memoRes.ok && memoRes.memoBlocks && Object.keys(memoRes.memoBlocks).length > 0) {
+        applyScriptMemoPatches(settings, memoRes.memoBlocks);
         updateMemoUiSafe(settings);
     }
 }
@@ -574,7 +577,7 @@ export function refreshScriptsUi() {
         } else {
             listEl.innerHTML = allScripts.map((script, idx) => {
                 const status = isScriptEnabledForChat(settings, script, chatId, charName);
-                const tag = sanitizeTrackerTag(script.trackerTag);
+                const tags = getScriptTrackerTags(script);
                 const prefix = sanitizeCommandPrefix(script.commandPrefix);
                 const actionsCount = Array.isArray(script.toolActions) ? script.toolActions.length : 0;
                 const toolName = script.toolEnabled ? deriveScriptToolName(script) : '';
@@ -595,7 +598,7 @@ export function refreshScriptsUi() {
                             <div style="display:flex;flex-wrap:wrap;gap:5px;align-items:center;">
                                 <span class="rt-script-badge rt-script-badge--scope">${escapeHtml(formatScopeBadge(script))}</span>
                                 <span class="rt-script-badge rt-script-badge--lang">${escapeHtml(String(script.lang || 'js').toUpperCase())}</span>
-                                ${tag ? `<span class="rt-script-badge rt-script-badge--tag">[${escapeHtml(tag)}]</span>` : ''}
+                                ${tags.map((t) => `<span class="rt-script-badge rt-script-badge--tag">[${escapeHtml(t)}]</span>`).join('')}
                                 ${prefix ? `<span class="rt-script-badge rt-script-badge--prefix">${escapeHtml(prefix)}</span>` : ''}
                                 ${script.toolEnabled ? `<span class="rt-script-badge" title="${escapeHtml(toolName)}">Tool: ${actionsCount} action${actionsCount === 1 ? '' : 's'}</span>` : ''}
                             </div>
@@ -630,8 +633,13 @@ export function refreshScriptsUi() {
                     if (script) {
                         if (nextEnabled) {
                             await seedInitialStateSafe(liveSettings, liveChatId, sid);
-                        } else if (sanitizeTrackerTag(script.trackerTag)) {
-                            applyScriptMemoPatches(liveSettings, { [sanitizeTrackerTag(script.trackerTag)]: '' });
+                        } else {
+                            const ownedTags = getScriptTrackerTags(script);
+                            if (ownedTags.length > 0) {
+                                const clears = {};
+                                for (const t of ownedTags) clears[t] = '';
+                                applyScriptMemoPatches(liveSettings, clears);
+                            }
                         }
                     }
                     updateMemoUiSafe(liveSettings);
@@ -734,10 +742,12 @@ export function refreshScriptsUi() {
                         );
                         if (!ok) return;
                     }
-                    const tag = sanitizeTrackerTag(script.trackerTag);
+                    const ownedTags = getScriptTrackerTags(script);
                     deleteScript(liveSettings, sid);
-                    if (tag) {
-                        applyScriptMemoPatches(liveSettings, { [tag]: '' });
+                    if (ownedTags.length > 0) {
+                        const clears = {};
+                        for (const t of ownedTags) clears[t] = '';
+                        applyScriptMemoPatches(liveSettings, clears);
                         updateMemoUiSafe(liveSettings);
                     }
                     saveSettingsSafe();

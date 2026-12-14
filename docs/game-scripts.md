@@ -263,7 +263,9 @@ Scripts export and import as portable single-file JSON documents (`schemaVersion
 | `scope` | No | `'chat'` (default), `'global'`, or `'character'`. |
 | `boundCharacters` | No | Array of character names for `scope: 'character'` (case-insensitive match). |
 | `globalEnabled` | No | When `scope === 'global'`, whether enabled by default across all chats. |
-| `trackerTag` | No | Claimed `[TAG]` block normalized to `UPPER_SNAKE_CASE`. Excluded from State Tracker LLM automatically. |
+| `trackerTag` | No | Primary claimed `[TAG]` block normalized to `UPPER_SNAKE_CASE`. Excluded from State Tracker LLM automatically. |
+| `trackerLabel` | No | Optional display title for the primary `trackerTag` HUD card (defaults to script `name`). |
+| `extraTrackerTags` | No | Optional array of additional `{ tag, label?, icon? }` tracker cards owned by this script (e.g., `FARM_RELATIONSHIPS`). All declared tags are excluded from the LLM State Tracker and cleaned up together. |
 | `commandPrefix` | No | Leading `!` prefix (e.g., `!succubus`, `!hearth`). Blank disables command parsing. |
 | `stripCommandFromPrompt` | No | If `true`, removes matched `!command` lines from the user message before sending to the Narrator. |
 | `toolEnabled` | No | If `true` and `toolActions.length > 0`, registers a SillyTavern function tool for this script. |
@@ -330,6 +332,7 @@ All hooks are optional — if your script omits `onAfterGenerate` or `onToolCall
   - `render_memo(state, ctx)` *(alias for `renderMemo`)*
 - **Idiomatic `snake_case` Return Keys:** Hook return dicts accept both `snake_case` and `camelCase` keys:
   - `memo_block` → `memoBlock`
+  - `memo_blocks` → `memoBlocks`
   - `prompt_injection` → `promptInjection`
   - `tool_result` → `toolResult`
   - `strip_command` → `stripCommand`
@@ -379,7 +382,7 @@ def render_memo(state, ctx):
 | `onBeforeGenerate` | `onBeforeGenerate(state, ctx) → result` | Pre-turn inside `rpgTrackerInterceptor`, **before** the Narrator LLM sees `currentMemo`. |
 | `onToolCall` | `onToolCall(state, { action, args }, ctx) → result` | Mid-turn when the Narrator invokes this script's registered SillyTavern tool. |
 | `onAfterGenerate` | `onAfterGenerate(state, ctx) → result` | Post-turn inside `onGenerationEnded` after the assistant finishes replying. |
-| `renderMemo` | `renderMemo(state, ctx) → string \| { memoBlock }` | Automatically called whenever `trackerTag` is set and a hook didn't return an explicit `memoBlock`. |
+| `renderMemo` | `renderMemo(state, ctx) → string \| { memoBlock?, memoBlocks? } \| { [TAG]: string }` | Automatically called whenever `trackerTag` (or `extraTrackerTags`) is set and a hook didn't return an explicit `memoBlock` / `memoBlocks`. |
 
 #### `ctx` Payload Properties
 
@@ -433,11 +436,12 @@ Every hook receives a clean, JSON-cloned `ctx` object:
 | Return Field | Type | Behavior |
 | :--- | :--- | :--- |
 | `state` | `object` | Persisted as the script's new per-chat state. Omit to leave state unchanged. |
-| `memoBlock` | `string` | Overrides `renderMemo(state)` for this turn's `[TAG]` body. Pass `""` to clear the block. |
+| `memoBlock` | `string` | Overrides `renderMemo(state)` for the primary `[trackerTag]` body. Pass `""` to clear the block. |
+| `memoBlocks` | `Record<string, string>` | Multi-tracker override mapping declared `trackerTag` / `extraTrackerTags` keys to block bodies (undeclared tags are ignored). |
 | `promptInjection` | `string` | One-shot directive injected into `[SCRIPT_EVENT]` for the Narrator on **this turn only**. |
 | `toolResult` | `any` (JSON) | Returned verbatim (JSON-stringified) to the Narrator as the tool response in `onToolCall`. |
 | `stripCommand` | `boolean` | Strips the matched `!command` line from the outgoing user message for this turn. |
-| `portraitUrl` | `string` | Sets (or clears with `""`) the `.rt-script-card-portrait` image shown at the top of the HUD card. Must start with `https://`, `http://`, `/`, or `data:image/`. |
+| `portraitUrl` | `string` | Sets (or clears with `""`) the `.rt-script-card-portrait` image shown at the top of the primary HUD card. Must start with `https://`, `http://`, `/`, or `data:image/`. |
 | `appendMarkdown` | `string` | Deterministically appended to the assistant's finished chat reply on `GENERATION_ENDED` (deduplicated so it never repeats if already present). Ideal for one-shot evolution portraits (`![](https://...)`). |
 
 ---

@@ -8,6 +8,7 @@ vi.mock('../portrait-storage.js', () => ({
 
 import {
     buildToolSchemaFromActions,
+    getScriptTrackerMeta,
     parseScriptFromJson,
     validateScriptDefinition,
 } from '../src/features/scripting/core/script-schema.js';
@@ -19,7 +20,7 @@ import {
     runScriptsAfterGenerate,
     runScriptsBeforeGenerate,
 } from '../src/features/scripting/core/script-engine.js';
-import { renderMemoAsCards } from '../renderer.js';
+import { registerScriptCardMetaResolver, renderMemoAsCards } from '../renderer.js';
 
 const FIXTURE_RAW = readFileSync(
     new URL('./fixtures/my-monster-farm-v2.script.json', import.meta.url),
@@ -42,7 +43,11 @@ describe('My Monster Farm v.2 Python Companion Script', () => {
         expect(script.lang).toBe('python');
         expect(script.scope).toBe('character');
         expect(script.boundCharacters).toEqual(['My Monster Farm v.2']);
-        expect(script.trackerTag).toBe('MONSTER_FARM');
+        expect(script.trackerTag).toBe('FARM_LEDGER');
+        expect(script.trackerLabel).toBe('Farm Ledger');
+        expect(script.extraTrackerTags).toEqual([
+            { tag: 'FARM_RELATIONSHIPS', label: 'Farm Relationships', icon: '💞' },
+        ]);
         expect(script.commandPrefix).toBe('!farm');
         expect(script.toolEnabled).toBe(true);
         expect(script.toolName).toBe('Script_MonsterFarm');
@@ -310,13 +315,206 @@ describe('My Monster Farm v.2 Python Companion Script', () => {
         );
         state = afterRun.updatedStates[script.id];
 
-        // HUD rendering with ((BAR)) and ((PILLS))
+        // HUD rendering with ((BAR)) and ((PILLS)) across both FARM_LEDGER and FARM_RELATIONSHIPS
         const memoRes = await renderScriptMemo(script, state, {});
-        const memoBody = memoRes.memoBlock;
-        expect(memoBody).toContain('Day 2 | Early Spring');
-        expect(memoBody).toContain('((BARGREEN))');
-        expect(memoBody).toContain('((PILLS))');
-        const html = renderMemoAsCards(`[MONSTER_FARM]\n${memoBody}\n[/MONSTER_FARM]`, null, {});
-        expect(html).toContain('MONSTER_FARM');
+        const ledgerBody = memoRes.memoBlocks.FARM_LEDGER;
+        const relBody = memoRes.memoBlocks.FARM_RELATIONSHIPS;
+        expect(memoRes.memoBlock).toBe(ledgerBody);
+        expect(ledgerBody).toContain('Day 2 | Early Spring');
+        expect(ledgerBody).toContain('((BARGREEN))');
+        expect(ledgerBody).toContain('((PILLS))');
+        expect(relBody).toContain('((NPC)) Mira');
+
+        registerScriptCardMetaResolver((tag) => getScriptTrackerMeta(script, tag));
+        const html = renderMemoAsCards(
+            `[FARM_LEDGER]\n${ledgerBody}\n[/FARM_LEDGER]\n[FARM_RELATIONSHIPS]\n${relBody}\n[/FARM_RELATIONSHIPS]`,
+            null,
+            {},
+        );
+        expect(html).toContain('🌾 Farm Ledger');
+        expect(html).toContain('💞 Farm Relationships');
+        expect(html).toContain('rt-multi-marker-row--columns');
+        expect(html).toContain('rt-entity-row');
+        expect(html).toContain('rt-unit-pill');
+        expect(html).not.toContain('((BAR');
+        expect(html).not.toContain('((PILLS');
+        expect(html).not.toContain('||');
+    }, 15000);
+
+    it('renders complete Day 1 FARM_LEDGER metrics and drives manual + automatic Concerns & Leads lifecycle', async () => {
+        const script = loadScript();
+        let state = await ensureScriptState(script, undefined, { characterName: 'My Monster Farm v.2' });
+
+        const day1Memo = await renderScriptMemo(script, state, {});
+        const ledger = day1Memo.memoBlocks.FARM_LEDGER;
+        expect(ledger).toContain('((GOLD)) Funds: 120g || ((INFO)) Debt: 0g');
+        expect(ledger).toContain('35 feed | 8 greens | 1 meat | 3 compost | 0 parts');
+        expect(ledger).toContain('Products: none stocked');
+        expect(ledger).toContain('Barn 4/10 | Pasture 2/8 | Hive 1/2 | Garden 1/6 | Cellar 0/4');
+        expect(ledger).toContain('Village Trust 8, Market Fame 4, Dark Whispers 0');
+        for (const label of [
+            'Herd Trust: 31/100',
+            'Herd Morale: 50/100',
+            'Herd Fatigue: 12/100',
+            'Herd Safety: 24/100',
+            'Discipline: 18/100',
+            'Autonomy: 10/100',
+            'Pest Pressure: 22/100',
+            'Disease Risk: 14/100',
+            'Predator Pressure: 9/100',
+            'Visitor Safety: 52/100',
+            'Field Health: 38/100',
+            'Pollination: 24/100',
+            'Biosecurity: 20/100',
+            'Compost Quality: 16/100',
+        ]) {
+            expect(ledger).toContain(label);
+        }
+        expect(ledger).toContain('leaking barn roof, hornet scouts, chewed grain bin, tracks near lower fence');
+        expect(ledger).toContain('textile guild seeking spider silk, broken rafters could become web-loft anchors');
+
+        // Manual concern/lead tool actions + lead promotion to quest
+        const cAdd = await runScriptToolAction(script, state, 'farm_action', {
+            op: 'concern_add',
+            target: 'frost draft in cellar',
+        }, {}, createTurnLedger());
+        expect(cAdd.ok).toBe(true);
+        state = cAdd.state;
+        expect(cAdd.memoBlocks.FARM_LEDGER).toContain('frost draft in cellar');
+
+        const cRes = await runScriptToolAction(script, state, 'farm_action', {
+            op: 'concern_resolve',
+            target: 'frost draft',
+        }, {}, createTurnLedger());
+        expect(cRes.ok).toBe(true);
+        state = cRes.state;
+        expect(cRes.memoBlocks.FARM_LEDGER).not.toContain('frost draft in cellar');
+
+        const lAdd = await runScriptToolAction(script, state, 'farm_action', {
+            op: 'lead_add',
+            target: 'apothecary wants honey',
+        }, {}, createTurnLedger());
+        state = lAdd.state;
+        expect(lAdd.memoBlocks.FARM_LEDGER).toContain('apothecary wants honey');
+
+        const lProm = await runScriptToolAction(script, state, 'farm_action', {
+            op: 'lead_promote',
+            target: 'apothecary wants honey',
+            note: 'apothecary_honey_contract',
+        }, {}, createTurnLedger());
+        expect(lProm.ok).toBe(true);
+        state = lProm.state;
+        expect(lProm.memoBlocks.FARM_LEDGER).not.toContain('Possible Leads: ((PILLS)) textile guild seeking spider silk, broken rafters could become web-loft anchors, apothecary wants honey');
+        expect(state.quests.some((q) => q.id === 'apothecary_wants_honey' && q.status === 'active')).toBe(true);
+
+        // Pre-turn !farm concern / lead commands
+        const cmdConcern = await runScriptsBeforeGenerate([script], { [script.id]: state }, { userMessage: '!farm concern resolve chewed grain bin' });
+        state = cmdConcern.updatedStates[script.id];
+        expect(cmdConcern.memoPatches.FARM_LEDGER).not.toContain('chewed grain bin');
+
+        // Auto-resolution hooks via flags & upgrades
+        state = (await runScriptToolAction(script, state, 'set_flag', { flag: 'hornet_scouts_cleared', value: true }, {}, createTurnLedger())).state;
+        state = (await runScriptToolAction(script, state, 'set_flag', { flag: 'barn_roof_repaired', value: true }, {}, createTurnLedger())).state;
+        state = (await runScriptToolAction(script, state, 'set_flag', { flag: 'silk_contract_active', value: true }, {}, createTurnLedger())).state;
+        state = (await runScriptToolAction(script, state, 'economy_tx', { op: 'upgrade', target: 'web_loft', unit_price: 50 }, {}, createTurnLedger())).state;
+
+        const finalLedger = (await renderScriptMemo(script, state, {})).memoBlocks.FARM_LEDGER;
+        expect(finalLedger).not.toContain('hornet scouts');
+        expect(finalLedger).not.toContain('leaking barn roof');
+        expect(finalLedger).not.toContain('textile guild seeking spider silk');
+        expect(finalLedger).not.toContain('broken rafters could become web-loft anchors');
+        expect(finalLedger).toContain('Web Loft 0/1');
+    }, 15000);
+
+    it('renders FARM_RELATIONSHIPS NPC cards, resident-scoped flags/flavors/notes, readiness hints, and Wild Threat cards', async () => {
+        const script = loadScript();
+        let state = await ensureScriptState(script, undefined, { characterName: 'My Monster Farm v.2' });
+
+        const day1Rel = (await renderScriptMemo(script, state, {})).memoBlocks.FARM_RELATIONSHIPS;
+        expect(day1Rel).toContain('((NPC)) Mira (holstaur | female | task: dairy)');
+        expect(day1Rel).toContain('((NPC)) Nettie (kikimora | female | task: upkeep)');
+        expect(day1Rel).toContain('((NPC)) Lopa (wererabbit | female | task: garden)');
+        expect(day1Rel).toContain('((NPC)) Brielle (honey_bee | female | task: hive)');
+        expect(day1Rel).toContain('Profile: ((PILLS)) gentle, steadfast');
+        expect(day1Rel).toContain('Trust: 35/100 || ((BAR)) Morale: 52/100 || ((BAR)) Fatigue: 12/100');
+        expect(day1Rel).toContain('Next:');
+
+        // Flavors capped at 2 + note via manage_resident
+        const mrRes = await runScriptToolAction(script, state, 'manage_resident', {
+            op: 'update',
+            resident: 'Mira',
+            trust_delta: 25,
+            morale_delta: 10,
+            flavors: 'warm, patient, third_ignored',
+            note: 'Prefers evening brushing',
+        }, {}, createTurnLedger());
+        expect(mrRes.ok).toBe(true);
+        state = mrRes.state;
+        expect(state.residents.mira.flavors).toEqual(['warm', 'patient']);
+        expect(state.residents.mira.note).toBe('Prefers evening brushing');
+
+        // Add soft_halter + another Holstaur resident (Bella) without the flag
+        state = (await runScriptToolAction(script, state, 'economy_tx', { op: 'buy', target: 'soft_halter', amount: 1, unit_price: 20 }, {}, createTurnLedger())).state;
+        state = (await runScriptToolAction(script, state, 'manage_resident', {
+            op: 'add',
+            resident: 'Bella',
+            species: 'holstaur',
+            trust_delta: 60,
+            morale_delta: 60,
+        }, {}, createTurnLedger())).state;
+
+        // Set resident-scoped flag ONLY on Mira
+        state = (await runScriptToolAction(script, state, 'set_flag', {
+            flag: 'holstaur_asked_halter',
+            value: true,
+            resident: 'Mira',
+        }, {}, createTurnLedger())).state;
+        expect(state.flags.holstaur_asked_halter).toBeUndefined();
+        expect(state.residents.mira.flags.holstaur_asked_halter).toBe(true);
+
+        const miraEval = await runScriptToolAction(script, state, 'evaluate_gates', {
+            target_id: 'holstaur_halter_and_bell',
+            resident: 'Mira',
+        }, {}, createTurnLedger());
+        expect(miraEval.toolResult.passed).toBe(true);
+
+        const bellaEval = await runScriptToolAction(script, state, 'evaluate_gates', {
+            target_id: 'holstaur_halter_and_bell',
+            resident: 'Bella',
+        }, {}, createTurnLedger());
+        expect(bellaEval.toolResult.passed).toBe(false);
+
+        // Pre-turn !farm flavor / note / rflag commands
+        const cmdRes = await runScriptsBeforeGenerate([script], { [script.id]: state }, { userMessage: '!farm note Nettie Guarding cellar keys' });
+        state = cmdRes.updatedStates[script.id];
+        expect(state.residents.nettie.note).toBe('Guarding cellar keys');
+
+        // Activate Wild Threat -> appears as [THREAT] ((NPC)) card; contain removes it
+        state = (await runScriptToolAction(script, state, 'set_active_path', {
+            target_id: 'threat_lamia_coiled_and_kept',
+            force: true,
+        }, {}, createTurnLedger())).state;
+
+        const withThreatRel = (await renderScriptMemo(script, state, {})).memoBlocks.FARM_RELATIONSHIPS;
+        expect(withThreatRel).toContain('Note: Prefers evening brushing');
+        expect(withThreatRel).toContain('Flags: ((PILLS)) flag:holstaur_asked_halter');
+        expect(withThreatRel).toContain('Ready: ((SUCCESS)) Halter & Bell (holstaur_halter_and_bell)');
+        expect(withThreatRel).toContain('((NPC)) Lamia [THREAT] (lamia)');
+        expect(withThreatRel).toContain('Threat Route: Coiled & Kept (threat_lamia_coiled_and_kept)');
+
+        const contained = await runScriptToolAction(script, state, 'farm_action', {
+            op: 'contain',
+            target: 'lamia',
+        }, {}, createTurnLedger());
+        expect(contained.memoBlocks.FARM_RELATIONSHIPS).not.toContain('[THREAT]');
+
+        registerScriptCardMetaResolver((tag) => getScriptTrackerMeta(script, tag));
+        const html = renderMemoAsCards(`[FARM_RELATIONSHIPS]\n${withThreatRel}\n[/FARM_RELATIONSHIPS]`, null, {});
+        expect(html).toContain('💞 Farm Relationships');
+        expect(html).toContain('rt-entity-row');
+        expect(html).toContain('rt-multi-marker-row--columns');
+        expect(html).not.toContain('((BAR');
+        expect(html).not.toContain('((PILLS');
+        expect(html).not.toContain('||');
     }, 15000);
 });

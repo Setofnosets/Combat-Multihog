@@ -56,6 +56,114 @@ export function sanitizeTrackerTag(raw) {
         .replace(/^_+|_+$/g, '');
 }
 
+function parseExtraTrackerEntry(entry) {
+    if (typeof entry === 'string') {
+        const trimmed = entry.trim();
+        if (!trimmed) return null;
+        const parts = trimmed.split(':');
+        const tag = sanitizeTrackerTag(parts[0]);
+        if (!tag) return null;
+        const label = parts.length > 1 ? String(parts[1] ?? '').trim() : '';
+        const icon = parts.length > 2 ? String(parts.slice(2).join(':') ?? '').trim() : '';
+        return { tag, label, icon };
+    }
+    if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        const tag = sanitizeTrackerTag(entry.tag ?? entry.trackerTag);
+        if (!tag) return null;
+        const label = String(entry.label ?? '').trim();
+        const icon = String(entry.icon ?? '').trim();
+        return { tag, label, icon };
+    }
+    return null;
+}
+
+/**
+ * Normalize extra tracker card declarations (`extraTrackerTags`) into unique,
+ * sanitized `{ tag, label, icon }` descriptors excluding `primaryTag`.
+ *
+ * @param {unknown} raw
+ * @param {string} [primaryTag='']
+ * @returns {Array<{ tag: string, label: string, icon: string }>}
+ */
+export function normalizeExtraTrackerTags(raw, primaryTag = '') {
+    const cleanPrimary = sanitizeTrackerTag(primaryTag);
+    const items = Array.isArray(raw)
+        ? raw
+        : (typeof raw === 'string' ? raw.split(',').map((s) => s.trim()).filter(Boolean) : []);
+
+    const out = [];
+    const seen = new Set();
+    if (cleanPrimary) seen.add(cleanPrimary);
+
+    for (const item of items) {
+        const parsed = parseExtraTrackerEntry(item);
+        if (!parsed || !parsed.tag || seen.has(parsed.tag)) continue;
+        seen.add(parsed.tag);
+        out.push(parsed);
+    }
+    return out;
+}
+
+/**
+ * Return all sanitized uppercase tracker tags declared by a script
+ * (primary `trackerTag` followed by `extraTrackerTags`).
+ *
+ * @param {object} script
+ * @returns {string[]}
+ */
+export function getScriptTrackerTags(script) {
+    if (!script || typeof script !== 'object') return [];
+    const out = [];
+    const seen = new Set();
+    const primary = sanitizeTrackerTag(script.trackerTag);
+    if (primary) {
+        seen.add(primary);
+        out.push(primary);
+    }
+    const extras = normalizeExtraTrackerTags(script.extraTrackerTags, primary);
+    for (const entry of extras) {
+        if (!entry.tag || seen.has(entry.tag)) continue;
+        seen.add(entry.tag);
+        out.push(entry.tag);
+    }
+    return out;
+}
+
+/**
+ * Resolve HUD card metadata (`icon`, `label`, `isPrimary`) for a specific
+ * tracker tag owned by `script`, or `null` if `script` does not own `rawTag`.
+ *
+ * @param {object} script
+ * @param {unknown} rawTag
+ * @returns {{ tag: string, label: string, icon: string, isPrimary: boolean }|null}
+ */
+export function getScriptTrackerMeta(script, rawTag) {
+    if (!script || typeof script !== 'object') return null;
+    const cleanTag = sanitizeTrackerTag(rawTag);
+    if (!cleanTag) return null;
+
+    const primary = sanitizeTrackerTag(script.trackerTag);
+    if (primary && cleanTag === primary) {
+        return {
+            tag: cleanTag,
+            label: String(script.trackerLabel ?? '').trim() || String(script.name ?? '').trim() || cleanTag,
+            icon: String(script.icon ?? '').trim(),
+            isPrimary: true,
+        };
+    }
+
+    const extras = normalizeExtraTrackerTags(script.extraTrackerTags, primary);
+    const match = extras.find((entry) => entry.tag === cleanTag);
+    if (!match) return null;
+
+    return {
+        tag: cleanTag,
+        label: match.label || cleanTag,
+        icon: match.icon || String(script.icon ?? '').trim(),
+        isPrimary: false,
+    };
+}
+
 /**
  * Trim, strip whitespace, and ensure a leading `!` for a command prefix.
  * Returns `''` if blank or only `!`.
@@ -237,6 +345,8 @@ export function normalizeScriptDefinition(raw) {
 
     const globalEnabled = Boolean(src.globalEnabled);
     const trackerTag = sanitizeTrackerTag(src.trackerTag);
+    const trackerLabel = String(src.trackerLabel ?? '').trim();
+    const extraTrackerTags = normalizeExtraTrackerTags(src.extraTrackerTags, trackerTag);
     const commandPrefix = sanitizeCommandPrefix(src.commandPrefix);
     const stripCommandFromPrompt = Boolean(src.stripCommandFromPrompt);
     const toolEnabled = Boolean(src.toolEnabled);
@@ -277,6 +387,8 @@ export function normalizeScriptDefinition(raw) {
         boundCharacters,
         globalEnabled,
         trackerTag,
+        trackerLabel,
+        extraTrackerTags,
         commandPrefix,
         stripCommandFromPrompt,
         toolEnabled,
@@ -552,6 +664,8 @@ export function parseUserCommand(message, prefix) {
  *   state: any,
  *   hasMemoBlock: boolean,
  *   memoBlock: string|null,
+ *   hasMemoBlocks: boolean,
+ *   memoBlocks: Record<string, string|null>|null,
  *   promptInjection: string,
  *   hasToolResult: boolean,
  *   toolResult: any,
@@ -568,6 +682,8 @@ export function normalizeScriptResult(raw) {
         state: undefined,
         hasMemoBlock: false,
         memoBlock: null,
+        hasMemoBlocks: false,
+        memoBlocks: null,
         promptInjection: '',
         hasToolResult: false,
         toolResult: undefined,
@@ -596,6 +712,24 @@ export function normalizeScriptResult(raw) {
     if (hasMemoProp) {
         hasMemoBlock = true;
         memoBlock = rawMemoBlock === null ? null : String(rawMemoBlock);
+    }
+
+    const rawMemoBlocks = Object.prototype.hasOwnProperty.call(raw, 'memoBlocks') && raw.memoBlocks !== undefined
+        ? raw.memoBlocks
+        : (Object.prototype.hasOwnProperty.call(raw, 'memo_blocks') && raw.memo_blocks !== undefined
+            ? raw.memo_blocks
+            : undefined);
+    let hasMemoBlocks = false;
+    let memoBlocks = null;
+    if (rawMemoBlocks && typeof rawMemoBlocks === 'object' && !Array.isArray(rawMemoBlocks)) {
+        const cleanedMap = {};
+        for (const [rawKey, rawVal] of Object.entries(rawMemoBlocks)) {
+            const tag = sanitizeTrackerTag(rawKey);
+            if (!tag) continue;
+            cleanedMap[tag] = rawVal === null ? null : (rawVal === undefined ? null : String(rawVal));
+        }
+        hasMemoBlocks = true;
+        memoBlocks = cleanedMap;
     }
 
     const rawPromptInjection = raw.promptInjection !== undefined
@@ -655,6 +789,8 @@ export function normalizeScriptResult(raw) {
         state,
         hasMemoBlock,
         memoBlock,
+        hasMemoBlocks,
+        memoBlocks,
         promptInjection,
         hasToolResult,
         toolResult,
@@ -701,8 +837,8 @@ function collectCollisionGroups(entries) {
 }
 
 /**
- * Detect duplicate `trackerTag`, `commandPrefix` (case-insensitive), and active `toolName`
- * across a list of enabled script definitions.
+ * Detect duplicate `trackerTag` (including `extraTrackerTags`), `commandPrefix` (case-insensitive),
+ * and active `toolName` across a list of enabled script definitions.
  *
  * @param {Array<object>} enabledScripts
  * @returns {{
@@ -720,8 +856,7 @@ export function detectScriptCollisions(enabledScripts) {
     const toolEntries = [];
 
     for (const script of scripts) {
-        const tag = sanitizeTrackerTag(script.trackerTag);
-        if (tag) {
+        for (const tag of getScriptTrackerTags(script)) {
             trackerEntries.push({ key: tag, value: tag, script });
         }
 
